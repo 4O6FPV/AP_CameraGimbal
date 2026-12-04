@@ -20,11 +20,13 @@ TARGETS = {
     'ZR10': ('SIYI', 'zr10', 'ZR10_FIRMWARE_OUT', 'ZR10_UpgradeSD.bin'),
     'ZT30': ('SIYI', 'zt30', 'ZT30_FIRMWARE_OUT', 'SIYI_ZT30_UpgradeSD.bin'),
     'Z1-Mini': ('XFRobot', 'z1mini', 'Z1MINI_NATIVE_PACKAGE_OUT', 'Z1Mini_AP_native_{version}_{short_revision}.gcu'),
+    'Z2-Mini': ('XFRobot', 'z2mini', 'Z2MINI_NATIVE_PACKAGE_OUT', 'Z2Mini_AP_native_{version}_{short_revision}.gcu'),
 }
 
 
 # C11 is opt-in: its unsigned MD5 package bundles vendor images not in the repo.
-DEFAULT_TARGETS = [name for name in TARGETS if name != 'C11']
+# Z2-Mini is opt-in until it has been verified on hardware.
+DEFAULT_TARGETS = [name for name in TARGETS if name not in ('C11', 'Z2-Mini')]
 
 
 def target_name(value):

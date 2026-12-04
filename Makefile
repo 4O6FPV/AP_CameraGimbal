@@ -6,7 +6,7 @@ include tools/build.mk
 
 # Only these are offered by tab completion. Internal steps start with '_';
 # tests, probes and other developer targets are in tools/dev.mk.
-CAMERA_TARGETS := a8 c11 mt11 zr10 zt30 z1mini
+CAMERA_TARGETS := a8 c11 mt11 zr10 zt30 z1mini z2mini
 PUBLIC_TARGETS := help c13 $(CAMERA_TARGETS) rpi_libcam_caddx release dependencies clean \
 	sitl sitl-run sitl-test sitl-kill
 .PHONY: $(PUBLIC_TARGETS)
@@ -14,7 +14,7 @@ PUBLIC_TARGETS := help c13 $(CAMERA_TARGETS) rpi_libcam_caddx release dependenci
 # Check before any recipes run, including parallel release builds. Host tests,
 # SITL, source downloads and clean targets do not need hardware toolchains.
 HARDWARE_BUILD_GOALS := release $(CAMERA_TARGETS) _mt11-binaries _zr10_dependencies \
-	_z1mini-binaries z1mini_retained_isp_package
+	_z1mini-binaries _z2mini-binaries z1mini_retained_isp_package
 ifneq ($(filter $(HARDWARE_BUILD_GOALS),$(MAKECMDGOALS)),)
 ifeq ($(wildcard build/environment.mk),)
 $(error Build environment is not configured in this checkout. Run 'python3 tools/install_build_environment.py' first)
@@ -83,12 +83,12 @@ BOOTSTRAP_DEPENDENCIES := $(filter $(abspath $(DEPS_ROOT)/ss928-mpp) $(abspath $
 
 help:
 	@echo 'Camera firmware, written to build/ (the same files as "make release"):'
-	@echo '  make a8 | mt11 | zr10 | zt30 | z1mini'
+	@echo '  make a8 | mt11 | zr10 | zt30 | z1mini | z2mini'
 	@echo '  make c11                C11 microSD/web update.zip'
 	@echo '  make c13                C13 application package for web updates (HW 1.0.0)'
 	@echo '  make rpi_libcam_caddx   native Raspberry Pi build'
 	@echo '  make release            all cameras, into $(RELEASE_ROOT)/<version>/'
-	@echo 'Simulators, CAMERA=mt11|a8|zr10|z1mini|zt30|c11 (default mt11):'
+	@echo 'Simulators, CAMERA=mt11|a8|zr10|z1mini|z2mini|zt30|c11 (default mt11):'
 	@echo '  make sitl               build; CAMERA may be a list or "all"'
 	@echo '  make sitl-run           build and run one simulator'
 	@echo '  make sitl-test          build and test'
@@ -139,7 +139,7 @@ _mt11_tools:
 	python3 tools/prebuilt_mt11_tools.py --output '$(MT11_TOOLS_ROOT)'
 
 # Simulators. Every camera's simulator has its own build directory.
-SITL_CAMERAS := mt11 a8 zr10 z1mini zt30 c11
+SITL_CAMERAS := mt11 a8 zr10 z1mini z2mini zt30 c11
 CAMERA ?= mt11
 SITL_SELECTED := $(if $(filter-out all,$(CAMERA)),$(CAMERA),$(if $(CAMERA),$(SITL_CAMERAS)))
 ifneq ($(filter sitl sitl-run sitl-test,$(MAKECMDGOALS)),)
@@ -314,7 +314,7 @@ clean:
 	$(MAKE) -C camera_app clean
 	$(MAKE) -C web clean
 	rm -f '$(MT11_PACKAGE_OUT)' '$(A8_PACKAGE_OUT)' '$(A8_PACKAGE_OUT).sha256'
-	rm -rf $(SITL_BUILD) $(A8_SITL_BUILD) $(ZR10_SITL_BUILD) $(Z1MINI_SITL_BUILD)
+	rm -rf $(SITL_BUILD) $(A8_SITL_BUILD) $(ZR10_SITL_BUILD) $(Z1MINI_SITL_BUILD) $(Z2MINI_SITL_BUILD)
 
 # ZR10 application bundle: SD-based installation, no partition image.
 ARMV7_UCLIBC_PREFIX := $(CURDIR)/build/zr10-deps/armv7-eabihf--uclibc--stable-2018.11-1/bin/arm-linux-
@@ -394,6 +394,17 @@ z1mini: _z1mini-binaries
 	$(MAKE) -C camera_app CAMERA_BACKEND=z1mini CROSS_COMPILE='$(Z1MINI_CROSS_COMPILE)' z1mini-capture Z1MINI_AX_SDK_INCLUDE='$(Z1MINI_AX_SDK_INCLUDE)'
 	python3 tools/build_z1mini_package.py --native-capture camera_app/build/z1mini/ax-capture '$(Z1MINI_NATIVE_PACKAGE_OUT)'
 
+# XFRobot Z2-Mini: the Z1-Mini application built with the Z2-Mini target header,
+# using the same toolchain and AX620A headers. Native capture only.
+Z2MINI_NATIVE_PACKAGE_OUT ?= build/Z2Mini_AP_native_$(MT11_VERSION)_$(Z1MINI_BUILD_HASH).gcu
+.PHONY: _z2mini-binaries
+_z2mini-binaries: _generated
+	$(MAKE) -C camera_app CAMERA_BACKEND=z2mini CROSS_COMPILE='$(Z1MINI_CROSS_COMPILE)'
+	$(MAKE) -C web z2mini-web Z1MINI_CROSS_COMPILE='$(Z1MINI_CROSS_COMPILE)'
+z2mini: _z2mini-binaries
+	$(MAKE) -C camera_app CAMERA_BACKEND=z2mini CROSS_COMPILE='$(Z1MINI_CROSS_COMPILE)' z2mini-capture Z1MINI_AX_SDK_INCLUDE='$(Z1MINI_AX_SDK_INCLUDE)'
+	python3 tools/build_z1mini_package.py --model z2mini --native-capture camera_app/build/z2mini/ax-capture '$(Z2MINI_NATIVE_PACKAGE_OUT)'
+
 # Raspberry Pi + libcamera + CADDX gimbal: native build on Raspberry Pi OS
 # against the system libcamera; see packaging/rpi_libcam_caddx/README.md.
 RPI_CROSS_COMPILE ?=
@@ -426,6 +437,32 @@ SITL_RUN_ENV_z1mini = CAMERA_GIMBAL_SITL_BACKEND=z1mini CAMERA_GIMBAL_SITL_BUILD
 _sitl-test-z1mini: _sitl-z1mini
 	python3 sitl/test_z1mini_sitl.py --build $(Z1MINI_SITL_BUILD) --orientation upright
 	python3 sitl/test_z1mini_sitl.py --build $(Z1MINI_SITL_BUILD) --orientation inverted
+
+# The Z2-Mini simulator: the Z1-Mini simulator with the Z2-Mini target.
+Z2MINI_SITL_BUILD ?= build/z2mini-sitl
+$(Z2MINI_SITL_BUILD)/main.h264: $(A8_SITL_BUILD)/main.h264
+	mkdir -p $(dir $@)
+	cp $< $@
+$(Z2MINI_SITL_BUILD)/sub.h264: $(A8_SITL_BUILD)/sub.h264
+	mkdir -p $(dir $@)
+	cp $< $@
+$(Z2MINI_SITL_BUILD)/photo.jpg: $(A8_SITL_BUILD)/photo.jpg
+	mkdir -p $(dir $@)
+	cp $< $@
+_sitl-z2mini: _generated $(Z2MINI_SITL_BUILD)/main.h264 $(Z2MINI_SITL_BUILD)/sub.h264 $(Z2MINI_SITL_BUILD)/photo.jpg
+	$(MAKE) -C camera_app sitl CAMERA_BACKEND=z2mini \
+		SITL_OBJDIR=build/z2mini-sitl \
+		SITL_TARGET=$(abspath $(Z2MINI_SITL_BUILD)/camera-app)
+	$(MAKE) -C web sitl SITL_TARGET=$(abspath $(Z2MINI_SITL_BUILD)/z2mini-web) \
+		SITL_ROOT=$(abspath $(Z2MINI_SITL_BUILD)/runtime) \
+		SITL_BIN_ROOT=$(abspath $(Z2MINI_SITL_BUILD)) SITL_WEB_BINARY=z2mini-web \
+		CAMERA_BACKEND=z2mini
+	python3 sitl/prepare_runtime.py $(Z2MINI_SITL_BUILD)/runtime packaging/z2mini/camera.ini
+	@echo "Z2MINI SITL built. Run 'make sitl-run CAMERA=z2mini' to start it."
+SITL_RUN_ENV_z2mini = CAMERA_GIMBAL_SITL_BACKEND=z2mini CAMERA_GIMBAL_SITL_BUILD=$(abspath $(Z2MINI_SITL_BUILD))
+_sitl-test-z2mini: _sitl-z2mini
+	python3 sitl/test_z1mini_sitl.py --backend z2mini --build $(Z2MINI_SITL_BUILD) --orientation upright
+	python3 sitl/test_z1mini_sitl.py --backend z2mini --build $(Z2MINI_SITL_BUILD) --orientation inverted
 
 _sitl-zt30: _generated $(ZT30_SITL_BUILD)/rgb.h264 $(ZT30_SITL_BUILD)/thermal.h264 $(ZT30_SITL_BUILD)/photo.jpg
 	$(MAKE) -C camera_app sitl CAMERA_BACKEND=zt30 SITL_OBJDIR=build/zt30-sitl SITL_TARGET=$(abspath $(ZT30_SITL_BUILD)/camera-app)

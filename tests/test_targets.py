@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT))
 from sitl.target_properties import TARGETS, transform
 from windows.test_package import check_video_size
 
-assert set(TARGETS) == {'mt11', 'a8', 'zr10', 'z1mini', 'rpi_libcam_caddx', 'zt30', 'c11', 'c13'}
+assert set(TARGETS) == {'mt11', 'a8', 'zr10', 'z1mini', 'z2mini', 'rpi_libcam_caddx', 'zt30', 'c11', 'c13'}
 recording_defaults = {
     'mt11': '3840x2160',
     'c11': '1280x720',
@@ -20,6 +20,7 @@ recording_defaults = {
     'a8': '3840x2160',
     'zr10': '2560x1440',
     'z1mini': '1920x1080',
+    'z2mini': '1920x1080',
     'rpi_libcam_caddx': '1920x1080',
 }
 resolutions = ('1280x720', '1920x1080', '3840x2160', '2560x1440', '960x540', '854x480',
@@ -78,6 +79,11 @@ with tempfile.TemporaryDirectory(prefix='apcam-target-test-') as temp:
                     converted = transform(target, channel, inverted, vector, rates=rates)
                     recovered = transform(target, channel, inverted, converted, rates=rates, inverse=True)
                     assert list(vector) == recovered
+z1, z2 = TARGETS['z1mini'], TARGETS['z2mini']
+z2_only = {'name', 'product_name', 'model_name', 'target_id', 'gimbal_yaw_min', 'gimbal_yaw_max'}
+assert set(z1) == set(z2)
+assert {key for key in z1 if z1[key] != z2[key]} == z2_only, {key for key in z1 if z1[key] != z2[key]}
+assert (z2['gimbal_yaw_min'], z2['gimbal_yaw_max']) == (-145, 145)
 print('PASS target compiler exports, profile defaults, orthogonal mappings and known calibration vectors')
 
 # The Windows packaged self-test must accept each native thermal geometry

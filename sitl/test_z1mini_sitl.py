@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Z1-Mini MCU + MAVLink + public XFRobot + independent 4K recording test."""
+"""Z1-Mini/Z2-Mini MCU + MAVLink + public XFRobot + independent 4K recording test."""
 import argparse
 import configparser
 import json
@@ -14,6 +14,7 @@ import time
 os.environ['MAVLINK20'] = '1'
 from pymavlink import mavutil
 from test_sitl import reserve_port, terminate, verify_rtsp_video, web_request, crc16
+from target_properties import TARGETS
 
 
 def packet(order, values=None, param=None):
@@ -41,10 +42,12 @@ def receive(sock):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path, required=True, help='isolated test build (its configuration is replaced)')
+    parser.add_argument('--backend', choices=('z1mini', 'z2mini'), default='z1mini')
     parser.add_argument('--orientation', choices=('upright', 'inverted'), default='upright')
     parser.add_argument('--terrain', action='store_true')
     args = parser.parse_args()
     build = args.build.resolve(); runtime = build/'runtime'
+    target = TARGETS[args.backend]
     config = configparser.ConfigParser()
     config.read(runtime/'app/camera.ini')
     if not config.has_section('video'): config.add_section('video')
@@ -65,12 +68,12 @@ def main():
         p = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT)
         processes.append(p); return p
     try:
-        start([sys.executable, str(Path(__file__).with_name('gimbal_sim.py')), '--backend', 'z1mini',
+        start([sys.executable, str(Path(__file__).with_name('gimbal_sim.py')), '--backend', args.backend,
                '--orientation', args.orientation, '--port', '0', '--ready-file', str(ready)], 'gimbal-test.log')
         deadline = time.monotonic()+10
         while not ready.exists() and time.monotonic()<deadline: time.sleep(.05)
         assert ready.exists()
-        env = dict(os.environ, CAMERA_APP_BACKEND='z1mini', CAMERA_APP_UART='udp://'+ready.read_text().strip(),
+        env = dict(os.environ, CAMERA_APP_BACKEND=args.backend, CAMERA_APP_UART='udp://'+ready.read_text().strip(),
                    CAMERA_APP_PORT=str(camera_port), CAMERA_APP_RTSP_PORT=str(rtsp_port),
                    CAMERA_APP_MAVLINK_TCP_PORT=str(mav_port), CAMERA_APP_MAVLINK_UDP_PORT='0',
                    CAMERA_APP_CONFIG=str(runtime/'app/camera.ini'), CAMERA_APP_READY_PATH=str(camera_ready),
@@ -97,7 +100,7 @@ def main():
         link.mav.command_long_send(0, 100, mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE, 0,
                                    mavutil.mavlink.MAVLINK_MSG_ID_CAMERA_INFORMATION, 0,0,0,0,0,0)
         info = link.recv_match(type='CAMERA_INFORMATION', blocking=True, timeout=5)
-        assert info is not None and b'Z1-Mini' in bytes(info.model_name), info
+        assert info is not None and target['product_name'].encode() in bytes(info.model_name), info
         with socket.create_connection(('127.0.0.1', camera_port), timeout=3) as vendor:
             # Fragmented and coalesced TCP frames both have to work.
             command = packet(0x10, (0, -35, 15))
@@ -108,6 +111,26 @@ def main():
             reply = receive(vendor)
             assert abs(struct.unpack_from('<h', reply, 16)[0]/100-15) < .5
             assert abs(struct.unpack_from('<h', reply, 20)[0]/100+35) < .5
+            # A yaw request past the camera's limit stops at the limit (Z2-Mini: 145).
+            vendor.sendall(packet(0x10, (0, -35, 170)))
+            assert receive(vendor)[70] == 0
+            expected = min(170, target['gimbal_yaw_max'])
+            deadline = time.monotonic() + 8
+            while True:
+                vendor.sendall(packet(0))
+                yaw = struct.unpack_from('<h', receive(vendor), 16)[0]/100
+                if abs(yaw - expected) < .5 or time.monotonic() > deadline: break
+                time.sleep(.2)
+            assert abs(yaw - expected) < .5, (yaw, expected)
+            vendor.sendall(packet(0x10, (0, -35, 15)))
+            assert receive(vendor)[70] == 0
+            deadline = time.monotonic() + 8
+            while True:
+                vendor.sendall(packet(0))
+                yaw = struct.unpack_from('<h', receive(vendor), 16)[0]/100
+                if abs(yaw - 15) < .5 or time.monotonic() > deadline: break
+                time.sleep(.2)
+            assert abs(yaw - 15) < .5, yaw
             vendor.sendall(packet(0x7f))
             assert receive(vendor)[70] == 1, 'unsupported order must fail'
             vendor.sendall(packet(0x21, param=1))
@@ -138,7 +161,7 @@ def main():
         newest = max(paths, key=lambda p:p.stat().st_mtime)
         info = json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(newest)]))['streams'][0]
         assert (info['width'],info['height']) == (3840,2160), info
-        web = start([str(build/'z1mini-web'), '-p', str(web_port)], 'web-test.log', env)
+        web = start([str(build/(args.backend + '-web')), '-p', str(web_port)], 'web-test.log', env)
         deadline = time.monotonic() + 10
         while True:
             try:
@@ -157,7 +180,7 @@ def main():
     finally:
         for p in reversed(processes): terminate(p)
         for log in logs: log.close()
-    print('PASS Z1-Mini', args.orientation, 'terrain' if args.terrain else 'simple', 'MCU, MAVLink identity, XFRobot angles/recording, TCP framing, 1080p live + 4K recording, web attitude')
+    print('PASS', target['product_name'], args.orientation, 'terrain' if args.terrain else 'simple', 'MCU, MAVLink identity, XFRobot angles/recording, TCP framing, 1080p live + 4K recording, web attitude')
 
 
 if __name__ == '__main__': main()

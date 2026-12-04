@@ -190,7 +190,7 @@ static void *receiver(void *opaque)
 }
 int APC_Media_Z1Mini::init(const struct ca_media_config *c)
 {
-    if (!c || !c->backend || strcmp(c->backend, "z1mini") ||
+    if (!c || !c->backend || strcmp(c->backend, APCAM_NAME) ||
         !c->record_root || !c->capture_root) { errno = EINVAL; return -1; }
     const char *helper = getenv("CAMERA_APP_Z1_NATIVE_HELPER");
     bool native = helper && *helper;

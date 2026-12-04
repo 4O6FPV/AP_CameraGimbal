@@ -9,13 +9,14 @@ import subprocess
 import tempfile
 import time
 from pymavlink.dialects.v20 import ardupilotmega as mav
-from test_z1mini import MCU, ROOT, port, run
+from test_z1mini import MCU, MODELS, ROOT, port, run
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--orientation', choices=('upright', 'inverted'), default='upright')
+parser.add_argument('--model', choices=MODELS, default='z1mini', help='host build from make ... <model>-host')
 args = parser.parse_args()
 
-with tempfile.TemporaryDirectory(prefix='z1mini-4k-') as directory:
+with tempfile.TemporaryDirectory(prefix=args.model + '-4k-') as directory:
     root = Path(directory)
     for size, color in [('1920x1080', 'blue'), ('3840x2160', 'green')]:
         run('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'color=c={color}:s={size}:r=30',
@@ -41,7 +42,7 @@ while True:
     helper.chmod(0o755)
     records=root/'records';records.mkdir()
     config=root/'camera.ini'
-    text=(ROOT/'packaging/z1mini/camera.ini').read_text()
+    text=(ROOT/'packaging'/args.model/'camera.ini').read_text()
     text=text.replace('[recording]\nautorecord = false\nresolution = 1920x1080',
                       '[recording]\nautorecord = false\nresolution = 3840x2160')
     assert 'orientation = upright' in text
@@ -54,7 +55,7 @@ while True:
     env=dict(os.environ,TEST_Z1_INVERTED=str(int(args.orientation == 'inverted')),CAMERA_APP_Z1_NATIVE_HELPER=str(helper),CAMERA_APP_RECORD_ROOT=str(records),
              CAMERA_APP_CAPTURE_ROOT=str(root),CAMERA_APP_READY_PATH=str(ready),CAMERA_APP_RTSP_PORT=str(rtsp_port))
     log=open(root/'app.log','w')
-    app=subprocess.Popen([str(ROOT/'camera_app/build/z1mini-host/camera-app'),'--uart',mcu.path,'--config',str(config)],
+    app=subprocess.Popen([str(ROOT/'camera_app/build'/(args.model+'-host')/'camera-app'),'--uart',mcu.path,'--config',str(config)],
                          env=env,stdout=log,stderr=log)
     udp=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);udp.bind(('127.0.0.1',0));udp.settimeout(.5)
     encoder=mav.MAVLink(None,srcSystem=1,srcComponent=1);parser=mav.MAVLink(None)
@@ -112,7 +113,7 @@ while True:
             assert rows[0]['position']['lat_e7']==-353632610
             assert rows[0]['vehicle_attitude'] is not None
             assert abs(rows[0]['hfov_deg']-54.7)<.001
-        print('PASS native Z1', args.orientation, ': simultaneous 1080p live/4K MISB TS, repeated record start/stop, per-frame FC/gimbal telemetry')
+        print('PASS native', MODELS[args.model][1], args.orientation, ': simultaneous 1080p live/4K MISB TS, repeated record start/stop, per-frame FC/gimbal telemetry')
     finally:
         app.terminate()
         try: app.wait(timeout=10)

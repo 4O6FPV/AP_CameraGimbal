@@ -13,6 +13,13 @@ Adding a property means defining it in each applicable target header; the export
 step discovers property names and asks the C compiler to evaluate their values.
 There is no second Python table of lens calibrations or gimbal signs.
 
+The Z2-Mini target (`target_z2mini.h`) builds the Z1-Mini backend: both are
+XFRobot AX620A camera control units with the same sensor, MCU link and overlay
+installer, and the Z2-Mini adds a USB thermal core that is not supported yet.
+Its header differs from the Z1-Mini's only in names and its 145-degree yaw
+limit (`tests/test_targets.py` checks this). Platform code that applies to both
+tests `APCAM_XFROBOT_GCU` rather than one of their target IDs.
+
 ## Lenses, streams and recording
 
 Lens numbers are physical optical paths, starting at 1. Lens type, sensor size,

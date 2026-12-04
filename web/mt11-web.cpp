@@ -101,8 +101,8 @@
 #else
 #define FIRMWARE_NAME_PATTERNS FIRMWARE_PREFIX "*" FIRMWARE_SUFFIX
 #endif
-/* Z1-Mini: the web server verifies and installs the .gcu overlay itself, then reboots. */
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+/* XFRobot Z1/Z2-Mini: the web server verifies and installs the .gcu overlay itself, then reboots. */
+#if APCAM_XFROBOT_GCU
 #define WEB_INSTALLS_FIRMWARE 1
 #else
 #define WEB_INSTALLS_FIRMWARE 0
@@ -220,7 +220,7 @@ static char session_epoch[65];
 
 #include "APC_StringBuffer.h"
 #include "APC_WebRoot.h"
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+#if APCAM_XFROBOT_GCU
 #include "APC_RecoveryPage.h"
 #endif
 static APC_WebRoot webroot;
@@ -1195,7 +1195,7 @@ static unsigned port_from_env(const char *name, unsigned fallback)
 static unsigned live_video_port(void)
 {
     unsigned port = LIVE_VIDEO_PORT;
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+#if APCAM_XFROBOT_GCU
     unsigned rtsp = port_from_env("CAMERA_APP_RTSP_PORT", 8554);
     if (rtsp < 65535) port = rtsp + 1;
 #endif
@@ -6155,7 +6155,7 @@ static bool send_missing_webroot_error(int fd)
 static char *render_login_page(const char *message, bool message_is_error,
                                size_t *page_len)
 {
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+#if APCAM_XFROBOT_GCU
     if (!webroot.available()) return APC_RecoveryPage::render(true, login_token, message, page_len);
 #endif
     APC_StringBuffer page;
@@ -6654,7 +6654,7 @@ static void send_script(int fd, const struct js_string *items, size_t count,
         script.append("'");
     }
     script.append("};\n");
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+#if APCAM_XFROBOT_GCU
     if (strcmp(body, "upgrade.js") == 0 && !webroot.available()) {
         if (!script.append(apcam_recovery_upgrade_js)) {
             send_text_errorf(fd, 500, "Internal Server Error", S_OUT_OF_MEMORY);
@@ -6893,6 +6893,8 @@ static bool receive_upload_body(int fd, const APC_HTTPRequest *request, int outp
 #include "APC_TerrainUpload.h"
 
 #if WEB_INSTALLS_FIRMWARE
+/* The overlay's web server executable: gcu/ap/z1mini-web or gcu/ap/z2mini-web. */
+#define GCU_WEB_BINARY APCAM_NAME "-web"
 /* The .gcu overlay is a ZIP of the gcu/ap and gcu/ipc files. It is checked before
  * extraction, unpacked next to GCU_ROOT, verified against its SHA256SUMS and
  * manifest, then exchanged with the running installation before a reboot. */
@@ -6979,7 +6981,7 @@ static bool gcu_entry_name_ok(const char *name, size_t length)
     if (memchr(name, 0, length)) return false;
     static const char *const allowed[] = {
         "gcu/ap/SHA256SUMS", "gcu/ap/manifest.json", "gcu/ap/service.sh",
-        "gcu/ap/camera-app", "gcu/ap/z1mini-web", "gcu/ap/ax-capture",
+        "gcu/ap/camera-app", "gcu/ap/" GCU_WEB_BINARY, "gcu/ap/ax-capture",
         "gcu/ap/camera.ini.default", "gcu/ap/web.pass.default", "gcu/ap/README.md",
         "gcu/ipc/run.sh", "gcu/ipc/camera_gcu.sh",
     };
@@ -7030,7 +7032,7 @@ static const char *check_gcu_package(int fd, size_t size, uint64_t *extracted,
 {
     static const char *const required[] = {
         "gcu/ap/SHA256SUMS", "gcu/ap/manifest.json", "gcu/ap/service.sh",
-        "gcu/ap/camera-app", "gcu/ap/z1mini-web", "gcu/ipc/run.sh", "gcu/ipc/camera_gcu.sh",
+        "gcu/ap/camera-app", "gcu/ap/" GCU_WEB_BINARY, "gcu/ipc/run.sh", "gcu/ipc/camera_gcu.sh",
     };
     static char missing[64];
     bool found[sizeof(required) / sizeof(required[0])] = {false};
@@ -7261,7 +7263,7 @@ static int install_gcu_package(const char *package, const struct gcu_package_ind
                                char *error, size_t error_size)
 {
     static const char *const executables[] = {
-        "ap/service.sh", "ap/camera-app", "ap/z1mini-web", "ap/ax-capture",
+        "ap/service.sh", "ap/camera-app", "ap/" GCU_WEB_BINARY, "ap/ax-capture",
         "ipc/run.sh", "ipc/camera_gcu.sh",
     };
     char stage[PATH_MAX];
@@ -8225,7 +8227,7 @@ static void handle_request(int fd, const char *peer)
         else if (WEB_HAVE_FIRMWARE_UPLOAD) handle_firmware_upload(fd, &request, peer);
         else send_text_errorf(fd, 404, "Not Found", S_NOT_FOUND);
     } else if (strcmp(request.method, "GET") == 0 && strcmp(request.path, "/") == 0) {
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+#if APCAM_XFROBOT_GCU
         if (!webroot.available()) {
             size_t length;
             char *page = APC_RecoveryPage::render(false, csrf_token, nullptr, &length);

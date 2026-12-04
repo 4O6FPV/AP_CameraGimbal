@@ -72,7 +72,8 @@ static bool fresh(const struct ca_backend *b)
 }
 int ca_backend_open(struct ca_backend **out, const struct ca_backend_config *c)
 {
-    if (!out || !c || !c->name || strcmp(c->name, "z1mini")) { errno = EINVAL; return -1; }
+    /* APCAM_NAME: "z1mini", or "z2mini" when built for the Z2-Mini. */
+    if (!out || !c || !c->name || strcmp(c->name, APCAM_NAME)) { errno = EINVAL; return -1; }
     struct ca_backend *b = (struct ca_backend*)(calloc(1, sizeof(*b)));
     if (!b) return -1;
     b->config = *c;
@@ -93,7 +94,7 @@ int ca_backend_open(struct ca_backend **out, const struct ca_backend_config *c)
         tcsetattr(b->fd, TCSANOW, &t)) goto fail;
     }
     *out = b;
-    ca_log("Z1-Mini gimbal: requesting MCU feedback with zero pitch/yaw rates");
+    ca_log(APCAM_PRODUCT_NAME " gimbal: requesting MCU feedback with zero pitch/yaw rates");
     return 0;
 fail:;
     int saved = errno;
@@ -218,7 +219,7 @@ bool ca_backend_recording(const struct ca_backend *b)
 {
     return b && b->config.recording_get && b->config.recording_get(b->config.recording_opaque);
 }
-const char *ca_backend_name(const struct ca_backend *b) { (void)b; return "z1mini"; }
+const char *ca_backend_name(const struct ca_backend *b) { (void)b; return APCAM_NAME; }
 int ca_backend_handle_siyi(struct ca_backend *b, const uint8_t *p, size_t n)
 {
     (void)b; (void)p; (void)n; errno = ENOTSUP; return -1;

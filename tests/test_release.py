@@ -108,6 +108,7 @@ if Path('fail').exists():
             'SIYI_ZR10': 'ZR10_UpgradeSD.bin',
             'SIYI_ZT30': 'SIYI_ZT30_UpgradeSD.bin',
             'XFRobot_Z1-Mini': f'Z1Mini_AP_native_v1.0_{self.revision[:6]}.gcu',
+            'XFRobot_Z2-Mini': f'Z2Mini_AP_native_v1.0_{self.revision[:6]}.gcu',
         }
         for name, firmware in expected.items():
             folder = self.output / 'v1.0' / name
@@ -144,6 +145,8 @@ if Path('fail').exists():
     def test_target_aliases_and_version_validation(self):
         self.assertEqual(release.target_name('a8'), 'A8')
         self.assertEqual(release.target_name('z1mini'), 'Z1-Mini')
+        self.assertEqual(release.target_name('z2mini'), 'Z2-Mini')
+        self.assertNotIn('Z2-Mini', release.DEFAULT_TARGETS)
         self.assertEqual(release.target_name('zt30'), 'ZT30')
         with self.assertRaises(argparse.ArgumentTypeError):
             release.target_name('unknown')

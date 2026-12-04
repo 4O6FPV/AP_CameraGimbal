@@ -528,7 +528,7 @@ stalls and verifies that stopping a full render queue cleans up promptly.
 
 ## Shared camera properties
 
-The launcher and MCU simulators read the compiler export of the [target headers](../include/apcam/README.md). MT11, A8, ZR10 and Z1-Mini have their own lens and protocol properties. Build Z1-Mini with `make sitl CAMERA=z1mini` and start it with `make sitl-run CAMERA=z1mini`, or select it in the PyQt launcher. Live and recording resolutions are independent, including 1080p live plus 4K recording on Z1-Mini.
+The launcher and MCU simulators read the compiler export of the [target headers](../include/apcam/README.md). MT11, A8, ZR10 and Z1-Mini have their own lens and protocol properties. Build Z1-Mini with `make sitl CAMERA=z1mini` and start it with `make sitl-run CAMERA=z1mini`, or select it in the PyQt launcher. `CAMERA=z2mini` builds the same simulator with the Z2-Mini target, names and yaw limit. Live and recording resolutions are independent, including 1080p live plus 4K recording on Z1-Mini.
 
 ## Camera definition controls in SITL
 

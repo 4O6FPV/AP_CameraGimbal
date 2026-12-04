@@ -8,7 +8,7 @@
 #if APCAM_HAVE_XFROBOT
 #include "camera_app/xfrobot_server.h"
 #endif
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI && !defined(CAMERA_APP_SITL)
+#if APCAM_XFROBOT_GCU && !defined(CAMERA_APP_SITL)
 #include "backends/z1mini/native.h"
 #endif
 #ifdef CAMERA_APP_ZT30_RAM
@@ -329,7 +329,7 @@ static void usage(const char *program)
     ca_log("Usage: %s [--backend " APCAM_NAME "] [--uart DEVICE|udp://IPv4:PORT|tcp://IPv4:PORT] [--port PORT] "
            "[--config PATH]", program);
 #else
-    ca_log("Usage: %s [--backend mt11|a8|zr10|zt30|z1mini|c11|c13] [--uart DEVICE|udp://IPv4:PORT] [--port PORT] "
+    ca_log("Usage: %s [--backend mt11|a8|zr10|zt30|z1mini|z2mini|c11|c13] [--uart DEVICE|udp://IPv4:PORT] [--port PORT] "
            "[--config PATH]", program);
 #endif
 }
@@ -575,7 +575,7 @@ int APC_CameraApp::run(int argc, char **argv)
         return ca_backend_prepare_photo(static_cast<ca_backend*>(opaque));
     },_backend);
 #endif
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+#if APCAM_XFROBOT_GCU
     /* Do not report ready before gimbal feedback is available. */
     bool gimbal_ready = false;
     for (unsigned attempt = 0; attempt < 150 && !stop_requested; attempt++) {
@@ -585,7 +585,7 @@ int APC_CameraApp::run(int argc, char **argv)
         struct ca_gimbal_attitude attitude;
         if (ca_backend_gimbal_attitude(_backend, &attitude)) { gimbal_ready = true; break; }
     }
-    if (!gimbal_ready) { ca_log("Z1 gimbal feedback unavailable"); return result; }
+    if (!gimbal_ready) { ca_log(APCAM_PRODUCT_NAME " gimbal feedback unavailable"); return result; }
 #endif
     ca_metadata_set_model(APCAM_MODEL_NAME);
     const char *upload_ca_file = environment_string("CAMERA_APP_UPLOAD_CA_FILE", APCAM_UPLOAD_CA_FILE);
@@ -666,10 +666,10 @@ int APC_CameraApp::run(int argc, char **argv)
             return result;
         }
 #endif
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI && !defined(CAMERA_APP_SITL)
+#if APCAM_XFROBOT_GCU && !defined(CAMERA_APP_SITL)
         const char *native_helper = getenv("CAMERA_APP_Z1_NATIVE_HELPER");
         if (native_helper && *native_helper && !ca_media_ready(_media)) {
-            ca_log("Z1 native capture stopped; exiting for supervisor recovery");
+            ca_log(APCAM_PRODUCT_NAME " native capture stopped; exiting for supervisor recovery");
             return result;
         }
 #endif

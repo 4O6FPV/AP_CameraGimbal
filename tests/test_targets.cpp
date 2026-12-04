@@ -105,6 +105,12 @@ int main(void)
     near(ca_lens1_hfov(1), 54.7f);
     assert(APCAM_MAIN_RESOLUTIONS == APCAM_RES_MASK_1080P);
     assert(APCAM_RECORDING_RESOLUTIONS & APCAM_RES_MASK_2160P);
+#elif APCAM_TARGET == APCAM_TARGET_Z2_MINI
+    near(ca_lens1_hfov(1), 54.7f);
+    assert(APCAM_MAIN_RESOLUTIONS == APCAM_RES_MASK_1080P);
+    assert(APCAM_RECORDING_RESOLUTIONS & APCAM_RES_MASK_2160P);
+    assert(APCAM_XFROBOT_GCU && APCAM_HAVE_XFROBOT && !camera.has_thermal());
+    assert(APCAM_GIMBAL_YAW_MIN == -145.0f && APCAM_GIMBAL_YAW_MAX == 145.0f);
 #elif APCAM_TARGET == APCAM_TARGET_RPI_LIBCAM_CADDX
     near(ca_lens1_hfov(1), 70.0f);
     /* Up to 1080p, the hardware encoder's limit; smaller sizes save bandwidth. */

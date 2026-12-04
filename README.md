@@ -12,6 +12,7 @@ The following hardware is currently supported:
  - SIYI ZT30 (application updates for cameras with the AP launchers installed)
  - SkyDroid C11 (draft media port and SITL camera, see [C11 build and installation](packaging/c11/README.md))
  - XFRobot Z1-Mini
+ - XFRobot Z2-Mini (the Z1-Mini application with Z2-Mini limits; its thermal camera is not supported yet, see [`packaging/z2mini/README.md`](packaging/z2mini/README.md))
  - Raspberry Pi CM4 with an IMX477 CSI camera and CADDX gimbal (see [`packaging/rpi_libcam_caddx/README.md`](packaging/rpi_libcam_caddx/README.md))
 
 Adding support for new hardware is usually fairly straight forward.
@@ -180,7 +181,7 @@ Both `make clean` and `make -f tools/dev.mk sitl-clean` preserve downloaded
 dependencies and toolchains.
 
 `make help` lists the top-level targets: one per camera (`a8`, `mt11`, `zr10`,
-`zt30`, `z1mini`) writing the same package as `make release` into `build/`,
+`zt30`, `z1mini`, `z2mini`) writing the same package as `make release` into `build/`,
 plus `release`, `sitl`, `sitl-run`, `sitl-test`, `dependencies` and `clean`.
 Tests, hardware probes and other developer targets are in `tools/dev.mk` and
 run as `make -f tools/dev.mk <target>`.
@@ -194,7 +195,8 @@ The output is `release/<version>/`, where `<version>` is the latest reachable
 `vX.y` or `vX.y.z` tag (for example, `v1.0.1`). Checkpoint tags such as
 `post-refactor` are ignored.
 Camera folders include the vendor: `SIYI_A8`, `SIYI_MT11`, `SIYI_ZR10`, `SIYI_ZT30` and
-`XFRobot_Z1-Mini` (for example, `release/v1.0/SIYI_A8/`).
+`XFRobot_Z1-Mini` (for example, `release/v1.0/SIYI_A8/`). `XFRobot_Z2-Mini` is built only
+when requested, with `make release RELEASE_TARGETS=Z2-Mini`, until it is verified on hardware.
 
 ZT30 releases contain `SIYI_ZT30_UpgradeSD.bin` for microSD installation and
 AP web updates. Build it with `make release RELEASE_TARGETS=ZT30`. SD installs
