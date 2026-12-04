@@ -161,10 +161,23 @@ z1mini-test: z1mini-test-headers
 	python3 tests/test_z1mini_service.py
 	python3 tests/test_z1mini_service.py --native
 
+# Z2-Mini thermal core probe: a static ARM executable to run on the camera over
+# SSH (see tools/z2mini_thermal_dump.c), and its host self-test.
+.PHONY: z2mini-thermal-dump z2mini-thermal-dump-test
+z2mini-thermal-dump: build/z2mini/thermal-dump
+build/z2mini/thermal-dump: tools/z2mini_thermal_dump.c
+	@test -n "$(Z1MINI_CROSS_COMPILE)" || { echo 'Set Z1MINI_CROSS_COMPILE (tools/install_build_environment.py --targets z2mini)' >&2; exit 1; }
+	mkdir -p $(dir $@)
+	$(Z1MINI_CROSS_COMPILE)gcc -O2 -Wall -Wextra -Werror -std=c11 -static -o $@ $<
+z2mini-thermal-dump-test:
+	mkdir -p build/tests/z2mini-thermal-dump
+	cc -O2 -Wall -Wextra -Werror -std=c11 -o build/tests/z2mini-thermal-dump/host tools/z2mini_thermal_dump.c
+	build/tests/z2mini-thermal-dump/host --self-test build/tests/z2mini-thermal-dump
+
 # The Z2-Mini builds the Z1-Mini backend: run the same checks with its target,
 # names and packages (the simulator test is make sitl-test CAMERA=z2mini).
 .PHONY: z2mini-test
-z2mini-test: z1mini-test-headers
+z2mini-test: z1mini-test-headers z2mini-thermal-dump-test
 	+python3 tests/test_z1mini.py --model z2mini
 	+python3 web/tests/test_z1mini_upgrade.py --model z2mini
 	python3 tests/test_z1mini_4k.py --model z2mini
