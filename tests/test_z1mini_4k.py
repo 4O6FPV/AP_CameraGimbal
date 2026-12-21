@@ -10,6 +10,9 @@ import tempfile
 import time
 from pymavlink.dialects.v20 import ardupilotmega as mav
 from test_z1mini import MCU, MODELS, ROOT, port, run
+import sys
+sys.path.insert(0, str(ROOT))
+from sitl.target_properties import TARGETS  # noqa: E402
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--orientation', choices=('upright', 'inverted'), default='upright')
@@ -17,6 +20,11 @@ parser.add_argument('--model', choices=MODELS, default='z1mini', help='host buil
 args = parser.parse_args()
 # The Z2-Mini helper also sends thermal video as stream 2, served as /video2.
 thermal = args.model == 'z2mini'
+# The helper sends 4K at the target's recording rate: every second sensor frame
+# on the Z2-Mini (15 fps), every frame on the Z1-Mini (30 fps).
+target = TARGETS[args.model]
+uhd_fps = target.get('recording_4k_frame_rate', target['frame_rate'])
+assert uhd_fps == (15 if thermal else 30), uhd_fps
 
 with tempfile.TemporaryDirectory(prefix=args.model + '-4k-') as directory:
     root = Path(directory)
@@ -31,9 +39,11 @@ from pathlib import Path
 root=Path(__file__).parent
 frames=[(root/(size+'.h264')).read_bytes() for size in ['1920x1080','3840x2160','640x480']]
 count=0
+divisor=int(os.environ["TEST_Z1_UHD_DIVISOR"])
 while True:
     # Interleave recording first, preserving each stream's independent clock.
     for stream in ((1,0,2) if os.environ["TEST_Z1_THERMAL"] == "1" else (1,0)):
+        if stream == 1 and count % divisor: continue
         data=frames[stream]
         packet=struct.pack('<IIQII',0x34363248,len(data),1000000+count*100000//3,1,stream)+data
         while packet:
@@ -54,7 +64,7 @@ while True:
     config.write_text(text)
     rtsp_port=port(adjacent=True)
     mcu=MCU();ready=root/'ready'
-    env=dict(os.environ,TEST_Z1_INVERTED=str(int(args.orientation == 'inverted')),TEST_Z1_THERMAL=str(int(thermal)),CAMERA_APP_Z1_NATIVE_HELPER=str(helper),CAMERA_APP_RECORD_ROOT=str(records),
+    env=dict(os.environ,TEST_Z1_INVERTED=str(int(args.orientation == 'inverted')),TEST_Z1_THERMAL=str(int(thermal)),TEST_Z1_UHD_DIVISOR=str(target['frame_rate']//uhd_fps),CAMERA_APP_Z1_NATIVE_HELPER=str(helper),CAMERA_APP_RECORD_ROOT=str(records),
              CAMERA_APP_CAPTURE_ROOT=str(root),CAMERA_APP_READY_PATH=str(ready),CAMERA_APP_RTSP_PORT=str(rtsp_port))
     log=open(root/'app.log','w')
     app=subprocess.Popen([str(ROOT/'camera_app/build'/(args.model+'-host')/'camera-app'),'--uart',mcu.path,'--config',str(config)],
@@ -134,6 +144,11 @@ while True:
             info=json.loads(subprocess.check_output(['ffprobe','-v','error','-count_frames','-select_streams','v:0',
                 '-show_entries','stream=width,height,nb_read_frames','-of','json',str(file)]))['streams'][0]
             assert (info['width'],info['height'])==(3840,2160),info
+            # The recording's clock follows the 4K stream's rate: 90 kHz ticks per frame.
+            pts=[packet['pts'] for packet in json.loads(subprocess.check_output(['ffprobe','-v','error',
+                '-select_streams','v:0','-show_entries','packet=pts','-of','json',str(file)]))['packets']]
+            gaps={b-a for a,b in zip(pts,pts[1:])}
+            assert len(pts)>10 and gaps=={90000//uhd_fps},(uhd_fps,gaps)
             run('ffmpeg','-v','error','-i',str(file),'-f','null','-')
             metadata=file.with_suffix('.jsonl')
             run('python3',str(ROOT/'tools/video_telemetry.py'),str(file),'--output',str(metadata))
@@ -143,7 +158,7 @@ while True:
             assert rows[0]['position']['lat_e7']==-353632610
             assert rows[0]['vehicle_attitude'] is not None
             assert abs(rows[0]['hfov_deg']-54.7)<.001
-        print('PASS native', MODELS[args.model][1], args.orientation, ': simultaneous 1080p live/4K MISB TS, repeated record start/stop, per-frame FC/gimbal telemetry'
+        print('PASS native', MODELS[args.model][1], args.orientation, ': simultaneous 1080p live/4K MISB TS at', uhd_fps, 'fps, repeated record start/stop, per-frame FC/gimbal telemetry'
               + (', thermal /video2' if thermal else ''))
     finally:
         app.terminate()

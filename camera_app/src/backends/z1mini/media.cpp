@@ -345,7 +345,10 @@ int APC_Media_Z1Mini::set_recording(bool active)
         if (n < 0 || n >= (int)sizeof(m->path)) { errno = ENAMETOOLONG; result = -1; goto done; }
         unsigned width, height;
         ca_video_resolution_size(m->config.settings.recording_resolution, &width, &height);
-        if (ca_mp4_open(&m->mp4, m->path, width, height, 30) < 0) { result = -1; goto done; }
+        /* 4K records stream 1, 1080p the live stream 0 (see consume_native). */
+        const unsigned fps = m->config.settings.recording_resolution == CA_VIDEO_2160P
+                                 ? APCAM_RECORDING_4K_FRAME_RATE : APCAM_FRAME_RATE;
+        if (ca_mp4_open(&m->mp4, m->path, width, height, fps) < 0) { result = -1; goto done; }
         m->wait_key = true;
         atomic_store(&m->recording, true);
     } else {

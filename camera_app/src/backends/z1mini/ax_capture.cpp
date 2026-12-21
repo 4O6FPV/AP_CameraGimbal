@@ -56,9 +56,12 @@ static uint64_t mono_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1000ULL + t.tv_nsec / 1000000;
 }
+#ifndef CA_Z1_SOC_TEMPERATURE_PATH
+#define CA_Z1_SOC_TEMPERATURE_PATH "/sys/class/thermal/thermal_zone0/temp"
+#endif
 static int temp(void) {
     int v = 999999;
-    FILE *f = fopen("/sys/class/thermal/thermal_zone0/temp", "r");
+    FILE *f = fopen(CA_Z1_SOC_TEMPERATURE_PATH, "r");
     if (f) {
         if (fscanf(f, "%d", &v) != 1)
             v = 999999;
@@ -349,11 +352,29 @@ static void overlay_frame(unsigned channel, AX_VIDEO_FRAME_S *frame, FILE *out,
 }
 
 struct encoder_worker {
-    unsigned channel, limit, frames;
+    unsigned channel, limit, frames, skipped;
     size_t bytes;
     FILE *out;
     bool framed, failed;
 };
+
+/* Stream 1, the recorded 4K stream, runs at APCAM_RECORDING_4K_FRAME_RATE. Of
+ * the sensor's APCAM_FRAME_RATE frames, it keeps each one that comes at least
+ * UHD_DIVISOR - 1/2 sensor periods after the last one kept: at 15 of 30 fps,
+ * every second frame, 66.7 ms apart, and the next one after a frame the sensor
+ * dropped. The others go back to the VIN unencoded. */
+static_assert(APCAM_RECORDING_4K_FRAME_RATE > 0 &&
+                  APCAM_FRAME_RATE % APCAM_RECORDING_4K_FRAME_RATE == 0,
+              "the 4K frame rate must be a whole fraction of the sensor's");
+#define UHD_DIVISOR (APCAM_FRAME_RATE / APCAM_RECORDING_4K_FRAME_RATE)
+#define UHD_MIN_SPACING_US ((2ULL * UHD_DIVISOR - 1ULL) * 1000000ULL / (2ULL * APCAM_FRAME_RATE))
+static bool uhd_keep(bool *have, uint64_t *kept_pts, uint64_t pts)
+{
+    if (*have && pts - *kept_pts < UHD_MIN_SPACING_US) return false;
+    *have = true;
+    *kept_pts = pts;
+    return true;
+}
 
 static void publish_tracking_luma(AX_VIDEO_FRAME_S *v,FILE *out)
 {
@@ -390,7 +411,9 @@ static void *encode(void *opaque) {
     bool framed = worker->framed;
     int r;
     struct overlay_cache cross= {};
-    uint64_t deadline = framed ? UINT64_MAX : mono_ms() + 15000, first_pts = 0;
+    const unsigned divisor = c ? UHD_DIVISOR : 1U;
+    uint64_t deadline = framed ? UINT64_MAX : mono_ms() + 15000ULL * divisor, first_pts = 0, kept_pts = 0;
+    bool have_kept = false;
     while (worker->frames < worker->limit && !stopped && mono_ms() < deadline) {
         if (temp() >= 75000) {
             puts("thermal stop");
@@ -416,6 +439,12 @@ static void *encode(void *opaque) {
         if (v->u32Width != w || v->u32Height != h || v->enImgFormat != AX_YUV420_SEMIPLANAR) {
             call("AX_VIN_ReleaseYuvFrame", 0, vin, (uintptr_t)&f, 0);
             goto failed;
+        }
+        if (divisor > 1 && !uhd_keep(&have_kept, &kept_pts, v->u64PTS)) {
+            worker->skipped++;
+            if (call("AX_VIN_ReleaseYuvFrame", 0, vin, (uintptr_t)&f, 0))
+                goto failed;
+            continue;
         }
         if (framed) {
             if(c==0 && worker->frames%2==0) publish_tracking_luma(v,worker->out);
@@ -465,9 +494,11 @@ static void *encode(void *opaque) {
             goto failed;
         worker->frames++;
         worker->bytes += n;
-        if (worker->frames % 30 == 0)
-            printf("stream=%u frames=%u bytes=%zu temp=%d pts_span_us=%llu\n", c, worker->frames,
-                   worker->bytes, temp(), (unsigned long long)(pts - first_pts));
+        /* About once a second on each stream. */
+        if (worker->frames % (APCAM_FRAME_RATE / divisor) == 0)
+            printf("stream=%u frames=%u skipped=%u bytes=%zu temp=%d pts_span_us=%llu\n", c,
+                   worker->frames, worker->skipped, worker->bytes, temp(),
+                   (unsigned long long)(pts - first_pts));
     }
     ca_overlay_free(cross.bits);
     return NULL;
@@ -1016,11 +1047,14 @@ int main(int argc, char **argv) {
         attr.stVencAttr.u8OutFifoDepth = 2;
         attr.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
         attr.stRcAttr.s32FirstFrameStartQp = -1;
-        attr.stRcAttr.stH264Cbr = (AX_VENC_H264_CBR_S){.u32Gop = 30,
+        /* One IDR a second on both streams; the 4K encoder is given only the
+         * frames it encodes (see uhd_keep). */
+        const AX_U32 fps = c ? APCAM_RECORDING_4K_FRAME_RATE : APCAM_FRAME_RATE;
+        attr.stRcAttr.stH264Cbr = (AX_VENC_H264_CBR_S){.u32Gop = fps,
                                                        .u32StatTime = 1,
-                                                       .u32SrcFrameRate = 30,
-                                                       .fr32DstFrameRate = 30,
-                                                       .u32BitRate = (AX_U32)(c ? 24000 : 4000),
+                                                       .u32SrcFrameRate = fps,
+                                                       .fr32DstFrameRate = fps,
+                                                       .u32BitRate = (AX_U32)(c ? APCAM_RECORDING_4K_BITRATE_KBPS : 4000),
                                                        .u32MaxQp = 51,
                                                        .u32MinQp = 20,
                                                        .u32MaxIQp = 51,

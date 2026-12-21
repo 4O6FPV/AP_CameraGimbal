@@ -68,6 +68,11 @@
 #define APCAM_LENS2_HEIGHT 192
 #define APCAM_ZOOM_MAX 8.0f
 #define APCAM_FRAME_RATE 30
+/* 4K recordings take every second sensor frame (15 fps) at half the Z1-Mini's
+ * 24 Mbit/s: in still air, recording 4K at 30 fps heated the SoC past 70 C with
+ * the fan running, while recording 1080p kept it near 33 C. */
+#define APCAM_RECORDING_4K_FRAME_RATE 15
+#define APCAM_RECORDING_4K_BITRATE_KBPS 12000
 /* IMX415 mounting correction: sensor callback bits 0/1 mirror/flip.
  * Inverting the mount adds a 180-degree rotation to the normal correction. */
 #define APCAM_SENSOR_MIRROR_FLIP_UPRIGHT 3

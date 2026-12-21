@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The Z2-Mini supervisor runs the cooling fan (GPIO 75) as XFRobot's
-application does: on from a 60.0 C SoC until it is back to 55.0 C. The
+"""The Z2-Mini supervisor runs the cooling fan (GPIO 75) from start-up and
+turns it off only while the SoC is below 10.0 C, on again from 15.0 C. The
 Z1-Mini build leaves GPIO 75 alone."""
 from pathlib import Path
 import re
@@ -17,11 +17,14 @@ match = re.search(r'^FAN_GPIO=.*?^fan_control\(\)\n\{\n.*?^\}\n', service, re.S 
 assert match, 'fan_control is missing from service.sh'
 function = match.group(0)
 
-# Only the Z2-Mini package sets the model the fan loop starts for.
+# Only the Z2-Mini package sets the model the fan starts for: once before the
+# card, the ISP and the web server, then in its loop.
 for model in ('z1mini', 'z2mini'):
     script = for_model(service.encode(), model).decode()
     assert f'MODEL={model}\n' in script, model
-    assert 'if [ "$MODEL" = z2mini ]; then\n    (while :; do fan_control; sleep 2; done)' in script, model
+    first = script.index('[ "$MODEL" != z2mini ] || fan_control\n')
+    loop = script.index('if [ "$MODEL" = z2mini ]; then\n    (while :; do fan_control; sleep 2; done)')
+    assert script.index('controller_running; then') < first < script.index('\nmount_whole_card\n') < loop, model
 
 STEPS = r'''
 step() { echo "$1" >"$SOC_TEMP"; fan_control 2>>"$LOG"; cat "$FAN_GPIO/gpio75/value"; }
@@ -39,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix='z2mini-fan-') as directory:
         if exported:
             (gpio / 'gpio75').mkdir()
             (gpio / 'gpio75/direction').write_text('in\n')
-            (gpio / 'gpio75/value').write_text('1\n')
+            (gpio / 'gpio75/value').write_text('0\n')
         log = root / 'log'
         log.write_text('')
         env = {'PATH': '/usr/bin:/bin', 'FAN_GPIO': str(gpio), 'SOC_TEMP': str(root / 'temp'), 'LOG': str(log)}
@@ -47,15 +50,28 @@ with tempfile.TemporaryDirectory(prefix='z2mini-fan-') as directory:
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
         return result.stdout.split(), log.read_text(), gpio
 
-    # Hysteresis: off until 60.0 C, on until 55.0 C; readings that are not
-    # numbers change nothing. The first call sets the pin to an output, off.
+    # The first call sets the pin to an output, on, whatever the temperature.
+    # Then: off below 10.0 C, on again from 15.0 C; readings that are not
+    # numbers change nothing, and a SoC below 0 C counts as cold.
     values, log, gpio = run('''
-for t in 45000 59999 60000 58000 55001 55000 57000 59999 61000 x 61000; do step $t; done
+for t in 45000 80000 10000 9999 12000 14999 15000 x 9000 -3000 x 14000 15500 70000; do step $t; done
 ''', exported=True)
-    assert values == ['0', '0', '1', '1', '1', '0', '0', '0', '1', '1', '1'], values
+    assert values == ['1', '1', '1', '0', '0', '0', '1', '1', '0', '0', '0', '0', '1', '1'], values
     assert (gpio / 'gpio75/direction').read_text() == 'out\n'
-    assert log.splitlines() == ['Cooling fan on: SoC 60 C', 'Cooling fan off: SoC 55 C',
-                                'Cooling fan on: SoC 61 C'], log
+    assert log.splitlines() == ['Cooling fan on at start-up', 'Cooling fan off: SoC 9 C',
+                                'Cooling fan on: SoC 15 C', 'Cooling fan off: SoC 9 C',
+                                'Cooling fan on: SoC 15 C'], log
+
+    # Cold at start-up: on first, then off at the first reading.
+    values, log, _ = run('for t in -12000 -2000 16000; do step $t; done', exported=True)
+    assert values == ['0', '0', '1'], values
+    assert log.splitlines() == ['Cooling fan on at start-up', 'Cooling fan off: SoC -12 C',
+                                'Cooling fan on: SoC 16 C'], log
+
+    # No temperature to read: the fan stays on.
+    values, log, _ = run('fan_control 2>>"$LOG"; fan_control 2>>"$LOG"; cat "$FAN_GPIO/gpio75/value"',
+                         exported=True)
+    assert values == ['1'] and log.splitlines() == ['Cooling fan on at start-up'], (values, log)
 
     # Exported on first use when it is not yet; the fake export cannot create
     # the pin, so it is reported missing once and never tried again.
@@ -65,4 +81,5 @@ echo 70000 >"$SOC_TEMP"; fan_control 2>>"$LOG"; fan_control 2>>"$LOG"; fan_contr
     assert (gpio / 'export').read_text() == '75\n', (gpio / 'export').read_text()
     assert log.splitlines() == ['Cooling fan GPIO 75 unavailable; the fan stays off'], log
 
-print('PASS Z2-Mini cooling fan: on at 60 C, off at 55 C, exported on first use; not on the Z1-Mini')
+print('PASS Z2-Mini cooling fan: on from start-up, off below 10 C, on again at 15 C, '
+      'exported on first use; not on the Z1-Mini')

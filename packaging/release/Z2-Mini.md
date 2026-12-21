@@ -6,9 +6,10 @@ Firmware: **{filename}**. Source revision: `{revision}`.
 This is the Z1-Mini application built for the Z2-Mini: **1080p live video**
 and separate **1080p or 4K recording** from the RGB camera, and **thermal
 video** on `/video2` (black and white, no temperatures). The overlay keeps
-XFRobot's kernel, root filesystem, AX libraries and calibration. Thermal video
-and 1080p recording are verified on Z2-Mini hardware; 4K recording and a flight
-controller link are not yet: complete the checks in step 4 before flying.
+XFRobot's kernel, root filesystem, AX libraries and calibration. 4K records at
+15 fps and 12 Mbit/s, to keep the camera cool. Thermal video, 1080p recording
+and a flight controller on UART2 are verified on Z2-Mini hardware; 4K
+recording is not yet: complete the checks in step 4 before flying.
 
 ## Before you start
 
@@ -87,7 +88,7 @@ After two minutes open `http://192.168.144.108/` and log in as
    `video2`; `rtsp://192.168.144.108:8554/video1` and `/video2` play.
 3. **Centre** works, yaw stops at 145 degrees each way and pitch reaches 90
    degrees down and 30 up.
-4. With a microSD card in, recordings at 1080p and at 4K (**Parameters**) play.
+4. With a microSD card in, recordings at 1080p and at 4K, 15 fps (**Parameters**), play.
 5. Inverted mounting (**Parameters**, then restart the camera app) gives
    upright video and correct pan and tilt.
 6. A flight controller moves the gimbal, connected by Ethernet (MAVLink on
@@ -95,9 +96,9 @@ After two minutes open `http://192.168.144.108/` and log in as
    `SERIALx_PROTOCOL` 2, `SERIALx_BAUD` 115), with `MNT1_TYPE` 6 and
    `CAM1_TYPE` 6.
 7. After 15 minutes of 4K recording the SoC temperature on **Status** stays
-   below 70 °C. The cooling fan runs from 60 °C until the SoC is back to
-   55 °C, as on the stock firmware; video stops at 75 °C and restarts by
-   itself below 60 °C, while gimbal control and MAVLink carry on.
+   below 70 °C. The cooling fan runs from start-up and stops only while the
+   SoC is below 10 °C; video stops at 75 °C and restarts by itself below
+   60 °C, while gimbal control and MAVLink carry on.
 8. After a power cycle the camera answers at the same address with the same
    settings.
 

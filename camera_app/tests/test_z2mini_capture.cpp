@@ -1,11 +1,15 @@
 /* Exercise the native helper without AX hardware: waits that a clock change
- * ends early, the cached tracking read, and the Z2-Mini thermal encoder. */
+ * ends early, the cached tracking read, the Z2-Mini thermal encoder, and the
+ * 4K stream at half the sensor's frame rate. */
+static char test_soc_path[64] = "/nonexistent";
+#define CA_Z1_SOC_TEMPERATURE_PATH test_soc_path
 #define main capture_main
 #define dlsym test_dlsym
 #include "../src/backends/z1mini/ax_capture.cpp"
 #undef dlsym
 #undef main
 #include <assert.h>
+#include <algorithm>
 #include <vector>
 
 #define QUEUE_EMPTY ((int)0x80070222U)    /* AX_VENC_GetStream after a clock change */
@@ -28,18 +32,23 @@ static int next_result(std::vector<int> &results)
     results.erase(results.begin());
     return result;
 }
+/* Encoder input per channel: 0 live 1080p, 1 4K, 2 thermal. */
+static unsigned channel_sends[3];
+static std::vector<uint64_t> channel_pts[3];
 static int send_frame(uintptr_t channel, uintptr_t frame, uintptr_t timeout, uintptr_t unused)
 {
     (void)unused;
-    assert(channel == THERMAL_CHANNEL && timeout == 1000);
+    assert(channel <= THERMAL_CHANNEL && timeout == 1000);
     send_calls++;
     memcpy(&sent, reinterpret_cast<const void *>(frame), sizeof(sent));
+    channel_sends[channel]++;
+    channel_pts[channel].push_back(sent.stVFrame.u64PTS);
     return next_result(send_results);
 }
 static int get_stream(uintptr_t channel, uintptr_t output, uintptr_t timeout, uintptr_t unused)
 {
     (void)unused;
-    assert(channel == THERMAL_CHANNEL && timeout == 1000);
+    assert(channel <= THERMAL_CHANNEL && timeout == 1000);
     stream_calls++;
     const int result = next_result(stream_results);
     if (result) return result;
@@ -51,8 +60,33 @@ static int get_stream(uintptr_t channel, uintptr_t output, uintptr_t timeout, ui
 }
 static int release_stream(uintptr_t channel, uintptr_t, uintptr_t, uintptr_t)
 {
-    assert(channel == THERMAL_CHANNEL);
+    assert(channel <= THERMAL_CHANNEL);
     release_stream_calls++;
+    return 0;
+}
+/* The sensor: VIN channel 0 is 4K, 1 is 1080p, both at APCAM_FRAME_RATE.
+ * Frame numbers listed in vin_dropped never arrive. */
+static unsigned vin_frame[2], vin_gets[2], vin_releases[2];
+static std::vector<unsigned> vin_dropped;
+static uint64_t vin_pts(unsigned frame) { return 5000000 + frame * 1000000ULL / APCAM_FRAME_RATE; }
+static int get_yuv_frame(uintptr_t pipe, uintptr_t channel, uintptr_t output, uintptr_t timeout)
+{
+    assert(pipe == 0 && channel <= 1 && timeout == 1000);
+    while (std::find(vin_dropped.begin(), vin_dropped.end(), vin_frame[channel]) != vin_dropped.end())
+        vin_frame[channel]++;
+    AX_VIDEO_FRAME_S &v = reinterpret_cast<AX_IMG_INFO_T *>(output)->tFrameInfo.stVFrame;
+    v.u32Width = channel ? 1920 : 3840;
+    v.u32Height = channel ? 1080 : 2160;
+    v.u32PicStride[0] = v.u32Width;
+    v.enImgFormat = AX_YUV420_SEMIPLANAR;
+    v.u64PTS = vin_pts(vin_frame[channel]++);
+    vin_gets[channel]++;
+    return 0;
+}
+static int release_yuv_frame(uintptr_t pipe, uintptr_t channel, uintptr_t, uintptr_t)
+{
+    assert(pipe == 0 && channel <= 1);
+    vin_releases[channel]++;
     return 0;
 }
 /* Like the SDK's pool: THERMAL_BLOCKS blocks, each out until released. */
@@ -104,6 +138,8 @@ void *test_dlsym(void *handle, const char *name) noexcept
         {"AX_VENC_SendFrame", reinterpret_cast<void *>(send_frame)},
         {"AX_VENC_GetStream", reinterpret_cast<void *>(get_stream)},
         {"AX_VENC_ReleaseStream", reinterpret_cast<void *>(release_stream)},
+        {"AX_VIN_GetYuvFrame", reinterpret_cast<void *>(get_yuv_frame)},
+        {"AX_VIN_ReleaseYuvFrame", reinterpret_cast<void *>(release_yuv_frame)},
         {"AX_POOL_GetBlock", reinterpret_cast<void *>(pool_get)},
         {"AX_POOL_GetBlockVirAddr", reinterpret_cast<void *>(pool_address)},
         {"AX_POOL_Handle2PhysAddr", reinterpret_cast<void *>(pool_physical)},
@@ -293,6 +329,69 @@ static void test_thermal_spacing()
     assert(kept_per_second(60, 0, &shortest, &longest) == 30);
 }
 
+/* The 4K stream keeps every second sensor frame. */
+static void test_uhd_spacing()
+{
+    static_assert(APCAM_FRAME_RATE == 30 && APCAM_RECORDING_4K_FRAME_RATE == 15 && UHD_DIVISOR == 2 &&
+                      UHD_MIN_SPACING_US == 50000 && APCAM_RECORDING_4K_BITRATE_KBPS == 12000,
+                  "Z2-Mini 4K: 15 fps at 12 Mbit/s");
+    bool have = false;
+    uint64_t kept = 0;
+    std::vector<uint64_t> times;
+    for (unsigned i = 0; i < 3 * APCAM_FRAME_RATE; i++)
+        if (uhd_keep(&have, &kept, vin_pts(i))) times.push_back(vin_pts(i));
+    assert(times.size() == 3 * APCAM_RECORDING_4K_FRAME_RATE && times[0] == vin_pts(0));
+    for (size_t i = 1; i < times.size(); i++)
+        assert(times[i] - times[i - 1] >= 66666 && times[i] - times[i - 1] <= 66667);
+    /* The first frame is kept whatever its time, then every second one. */
+    have = false;
+    assert(uhd_keep(&have, &kept, 0) && !uhd_keep(&have, &kept, 33333) && uhd_keep(&have, &kept, 66667));
+    /* After a frame the sensor dropped, the next one; a clock that goes back
+     * keeps the frame rather than stalling the stream. */
+    assert(uhd_keep(&have, &kept, 166667) && !uhd_keep(&have, &kept, 200000));
+    assert(uhd_keep(&have, &kept, 10) && !uhd_keep(&have, &kept, 33343));
+}
+
+/* The encoder loop: live 1080p gets every frame; 4K every second one, and every
+ * frame goes back to the VIN. */
+static void test_uhd_encode()
+{
+    char path[] = "/tmp/z2mini-soc-XXXXXX";
+    const int fd = mkstemp(path);
+    assert(fd >= 0 && write(fd, "40000\n", 6) == 6 && close(fd) == 0);
+    snprintf(test_soc_path, sizeof(test_soc_path), "%s", path);
+    for (unsigned c = 0; c < 2; c++) {
+        const unsigned vin = c ? 0 : 1, sends = channel_sends[c];
+        channel_pts[c].clear();
+        /* The sensor drops frame 12, which the 4K stream would have kept. */
+        vin_dropped = {12};
+        struct encoder_worker worker = {};
+        worker.channel = c;
+        worker.limit = 20;
+        worker.out = tmpfile();
+        worker.framed = false;
+        assert(worker.out);
+        encode(&worker);
+        assert(!worker.failed && !stopped && worker.frames == 20);
+        assert(channel_sends[c] - sends == 20 && channel_pts[c].size() == 20);
+        assert(vin_releases[vin] == vin_gets[vin] && worker.skipped == vin_gets[vin] - 20);
+        /* 1080p: frames 0 to 20 but 12. 4K: 0, 2, ... 10, 13, 15, ... 39. */
+        assert(vin_gets[vin] == (c ? 39U : 20U) && worker.skipped == (c ? 19U : 0U));
+        unsigned gaps = 0;
+        for (size_t i = 1; i < channel_pts[c].size(); i++) {
+            const uint64_t gap = channel_pts[c][i] - channel_pts[c][i - 1];
+            if (c ? gap >= 66666 && gap <= 66667 : gap >= 33333 && gap <= 33334) continue;
+            assert(gap == (c ? 100000U : 66667U));
+            gaps++;
+        }
+        assert(gaps == 1);
+        assert(ftell(worker.out) == (long)(20 * sizeof(encoded)));
+        fclose(worker.out);
+    }
+    vin_dropped.clear();
+    unlink(path);
+}
+
 int main(void)
 {
     setbuf(stdout, NULL);
@@ -301,6 +400,9 @@ int main(void)
     test_frames_and_pictures();
     test_thermal_encode();
     test_thermal_spacing();
-    puts("PASS Z2-Mini capture: clock-change waits, cached tracking read, thermal frames, encoder and frame spacing");
+    test_uhd_spacing();
+    test_uhd_encode();
+    puts("PASS Z2-Mini capture: clock-change waits, cached tracking read, thermal frames, encoder and frame spacing, "
+         "4K at 15 fps");
     return 0;
 }

@@ -75,9 +75,12 @@ mount_whole_card()
     done
     whole_card=
 }
-# The Z2-Mini cools its SoC with a fan on GPIO 75. XFRobot's application
-# runs it from 60.0 C until the SoC is back to 55.0 C; this does the same,
-# every two seconds, whether or not camera-app is running.
+# The Z2-Mini cools its SoC with a fan on GPIO 75, which is either off or at
+# full speed. XFRobot's application runs it from 60.0 C until the SoC is back
+# to 55.0 C, but in still air 4K recording outran a fan started at 60 C. So
+# this turns it on at start-up and off only while the SoC is below 10.0 C, on
+# again from 15.0 C; every two seconds, whether or not camera-app is running.
+# A reading that is not a number changes nothing.
 FAN_GPIO=${FAN_GPIO:-/sys/class/gpio}
 SOC_TEMP=${SOC_TEMP:-/sys/class/thermal/thermal_zone0/temp}
 fan=
@@ -86,21 +89,22 @@ fan_control()
     [ "$fan" != missing ] || return 0
     if [ -z "$fan" ]; then
         [ -d "$FAN_GPIO/gpio75" ] || echo 75 >"$FAN_GPIO/export" 2>/dev/null
-        if ! { echo out >"$FAN_GPIO/gpio75/direction" && echo 0 >"$FAN_GPIO/gpio75/value"; } 2>/dev/null; then
+        if ! { echo out >"$FAN_GPIO/gpio75/direction" && echo 1 >"$FAN_GPIO/gpio75/value"; } 2>/dev/null; then
             echo 'Cooling fan GPIO 75 unavailable; the fan stays off' >&2
             fan=missing
             return 0
         fi
-        fan=off
+        fan=on
+        echo 'Cooling fan on at start-up' >&2
     fi
     temperature=$(cat "$SOC_TEMP" 2>/dev/null) || return 0
-    case $temperature in ''|*[!0-9]*) return 0 ;; esac
-    if [ "$fan" = off ] && [ "$temperature" -ge 60000 ]; then
-        echo 1 >"$FAN_GPIO/gpio75/value" && fan=on &&
-            echo "Cooling fan on: SoC $((temperature / 1000)) C" >&2
-    elif [ "$fan" = on ] && [ "$temperature" -le 55000 ]; then
+    case ${temperature#-} in ''|*[!0-9]*) return 0 ;; esac
+    if [ "$fan" = on ] && [ "$temperature" -lt 10000 ]; then
         echo 0 >"$FAN_GPIO/gpio75/value" && fan=off &&
             echo "Cooling fan off: SoC $((temperature / 1000)) C" >&2
+    elif [ "$fan" = off ] && [ "$temperature" -ge 15000 ]; then
+        echo 1 >"$FAN_GPIO/gpio75/value" && fan=on &&
+            echo "Cooling fan on: SoC $((temperature / 1000)) C" >&2
     fi
 }
 stop_child()
@@ -174,6 +178,8 @@ if controller_running; then
     echo 'A controller is already running; refusing concurrent UART ownership' >&2
     exit 1
 fi
+# The Z2-Mini's fan first, before anything that can wait; its loop starts below.
+[ "$MODEL" != z2mini ] || fan_control
 mkdir -p "$CONFIG_ROOT"
 ifconfig lo 127.0.0.1 up
 # The vendor mounts its card at /mnt/mmc. Do not create output paths on rootfs.

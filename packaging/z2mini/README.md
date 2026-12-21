@@ -14,9 +14,12 @@ Install, check and recover the camera with the numbered steps in
   video, 1080p or 4K recording and thermal video pass the Z1-Mini software
   tests for this target.
 - On one Z2-Mini (XFRobot's standard `z2mini.gcu` build), installation, live
-  video, gimbal control, inverted mounting, a power cycle, thermal video and
-  1080p recording to a microSD card without a partition table work. 4K
-  recording and a flight controller link are not yet verified there.
+  video, gimbal control, inverted mounting, a power cycle, thermal video,
+  1080p recording to a microSD card without a partition table and MAVLink to
+  a flight controller on UART2 work. 4K recording at 15 fps is not yet
+  verified there (see Cooling).
+- 4K recordings take every second sensor frame, 15 fps, at 12 Mbit/s: half
+  the Z1-Mini's frame rate and bit rate. Live video stays at 30 fps.
 - Thermal video is `/video2` (and the Live page's second stream): the capture
   helper reads the core over USB, scales the core's own 8-bit picture (white
   hot) to 640x480 and encodes every second of the core's 50 frames a second,
@@ -27,10 +30,20 @@ Install, check and recover the camera with the numbered steps in
 
 ## Cooling
 
-The SoC's fan is on GPIO 75. XFRobot's application switches it on at 60.0 °C
-and off at 55.0 °C; the supervisor (`service.sh`) does the same every two
-seconds, whether or not camera-app runs, and logs each change. Without it,
-4K recording took the SoC from 54 °C to 75 °C in ten minutes on the bench.
+The SoC's fan is on GPIO 75, and is either off or at full speed. XFRobot's
+application switches it on at 60.0 °C and off at 55.0 °C. On the bench, in
+still air at about 18 °C, 4K recording at 30 fps took the SoC from 54 °C to
+75 °C in ten minutes without the fan, and past 70 °C with the fan started at
+60 °C, still rising. So the supervisor (`service.sh`) switches the fan on as
+it starts and off only while the SoC is below 10.0 °C, on again from 15.0 °C.
+It checks every two seconds, whether or not camera-app runs, and logs each
+change.
+
+The heat came with recording 4K rather than encoding it: the helper encodes
+4K at all times, and with 1080p recording the SoC stayed near 33 °C. So 4K now
+records half the frames at half the bit rate (above), which halves what is
+written to the card.
+
 The capture helper still stops at 75 °C: camera-app then keeps the gimbal and
 MAVLink running and restarts video once the SoC is below 60 °C, rather than
 exiting.

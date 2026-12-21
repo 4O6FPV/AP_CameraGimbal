@@ -203,6 +203,15 @@
 #ifndef APCAM_HAVE_XFROBOT_UART2
 #define APCAM_HAVE_XFROBOT_UART2 0
 #endif
+/* XFRobot AX620A native capture: the frame rate of the 4K stream, which is
+ * recorded, as a whole fraction of the sensor's APCAM_FRAME_RATE, and its bit
+ * rate. The 1080p live stream always runs at APCAM_FRAME_RATE. */
+#ifndef APCAM_RECORDING_4K_FRAME_RATE
+#define APCAM_RECORDING_4K_FRAME_RATE APCAM_FRAME_RATE
+#endif
+#ifndef APCAM_RECORDING_4K_BITRATE_KBPS
+#define APCAM_RECORDING_4K_BITRATE_KBPS 24000
+#endif
 /* Targets that can upload photos and recordings to a cloud service set this to
  * 1, and the default locations of the credentials file (in rclone's format) and
  * of the PEM bundle of CA certificates the service must chain to. */
