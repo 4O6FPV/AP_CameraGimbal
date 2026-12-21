@@ -240,7 +240,8 @@ timer covers automatic and web-triggered recording as well as MAVLink commands.
 Stream and recording resolutions are target-specific: MT11 and A8 offer
 `1280x720`, `1920x1080` and `3840x2160`; ZR10 offers `1280x720`, `1920x1080`
 and `2560x1440`; Z1-Mini streams at `1920x1080` and records at `1920x1080` or
-`3840x2160` (the Z2-Mini records `3840x2160` at 15 fps, to run cooler).
+`3840x2160` (the Z2-Mini records `3840x2160` at 15 fps, to run cooler, and
+takes photos: a JPEG of a 4K frame and one of the thermal picture).
 Each RTSP codec accepts `h264` or `h265`. Recording uses separate
 encoders. On MT11 the main stream and recordings default to H.265, and the
 secondary stream defaults to H.264. Select the recording codec independently

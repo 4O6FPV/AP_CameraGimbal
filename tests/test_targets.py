@@ -80,7 +80,9 @@ with tempfile.TemporaryDirectory(prefix='apcam-target-test-') as temp:
                     recovered = transform(target, channel, inverted, converted, rates=rates, inverse=True)
                     assert list(vector) == recovered
 z1, z2 = TARGETS['z1mini'], TARGETS['z2mini']
-z2_only = {'name', 'product_name', 'model_name', 'target_id', 'gimbal_yaw_min', 'gimbal_yaw_max'}
+# The Z2-Mini takes photos, from its native capture helper.
+z2_only = {'name', 'product_name', 'model_name', 'target_id', 'gimbal_yaw_min', 'gimbal_yaw_max',
+           'have_photo'}
 # The Z2-Mini adds its thermal core: video only, as lens 2 on /video2.
 z2_thermal = {'num_lenses', 'stream2_lens_mask', 'thermal_frame_rate', 'thermal_stream_width',
               'thermal_stream_height'}
@@ -98,6 +100,7 @@ assert z2['have_xfrobot_uart2'] == 1 and all(not target.get('have_xfrobot_uart2'
 assert (z2['lens2_width'], z2['lens2_height'], z2['thermal_stream_width'], z2['thermal_stream_height'],
         z2['thermal_frame_rate']) == (256, 192, 640, 480, 25)
 assert (z2['frame_rate'], z2['recording_4k_frame_rate'], z2['recording_4k_bitrate_kbps']) == (30, 15, 12000)
+assert (z1['have_photo'], z2['have_photo']) == (0, 1)
 print('PASS target compiler exports, profile defaults, orthogonal mappings and known calibration vectors')
 
 # The Windows packaged self-test must accept each native thermal geometry

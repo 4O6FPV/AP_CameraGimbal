@@ -291,7 +291,12 @@ def main():
             command(mav.MAV_CMD_REQUEST_CAMERA_INFORMATION)
             info = receive('CAMERA_INFORMATION')
             assert bytes(info.model_name).rstrip(b'\0') == f'XFRobot {product}'.encode(), info
-            assert info.flags == mav.CAMERA_CAP_FLAGS_CAPTURE_VIDEO | mav.CAMERA_CAP_FLAGS_HAS_VIDEO_STREAM
+            # The Z2-Mini also takes photos, in either mode.
+            photo_flags = (mav.CAMERA_CAP_FLAGS_CAPTURE_IMAGE | mav.CAMERA_CAP_FLAGS_HAS_MODES |
+                           mav.CAMERA_CAP_FLAGS_CAN_CAPTURE_IMAGE_IN_VIDEO_MODE |
+                           mav.CAMERA_CAP_FLAGS_CAN_CAPTURE_VIDEO_IN_IMAGE_MODE) if model == 'z2mini' else 0
+            assert info.flags == (mav.CAMERA_CAP_FLAGS_CAPTURE_VIDEO | mav.CAMERA_CAP_FLAGS_HAS_VIDEO_STREAM |
+                                  photo_flags), info.flags
             receive('COMMAND_ACK')
             command(mav.MAV_CMD_REQUEST_MESSAGE, 154, mav.MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS)
             a = receive('GIMBAL_DEVICE_ATTITUDE_STATUS')
@@ -386,9 +391,13 @@ def main():
             # The web UI asks camera-app over local MAVLink TCP: not logged.
             app_log.flush()
             assert 'connected from 127.0.0.1' not in (root/'app.log').read_text()
-            # These cameras take no photos: no capture button that always fails.
+            # The Z2-Mini takes photos; the Z1-Mini does not, and shows no capture
+            # button that always fails.
             sensors = request('/sensors')
-            assert 'action=/sensors/capture' not in sensors and 'takes no photos yet' in sensors, sensors
+            if model == 'z2mini':
+                assert 'action=/sensors/capture' in sensors and 'takes no photos yet' not in sensors, sensors
+            else:
+                assert 'action=/sensors/capture' not in sensors and 'takes no photos yet' in sensors, sensors
             live = request('/live')
             token = re.search(r'data-csrf="([a-f0-9]+)"', live)[1]
             connection = http.client.HTTPConnection('127.0.0.1', webport, timeout=5)

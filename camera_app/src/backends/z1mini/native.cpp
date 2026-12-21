@@ -32,8 +32,15 @@ static int receive_exact(int fd, void *data, size_t size, const atomic_bool *sto
 
 int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
                          ca_z1_native_frame_fn publish, ca_z1_native_exposure_fn exposure, void *opaque,
-                         struct ca_z1_overlay_control *overlay, bool inverted, ca_z1_native_tracking_fn tracking)
+                         struct ca_z1_overlay_control *overlay, bool inverted, ca_z1_native_tracking_fn tracking,
+                         struct ca_z1_photo_control *photo, ca_z1_native_photo_fn photo_reply)
 {
+    /* Until this helper says which lenses it can photograph; a request meant
+     * for the last one is not sent to it. */
+    if (photo) {
+        atomic_store(&photo->supported, 0U);
+        atomic_store(&photo->request, 0U);
+    }
     int sockets[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets)) return -1;
     long max_fd = sysconf(_SC_OPEN_MAX);
@@ -70,6 +77,11 @@ int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
     size_t overlay_request_offset=0;
     uint32_t next_overlay_sequence=0, awaiting_overlay_sequence=0;
     unsigned overlay_wait_frames=0;
+    /* A photo request goes out whole, never between the bytes of an overlay
+     * request, nor the other way round. */
+    bool pending_photo=false;
+    struct ca_z1_photo_request photo_request= {};
+    size_t photo_request_offset=0;
     while (!atomic_load(stop)) {
         /* A live helper can lose an acknowledgement while still producing
          * video. Retry after three seconds of frames rather than leaving the
@@ -78,7 +90,7 @@ int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
             awaiting_overlay=false;
             overlay_wait_frames=0;
         }
-        if (overlay && overlay_supported && !awaiting_overlay && !pending_overlay &&
+        if (overlay && overlay_supported && !awaiting_overlay && !pending_overlay && !pending_photo &&
             atomic_load(&overlay->applied)==-EINPROGRESS) {
             if (++next_overlay_sequence==0) ++next_overlay_sequence;
             overlay_request=(struct ca_z1_overlay_request){
@@ -106,8 +118,62 @@ int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
                 pending_overlay=false;
             }
         }
+        if (photo && !pending_photo && !pending_overlay && atomic_load(&photo->supported)) {
+            const unsigned asked=atomic_exchange(&photo->request,0U);
+            if (asked) {
+                photo_request=(struct ca_z1_photo_request){
+                    .sequence=asked>>2,
+                    .lenses=(uint8_t)(asked&CA_Z1_PHOTO_LENSES),
+                    .kind=CA_Z1_NATIVE_PHOTO_KIND,
+                    .reserved={0,0},
+                };
+                photo_request_offset=0;
+                pending_photo=true;
+            }
+        }
+        if (pending_photo) {
+            ssize_t sent=send(sockets[0],(const uint8_t *)&photo_request+photo_request_offset,
+                              sizeof(photo_request)-photo_request_offset,
+                              MSG_NOSIGNAL|MSG_DONTWAIT);
+            if (sent>0) {
+                photo_request_offset+=(size_t)sent;
+                if (photo_request_offset==sizeof(photo_request)) pending_photo=false;
+            } else if (sent<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) {
+                const int error=errno;
+                pending_photo=false;
+                for (unsigned lens=1; lens<=CA_Z1_PHOTO_THERMAL; lens<<=1)
+                    if ((photo_request.lenses&lens) && photo_reply)
+                        photo_reply(opaque,photo_request.sequence,lens,NULL,0,(uint64_t)error);
+            }
+        }
         struct ca_z1_native_header header;
         if (receive_exact(sockets[0], &header, sizeof(header), stop)) break;
+        if (header.magic==CA_Z1_NATIVE_PHOTO_MAGIC) {
+            if (header.pts==CA_Z1_NATIVE_PHOTO_READY && !header.size && !header.stream) {
+                if (header.key&~CA_Z1_PHOTO_LENSES) break;
+                if (photo) atomic_store(&photo->supported,header.key);
+                ca_log("Z1 native capture helper takes photos:%s%s",
+                       (header.key&CA_Z1_PHOTO_COLOR) ? " 4K" : "",
+                       (header.key&CA_Z1_PHOTO_THERMAL) ? " thermal" : (header.key ? "" : " none"));
+                continue;
+            }
+            if ((header.stream!=1 && header.stream!=2) || header.size>CA_Z1_NATIVE_MAX_FRAME ||
+                (!header.size && (!header.pts || header.pts>4095))) {
+                ca_log("Z1 native capture helper sent an invalid photo header");
+                break;
+            }
+            const unsigned lens=header.stream==2 ? CA_Z1_PHOTO_THERMAL : CA_Z1_PHOTO_COLOR;
+            if (header.size > capacity) {
+                unsigned char *next = (unsigned char*)(realloc(frame, header.size));
+                if (!next) break;
+                frame = next;
+                capacity = header.size;
+            }
+            if (header.size && receive_exact(sockets[0], frame, header.size, stop)) break;
+            if (photo_reply)
+                photo_reply(opaque, header.key, lens, header.size ? frame : NULL, header.size, header.pts);
+            continue;
+        }
         if (header.magic==CA_Z1_NATIVE_OVERLAY_MAGIC) {
             if (header.size || header.stream>1 || header.key>4095) break;
             if (header.pts==CA_Z1_NATIVE_OVERLAY_READY && !header.key) {
@@ -174,6 +240,7 @@ int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
         if (awaiting_overlay && overlay_wait_frames < 180) overlay_wait_frames++;
     }
     if (atomic_load(stop)) result = 0;
+    if (photo) atomic_store(&photo->supported, 0U);
     free(frame);
     close(sockets[0]);
     kill(child, SIGTERM);

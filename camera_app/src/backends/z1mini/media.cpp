@@ -10,6 +10,8 @@
 #include "camera_app/live_video_server.h"
 #include "camera_app/rtsp.h"
 #include "camera_app/mp4.h"
+#include "camera_app/metadata.h"
+#include "camera_app/still.h"
 #include "camera_app/video_metadata.h"
 #include "camera_app/log.h"
 #include <errno.h>
@@ -46,14 +48,29 @@
  * gimbal and MAVLink down. */
 #define Z1_NATIVE_HOT_MC 70000
 #define Z1_NATIVE_COOLED_MC 60000
+/* A photo is the next frame of each lens, and its JPEG takes tens of
+ * milliseconds; the helper answers any lens still waiting after two seconds. */
+#define Z1_PHOTO_WAIT_MS 3000U
+
+/* One lens's answer to the latest photo request: its JPEG, or an error. */
+struct z1_photo { uint8_t *jpeg; size_t size; int error; };
 
 class APC_Media_Z1Mini;
 struct APC_Media_Z1Mini_State {
     struct ca_media_config config;
     struct ca_z1_overlay_control overlay;
+    /* Photos: one capture at a time (photo_lock); the receiver thread files the
+     * helper's answers under photo_reply_lock. photos[0] is the 4K colour
+     * camera's, photos[1] the thermal camera's. */
+    struct ca_z1_photo_control photo;
+    pthread_mutex_t photo_lock, photo_reply_lock;
+    pthread_cond_t photo_replied;
+    uint32_t photo_sequence;
+    unsigned photo_waiting;
+    struct z1_photo photos[2];
     atomic_bool stop, ready, recording;
     pthread_t thread;
-    bool started, wait_key, have_pts, have_thermal_pts;
+    bool started, wait_key, have_pts, have_thermal_pts, native;
     unsigned streams_seen;
     pthread_mutex_t lock;
     struct ca_rtsp *rtsp;
@@ -86,6 +103,10 @@ public:
         return std::unique_ptr<APC_Media_Backend>(driver);
     }
     bool ready() const override;
+    /* While a helper that announced photos runs. */
+    bool photo_available() const override {
+        return _state && ready() && atomic_load(&_state->photo.supported) != 0U;
+    }
     bool tracking_available() const override {
         if(!_state) return false;
         pthread_mutex_lock(&_state->lock);
@@ -186,6 +207,40 @@ static void consume_exposure(void *opaque, const struct ca_exposure *sample)
     m->exposure=*sample;
     pthread_mutex_unlock(&m->lock);
 }
+/* The helper's answer for one lens (receiver thread). Answers to an earlier
+ * request, one that timed out, are dropped. */
+static void consume_photo(void *opaque, uint32_t sequence, unsigned lens, const uint8_t *jpeg, size_t size,
+                          uint64_t pts_or_error)
+{
+    auto *m = static_cast<APC_Media_Z1Mini_State *>(opaque);
+    pthread_mutex_lock(&m->photo_reply_lock);
+    if (sequence == m->photo_sequence && (m->photo_waiting & lens)) {
+        struct z1_photo &photo = m->photos[lens == CA_Z1_PHOTO_THERMAL ? 1 : 0];
+        photo.error = size ? 0 : (int)pts_or_error;
+        if (size) {
+            photo.jpeg = (uint8_t *)malloc(size);
+            if (photo.jpeg) {
+                memcpy(photo.jpeg, jpeg, size);
+                photo.size = size;
+            } else {
+                photo.error = ENOMEM;
+            }
+        }
+        m->photo_waiting &= ~lens;
+        pthread_cond_broadcast(&m->photo_replied);
+    }
+    pthread_mutex_unlock(&m->photo_reply_lock);
+}
+/* The helper has gone: nothing more will answer the request in progress. */
+static void abandon_photo(struct APC_Media_Z1Mini_State *m)
+{
+    pthread_mutex_lock(&m->photo_reply_lock);
+    for (unsigned slot = 0; slot < 2; slot++)
+        if (m->photo_waiting & (1U << slot)) m->photos[slot].error = EIO;
+    m->photo_waiting = 0;
+    pthread_cond_broadcast(&m->photo_replied);
+    pthread_mutex_unlock(&m->photo_reply_lock);
+}
 /* SoC temperature in thousandths of a degree, or -1. */
 static int soc_millidegrees(void)
 {
@@ -223,7 +278,8 @@ static void *receiver(void *opaque)
                 [](void *opaque,const ca_tracking_frame &frame) {
                     auto *m=static_cast<APC_Media_Z1Mini_State *>(opaque);
                     pthread_mutex_lock(&m->lock); m->tracking=frame; pthread_mutex_unlock(&m->lock);
-                });
+                }, &m->photo, consume_photo);
+            abandon_photo(m);
             ca_log("Z1 native AX capture stopped result=%d", result);
             if (monotonic_us() - started >= 60000000ULL) restarts = 0;
             int soc = soc_millidegrees();
@@ -290,7 +346,18 @@ int APC_Media_Z1Mini::init(const struct ca_media_config *c)
     _state = m;
     m->owner = this;
     m->config = *c;
+    m->native = native;
     pthread_mutex_init(&m->lock, NULL);
+    pthread_mutex_init(&m->photo_lock, NULL);
+    pthread_mutex_init(&m->photo_reply_lock, NULL);
+    {
+        /* Timed on the monotonic clock: the camera's clock is set in flight. */
+        pthread_condattr_t monotonic;
+        pthread_condattr_init(&monotonic);
+        pthread_condattr_setclock(&monotonic, CLOCK_MONOTONIC);
+        pthread_cond_init(&m->photo_replied, &monotonic);
+        pthread_condattr_destroy(&monotonic);
+    }
     int error;
     if (ca_rtsp_open(&m->rtsp, c->rtsp_port, "video1", CA_VIDEO_H264, 30) < 0 ||
         ca_rtsp_add_video(m->rtsp, "video2", CA_VIDEO_H264, Z1_SUB_FPS, &m->sub) < 0 ||
@@ -406,9 +473,87 @@ int APC_Media_Z1Mini::set_focus_percent(float p)
 bool APC_Media_Z1Mini::thermal_range(struct ca_thermal_range *r)
 {
     auto *m = _state; (void)m; (void)r; return false; }
+/* A JPEG of the next 4K frame (file suffix C) and of the next thermal frame
+ * (suffix I), or the thermal one alone, tagged with the pose and time of the
+ * request. Succeeds if every lens asked for was saved, a thermal core that sends
+ * no frames aside. */
 int APC_Media_Z1Mini::capture_photo(enum ca_photo_scope s)
 {
-    auto *m = _state; (void)m; (void)s; return unsupported(); }
+    auto *m = _state;
+    if (!m || (s != CA_PHOTO_SCOPE_ALL && s != CA_PHOTO_SCOPE_THERMAL)) { errno = EINVAL; return -1; }
+    if (!APCAM_HAVE_PHOTO || !m->native) return unsupported();
+    pthread_mutex_lock(&m->photo_lock);
+    const unsigned supported = atomic_load(&m->photo.supported);
+    const unsigned lenses = (s == CA_PHOTO_SCOPE_ALL ? CA_Z1_PHOTO_LENSES : CA_Z1_PHOTO_THERMAL) & supported;
+    if (!lenses) {
+        pthread_mutex_unlock(&m->photo_lock);
+        /* No helper running (starting, or paused while the SoC cools), or none
+         * of these lenses. */
+        ca_log("Photo not taken: %s", supported ? "no such camera" : "video is not running");
+        errno = supported ? ENODEV : EAGAIN;
+        return -1;
+    }
+    struct timespec captured_at;
+    clock_gettime(CLOCK_REALTIME, &captured_at);
+    struct ca_metadata pose;
+    ca_metadata_snapshot(&pose);
+    pthread_mutex_lock(&m->photo_reply_lock);
+    for (auto &photo : m->photos) {
+        free(photo.jpeg);
+        photo = {};
+    }
+    if (++m->photo_sequence >= (1U << 30)) m->photo_sequence = 1;  /* fits the request word */
+    const uint32_t sequence = m->photo_sequence;
+    m->photo_waiting = lenses;
+    pthread_mutex_unlock(&m->photo_reply_lock);
+    atomic_store(&m->photo.request, sequence << 2 | lenses);
+
+    struct timespec until;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_sec += Z1_PHOTO_WAIT_MS / 1000U;
+    pthread_mutex_lock(&m->photo_reply_lock);
+    while (m->photo_waiting &&
+           pthread_cond_timedwait(&m->photo_replied, &m->photo_reply_lock, &until) != ETIMEDOUT) {}
+    for (unsigned slot = 0; slot < 2; slot++)
+        if (m->photo_waiting & (1U << slot)) m->photos[slot].error = ETIMEDOUT;
+    m->photo_waiting = 0;
+    struct z1_photo photos[2] = {m->photos[0], m->photos[1]};
+    m->photos[0] = m->photos[1] = {};
+    pthread_mutex_unlock(&m->photo_reply_lock);
+
+    unsigned saved = 0;
+    int failure = 0;
+    for (unsigned slot = 0; slot < 2; slot++) {
+        if (!(lenses & (1U << slot))) continue;
+        const char *name = slot ? "thermal" : "4K";
+        if (photos[slot].jpeg) {
+            const struct ca_metadata calibrated =
+                ca_optics_from_pose(slot ? CA_CAL_THERMAL : CA_CAL_WIDE, 0, pose).pose;
+            char path[PATH_MAX];
+            if (ca_still_write_jpeg(m->config.capture_root, slot ? 'I' : 'C', photos[slot].jpeg,
+                                    photos[slot].size, &captured_at, path, sizeof(path), &calibrated) == 0) {
+                saved++;
+                ca_log("Photo saved: %s (%zu bytes)", path, photos[slot].size);
+            } else {
+                failure = errno;
+                ca_log("Photo not saved: %s: %s", name,
+                       errno == ENODEV ? "no microSD card mounted" : strerror(errno));
+            }
+        } else {
+            ca_log("Photo not taken: %s: %s", name, ca_z1_photo_failure(photos[slot].error));
+            /* A thermal core that sends no frames is not part of the photo. */
+            if (photos[slot].error != ENODEV) failure = photos[slot].error;
+        }
+        free(photos[slot].jpeg);
+    }
+    pthread_mutex_unlock(&m->photo_lock);
+    if (!saved && !failure) failure = ENODEV;
+    if (failure) {
+        errno = failure;
+        return -1;
+    }
+    return 0;
+}
 int APC_Media_Z1Mini::get_thermal_gain(uint8_t *g)
 {
     auto *m = _state; (void)m; (void)g; return unsupported(); }
@@ -436,6 +581,10 @@ void APC_Media_Z1Mini::shutdown()
     if (m->started) pthread_join(m->thread, NULL);
     if (m->mp4) (void)ca_mp4_close(m->mp4);
     ca_live_video_server_close(m->live); ca_rtsp_close(m->rtsp);
+    for (auto &photo : m->photos) free(photo.jpeg);
+    pthread_cond_destroy(&m->photo_replied);
+    pthread_mutex_destroy(&m->photo_reply_lock);
+    pthread_mutex_destroy(&m->photo_lock);
     pthread_mutex_destroy(&m->lock); _state = nullptr; delete m;
 }
 

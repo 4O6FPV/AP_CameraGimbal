@@ -781,6 +781,11 @@ static void send_camera_information(struct ca_mavlink_server *server,
     info.resolution_h=server->photo_scope==CA_PHOTO_SCOPE_THERMAL?640:3840;
     info.resolution_v=server->photo_scope==CA_PHOTO_SCOPE_THERMAL?512:2160;
 #endif
+#if APCAM_TARGET == APCAM_TARGET_Z2_MINI
+    // Photographs: a 4K frame, or the thermal picture alone.
+    info.resolution_h=server->photo_scope==CA_PHOTO_SCOPE_THERMAL?APCAM_THERMAL_STREAM_WIDTH:3840;
+    info.resolution_v=server->photo_scope==CA_PHOTO_SCOPE_THERMAL?APCAM_THERMAL_STREAM_HEIGHT:2160;
+#endif
     put_text((char *)info.vendor_name, sizeof(info.vendor_name), "ArduPilot");
     put_text((char *)info.model_name, sizeof(info.model_name),
              APCAM_MODEL_NAME);

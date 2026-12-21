@@ -41,8 +41,11 @@ static unsigned overlay_acked;
 static uint8_t overlay_request_bytes[sizeof(struct ca_z1_overlay_request)];
 static size_t overlay_request_length;
 
-/* Encoder channels: 0 live 1080p, 1 recording 4K, 2 thermal (Z2-Mini). */
-static int created, isp_open, vin_started, dev_enabled, stream_on, enc_created[3], enc_started[3];
+/* Encoder channels: 0 live 1080p, 1 recording 4K, 2 thermal (Z2-Mini), and the
+ * JPEG channels for photos, 3 for 4K frames and 4 for thermal frames. */
+#define ENCODER_CHANNELS 5U
+static int created, isp_open, vin_started, dev_enabled, stream_on, enc_created[ENCODER_CHANNELS],
+    enc_started[ENCODER_CHANNELS];
 static pthread_t isp_thread;
 static int thread_started;
 static pthread_t exposure_thread;
@@ -206,6 +209,159 @@ static int exclusive_owner(void) {
     return result;
 }
 static pthread_mutex_t output_lock = PTHREAD_MUTEX_INITIALIZER;
+#if APCAM_HAVE_PHOTO
+/* Photos (see native.h): the hardware JPEG encoder, on channel 3 for 4K frames
+ * and channel 4 for thermal frames. A request takes each lens's next frame,
+ * before the cross is drawn on it; a lens that has no frames (no thermal core)
+ * is answered with ENODEV at once, and one still waiting after
+ * PHOTO_TIMEOUT_MS with ETIMEDOUT. Nothing is encoded between photos. */
+#define PHOTO_CHANNEL 3U
+#define PHOTO_THERMAL_CHANNEL 4U
+#define PHOTO_QUALITY 90U
+#define PHOTO_TIMEOUT_MS 2000U
+/* Thermal frames counted as arriving if the last came this recently. */
+#define PHOTO_THERMAL_QUIET_MS 1000U
+static pthread_mutex_t photo_lock = PTHREAD_MUTEX_INITIALIZER;
+static FILE *photo_out;
+static unsigned photo_lenses, photo_pending;
+static uint32_t photo_sequence;
+static uint64_t photo_asked_ms, photo_thermal_ms;
+
+/* One lens's answer: the JPEG, or no data and an error number. */
+static void photo_reply(uint32_t sequence, unsigned lens, const uint8_t *jpeg, size_t size,
+                        uint64_t pts_or_error)
+{
+    struct ca_z1_native_header header = {CA_Z1_NATIVE_PHOTO_MAGIC, (uint32_t)size, pts_or_error,
+                                         sequence, ca_z1_photo_stream(lens)};
+    pthread_mutex_lock(&output_lock);
+    const bool sent = photo_out && fwrite(&header, 1, sizeof(header), photo_out) == sizeof(header) &&
+                      (!size || fwrite(jpeg, 1, size, photo_out) == size);
+    pthread_mutex_unlock(&output_lock);
+    if (!sent) stopped = true;  /* camera-app has gone: the whole helper ends */
+    if (size) printf("photo: lens=%u sequence=%u bytes=%zu\n", lens, (unsigned)sequence, size);
+    else printf("photo: lens=%u sequence=%u failed: %s\n", lens, (unsigned)sequence,
+                ca_z1_photo_failure((int)pts_or_error));
+}
+
+/* A request from camera-app: the lenses that have frames wait for the next one. */
+static void photo_ask(const struct ca_z1_photo_request *request)
+{
+    if (!request->sequence || !request->lenses || (request->lenses & ~CA_Z1_PHOTO_LENSES) ||
+        request->reserved[0] || request->reserved[1])
+        return;
+    pthread_mutex_lock(&photo_lock);
+    unsigned ready = photo_lenses;
+    if (mono_ms() - photo_thermal_ms >= PHOTO_THERMAL_QUIET_MS) ready &= ~CA_Z1_PHOTO_THERMAL;
+    const unsigned missing = request->lenses & ~ready;
+    photo_sequence = request->sequence;
+    photo_pending = request->lenses & ready;
+    photo_asked_ms = mono_ms();
+    pthread_mutex_unlock(&photo_lock);
+    for (unsigned lens = CA_Z1_PHOTO_COLOR; lens <= CA_Z1_PHOTO_THERMAL; lens <<= 1)
+        if (missing & lens) photo_reply(request->sequence, lens, NULL, 0, ENODEV);
+}
+
+/* Whether lens is waiting for a frame; if so it is this frame's, for sequence. */
+static bool photo_take(unsigned lens, uint32_t *sequence)
+{
+    pthread_mutex_lock(&photo_lock);
+    const bool asked = (photo_pending & lens) != 0;
+    if (asked) {
+        photo_pending &= ~lens;
+        *sequence = photo_sequence;
+    }
+    pthread_mutex_unlock(&photo_lock);
+    return asked;
+}
+
+/* Answer the lenses still waiting after PHOTO_TIMEOUT_MS. */
+static void photo_expire(void)
+{
+    pthread_mutex_lock(&photo_lock);
+    const unsigned late = photo_pending && mono_ms() - photo_asked_ms >= PHOTO_TIMEOUT_MS ? photo_pending : 0U;
+    const uint32_t sequence = photo_sequence;
+    photo_pending &= ~late;
+    pthread_mutex_unlock(&photo_lock);
+    for (unsigned lens = CA_Z1_PHOTO_COLOR; lens <= CA_Z1_PHOTO_THERMAL; lens <<= 1)
+        if (late & lens) photo_reply(sequence, lens, NULL, 0, ETIMEDOUT);
+}
+
+/* A JPEG's length, from its SOI to its last EOI; 0 if it is not one. */
+static size_t jpeg_length(const uint8_t *data, size_t size)
+{
+    if (!data || size < 4 || size >= CA_Z1_NATIVE_MAX_FRAME || data[0] != 0xff || data[1] != 0xd8)
+        return 0;
+    for (size_t end = size; end >= 4; end--)
+        if (data[end - 2] == 0xff && data[end - 1] == 0xd9) return end;
+    return 0;
+}
+
+/* The JPEG of a frame sent to channel: wait for it and send it as lens's answer. */
+static void photo_finish(unsigned channel, uint32_t sequence, unsigned lens)
+{
+    AX_VENC_STREAM_S stream = {};
+    int r = ax_wait("photo GetStream", channel, [&] {
+        return ((fn4)sym("AX_VENC_GetStream"))(channel, (uintptr_t)&stream, 1000, 0);
+    });
+    if (r) {
+        printf("photo: GetStream channel=%u result=%08x\n", channel, (unsigned)r);
+        photo_reply(sequence, lens, NULL, 0, EIO);
+        return;
+    }
+    const size_t length = jpeg_length(stream.stPack.pu8Addr, stream.stPack.u32Len);
+    if (length) photo_reply(sequence, lens, stream.stPack.pu8Addr, length, stream.stPack.u64PTS);
+    else {
+        printf("photo: channel %u gave %u bytes that are not a JPEG\n", channel, stream.stPack.u32Len);
+        photo_reply(sequence, lens, NULL, 0, EBADMSG);
+    }
+    call("AX_VENC_ReleaseStream", channel, (uintptr_t)&stream, 0, 0);
+}
+
+/* Send a frame to channel, then wait for and send its JPEG. */
+static void photo_encode(unsigned channel, const AX_VIDEO_FRAME_INFO_S *frame, uint32_t sequence,
+                         unsigned lens)
+{
+    int r = ax_wait("photo SendFrame", channel, [&] {
+        return ((fn4)sym("AX_VENC_SendFrame"))(channel, (uintptr_t)frame, 1000, 0);
+    });
+    if (r) {
+        printf("photo: SendFrame channel=%u result=%08x\n", channel, (unsigned)r);
+        photo_reply(sequence, lens, NULL, 0, EIO);
+        return;
+    }
+    photo_finish(channel, sequence, lens);
+}
+
+/* A JPEG channel for frames of width x height. */
+static bool photo_channel(unsigned channel, unsigned width, unsigned height)
+{
+    AX_VENC_CHN_ATTR_S attr = {};
+    attr.stVencAttr.enType = PT_JPEG;
+    attr.stVencAttr.u32MaxPicWidth = attr.stVencAttr.u32PicWidthSrc = attr.stVencAttr.u32CropWidth = width;
+    attr.stVencAttr.u32MaxPicHeight = attr.stVencAttr.u32PicHeightSrc = attr.stVencAttr.u32CropHeight =
+        height;
+    attr.stVencAttr.u32BufSize = width * height;  /* more than any JPEG of the frame at this quality */
+    attr.stVencAttr.enLinkMode = AX_NONLINK_MODE;
+    attr.stVencAttr.u8InFifoDepth = 1;
+    attr.stVencAttr.u8OutFifoDepth = 1;
+    if (call("AX_VENC_CreateChn", channel, (uintptr_t)&attr, 0, 0)) return false;
+    enc_created[channel] = 1;
+    /* The quality calls are the only ones video does not also use: without
+     * them (sym would end the helper), the encoder's own quality. */
+    AX_VENC_JPEG_PARAM_S jpeg = {};
+    if (dlsym(RTLD_DEFAULT, "AX_VENC_GetJpegParam") && dlsym(RTLD_DEFAULT, "AX_VENC_SetJpegParam")) {
+        if (call("AX_VENC_GetJpegParam", channel, (uintptr_t)&jpeg, 0, 0)) return false;
+        jpeg.u32Qfactor = PHOTO_QUALITY;
+        if (call("AX_VENC_SetJpegParam", channel, (uintptr_t)&jpeg, 0, 0)) return false;
+    } else {
+        printf("photo: no JPEG quality setting; channel %u keeps the encoder's own\n", channel);
+    }
+    AX_VENC_RECV_PIC_PARAM_S recv = {.s32RecvPicNum = -1};
+    if (call("AX_VENC_StartRecvFrame", channel, (uintptr_t)&recv, 0, 0)) return false;
+    enc_started[channel] = 1;
+    return true;
+}
+#endif
 /* SDK queries run independently of video encoding and gimbal control. */
 static void *exposure_poll(void *opaque)
 {
@@ -308,9 +464,18 @@ static void read_overlay_request(void)
                        sizeof(overlay_request_bytes)-overlay_request_length,MSG_DONTWAIT);
     if (bytes>0) overlay_request_length+=(size_t)bytes;
     if (overlay_request_length!=sizeof(overlay_request_bytes)) return;
+    overlay_request_length=0;
+#if APCAM_HAVE_PHOTO
+    /* A photo request has its kind where an overlay request has its version. */
+    if (overlay_request_bytes[offsetof(struct ca_z1_photo_request,kind)]==CA_Z1_NATIVE_PHOTO_KIND) {
+        struct ca_z1_photo_request photo;
+        memcpy(&photo,overlay_request_bytes,sizeof(photo));
+        photo_ask(&photo);
+        return;
+    }
+#endif
     struct ca_z1_overlay_request request;
     memcpy(&request,overlay_request_bytes,sizeof(request));
-    overlay_request_length=0;
     if (!request.sequence || request.desired>1 ||
         request.reserved[0]!=CA_Z1_NATIVE_OVERLAY_VERSION || request.reserved[1] || request.reserved[2]) return;
     pthread_mutex_lock(&output_lock);
@@ -440,6 +605,13 @@ static void *encode(void *opaque) {
             call("AX_VIN_ReleaseYuvFrame", 0, vin, (uintptr_t)&f, 0);
             goto failed;
         }
+#if APCAM_HAVE_PHOTO
+        /* A photo takes the next 4K frame, kept for video or not, before the
+         * cross is drawn on it. */
+        uint32_t photo = 0;
+        if (c == 1 && framed && (photo_lenses & CA_Z1_PHOTO_COLOR) && photo_take(CA_Z1_PHOTO_COLOR, &photo))
+            photo_encode(PHOTO_CHANNEL, &f.info.tFrameInfo, photo, CA_Z1_PHOTO_COLOR);
+#endif
         if (divisor > 1 && !uhd_keep(&have_kept, &kept_pts, v->u64PTS)) {
             worker->skipped++;
             if (call("AX_VIN_ReleaseYuvFrame", 0, vin, (uintptr_t)&f, 0))
@@ -449,6 +621,9 @@ static void *encode(void *opaque) {
         if (framed) {
             if(c==0 && worker->frames%2==0) publish_tracking_luma(v,worker->out);
             if (c==0) read_overlay_request();
+#if APCAM_HAVE_PHOTO
+            if (c==0) photo_expire();
+#endif
             overlay_frame(c,v,worker->out,&cross);
         }
         r = ax_wait("SendFrame", c, [&] {
@@ -716,10 +891,28 @@ static bool thermal_encode(struct thermal_worker *t, const uint8_t *frame, uint6
     int r = ax_wait("thermal SendFrame", THERMAL_CHANNEL, [&] {
         return ((fn4)sym("AX_VENC_SendFrame"))(THERMAL_CHANNEL, (uintptr_t)&input, 1000, 0);
     });
+#if APCAM_HAVE_PHOTO
+    /* A thermal photo is this frame, sent to the JPEG channel too before the
+     * block goes back. */
+    uint32_t photo = 0;
+    const bool photographed = !r && (photo_lenses & CA_Z1_PHOTO_THERMAL) &&
+                              photo_take(CA_Z1_PHOTO_THERMAL, &photo);
+    const int photo_sent = photographed ? ax_wait("photo SendFrame", PHOTO_THERMAL_CHANNEL, [&] {
+        return ((fn4)sym("AX_VENC_SendFrame"))(PHOTO_THERMAL_CHANNEL, (uintptr_t)&input, 1000, 0);
+    }) : 0;
+#endif
     /* The encoder takes its own reference to a frame it accepts, as it does for
      * VIN frames: return ours either way, or the pool runs dry. (XFRobot's
      * pipeline releases each thermal block after the next stage's SendFrame.) */
     AX_FUNCTION(AX_POOL_ReleaseBlock)(block);
+#if APCAM_HAVE_PHOTO
+    if (photographed && photo_sent) {
+        printf("photo: SendFrame channel=%u result=%08x\n", PHOTO_THERMAL_CHANNEL, (unsigned)photo_sent);
+        photo_reply(photo, CA_Z1_PHOTO_THERMAL, NULL, 0, EIO);
+    } else if (photographed) {
+        photo_finish(PHOTO_THERMAL_CHANNEL, photo, CA_Z1_PHOTO_THERMAL);
+    }
+#endif
     if (r) {
         t->failed++;
         if (!t->failures++) printf("thermal: SendFrame=%08x\n", (unsigned)r);
@@ -754,6 +947,11 @@ static bool thermal_encode(struct thermal_worker *t, const uint8_t *frame, uint6
     }
     call("AX_VENC_ReleaseStream", THERMAL_CHANNEL, (uintptr_t)&stream, 0, 0);
     if (ok) {
+#if APCAM_HAVE_PHOTO
+        pthread_mutex_lock(&photo_lock);
+        photo_thermal_ms = mono_ms();  /* frames are arriving: thermal photos can be taken */
+        pthread_mutex_unlock(&photo_lock);
+#endif
         t->failures = 0;
         t->encoded++;
     } else {
@@ -1027,8 +1225,19 @@ int main(int argc, char **argv) {
         goto cleanup;
     thread_started = 1;
 
+#if APCAM_HAVE_PHOTO
+    /* The video and JPEG encoders both, for photos; failing that, video alone. */
+    AX_VENC_MOD_ATTR_S mod = {.enVencType = VENC_MULTI_ENCODER};
+    const bool jpeg_encoder = framed && !call("AX_VENC_Init", (uintptr_t)&mod, 0, 0, 0);
+    if (!jpeg_encoder) {
+        if (framed) puts("photo: no JPEG encoder; video only");
+        mod.enVencType = VENC_VIDEO_ENCODER;
+        CALL(AX_VENC_Init, &mod, 0, 0, 0);
+    }
+#else
     AX_VENC_MOD_ATTR_S mod = {.enVencType = VENC_VIDEO_ENCODER};
     CALL(AX_VENC_Init, &mod, 0, 0, 0);
+#endif
     for (unsigned c = 0; c < 2; c++) {
         unsigned w = c ? 3840 : 1920, h = c ? 2160 : 1080;
         AX_VENC_CHN_ATTR_S attr = {};
@@ -1072,7 +1281,12 @@ int main(int argc, char **argv) {
         struct ca_z1_native_header hello={CA_Z1_NATIVE_OVERLAY_MAGIC,0,CA_Z1_NATIVE_OVERLAY_READY,0,0};
         if (fwrite(&hello,1,sizeof(hello),out[0])!=sizeof(hello)) goto cleanup;
     }
+#if APCAM_HAVE_PHOTO
+    /* Without one, photos of that lens are refused; video carries on. */
+    if (jpeg_encoder && photo_channel(PHOTO_CHANNEL, 3840, 2160)) photo_lenses |= CA_Z1_PHOTO_COLOR;
+#endif
 #ifdef CA_Z2_THERMAL_VIDEO
+    bool thermal_encoder = false;
     if (framed) {
         thermal.out = out[0];
         thermal.inverted = inverted;
@@ -1083,12 +1297,28 @@ int main(int argc, char **argv) {
         pthread_condattr_setclock(&monotonic, CLOCK_MONOTONIC);  /* see ax_wait */
         pthread_cond_init(&thermal.changed, &monotonic);
         pthread_condattr_destroy(&monotonic);
-        if (!thermal_channel(&thermal))
+        thermal_encoder = thermal_channel(&thermal);
+        if (!thermal_encoder)
             puts("thermal: encoder unavailable; thermal video off");
-        /* After the hello: the receiver expects it before any frame. */
-        else if (!pthread_create(&thermal_thread, NULL, thermal_run, &thermal))
-            thermal_started = true;
+#if APCAM_HAVE_PHOTO
+        else if (jpeg_encoder && photo_channel(PHOTO_THERMAL_CHANNEL, THERMAL_WIDTH, THERMAL_HEIGHT))
+            photo_lenses |= CA_Z1_PHOTO_THERMAL;
+#endif
     }
+#endif
+#if APCAM_HAVE_PHOTO
+    /* Before any frame, as the receiver expects of the hello too. */
+    if (framed) {
+        photo_out = out[0];
+        struct ca_z1_native_header photos = {CA_Z1_NATIVE_PHOTO_MAGIC, 0, CA_Z1_NATIVE_PHOTO_READY,
+                                             photo_lenses, 0};
+        if (fwrite(&photos, 1, sizeof(photos), out[0]) != sizeof(photos)) goto cleanup;
+        printf("photo: lenses=%u quality=%u\n", photo_lenses, PHOTO_QUALITY);
+    }
+#endif
+#ifdef CA_Z2_THERMAL_VIDEO
+    if (thermal_encoder && !pthread_create(&thermal_thread, NULL, thermal_run, &thermal))
+        thermal_started = true;
 #endif
     if (framed && !pthread_create(&exposure_thread,NULL,exposure_poll,out[0])) exposure_started=true;
     struct encoder_worker workers[2] = {};
@@ -1121,7 +1351,7 @@ cleanup:
 #ifdef CA_Z2_THERMAL_VIDEO
     if (thermal_started) pthread_join(thermal_thread, NULL);
 #endif
-    for (unsigned c = 0; c < 3; c++) {
+    for (unsigned c = 0; c < ENCODER_CHANNELS; c++) {
         if (enc_started[c])
             call("AX_VENC_StopRecvFrame", c, 0, 0, 0);
         if (enc_created[c])

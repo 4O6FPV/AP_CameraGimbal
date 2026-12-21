@@ -18,7 +18,9 @@
 #define APCAM_NUM_STREAMS 2
 #define APCAM_STREAM1_LENS_MASK 1
 #define APCAM_STREAM2_LENS_MASK 2
-#define APCAM_HAVE_PHOTO 0
+/* JPEG photos of a 4K frame and of the thermal picture, from the native
+ * capture helper's hardware JPEG encoder. */
+#define APCAM_HAVE_PHOTO 1
 #define APCAM_HAVE_ZOOM 0
 #define APCAM_NUM_RECORDING_CHANNELS 1
 #define APCAM_VENDOR_PROTOCOL APCAM_PROTOCOL_XFROBOT

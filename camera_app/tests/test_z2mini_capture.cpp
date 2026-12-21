@@ -23,6 +23,11 @@ static unsigned pool_gets, pool_releases, pool_outstanding;
 static AX_VIDEO_FRAME_INFO_S sent;
 static uint8_t pool_memory[THERMAL_WIDTH * THERMAL_HEIGHT * 3 / 2];
 static uint8_t encoded[] = {0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88, 0x84};
+/* What the JPEG channels give: a JPEG, with padding after its EOI. */
+static uint8_t jpeg[] = {0xff, 0xd8, 0xff, 0xe0, 0, 16, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0,
+                         0xff, 0xd9, 0, 0};
+#define JPEG_LENGTH (sizeof(jpeg) - 2U)
+static bool jpeg_bad;
 static bool pool_empty;
 
 static int next_result(std::vector<int> &results)
@@ -32,13 +37,13 @@ static int next_result(std::vector<int> &results)
     results.erase(results.begin());
     return result;
 }
-/* Encoder input per channel: 0 live 1080p, 1 4K, 2 thermal. */
-static unsigned channel_sends[3];
-static std::vector<uint64_t> channel_pts[3];
+/* Encoder input per channel: 0 live 1080p, 1 4K, 2 thermal, 3 and 4 JPEG. */
+static unsigned channel_sends[ENCODER_CHANNELS], channel_releases[ENCODER_CHANNELS];
+static std::vector<uint64_t> channel_pts[ENCODER_CHANNELS];
 static int send_frame(uintptr_t channel, uintptr_t frame, uintptr_t timeout, uintptr_t unused)
 {
     (void)unused;
-    assert(channel <= THERMAL_CHANNEL && timeout == 1000);
+    assert(channel < ENCODER_CHANNELS && timeout == 1000);
     send_calls++;
     memcpy(&sent, reinterpret_cast<const void *>(frame), sizeof(sent));
     channel_sends[channel]++;
@@ -48,20 +53,22 @@ static int send_frame(uintptr_t channel, uintptr_t frame, uintptr_t timeout, uin
 static int get_stream(uintptr_t channel, uintptr_t output, uintptr_t timeout, uintptr_t unused)
 {
     (void)unused;
-    assert(channel <= THERMAL_CHANNEL && timeout == 1000);
+    assert(channel < ENCODER_CHANNELS && timeout == 1000);
     stream_calls++;
     const int result = next_result(stream_results);
     if (result) return result;
     auto *stream = reinterpret_cast<AX_VENC_STREAM_S *>(output);
-    stream->stPack.pu8Addr = encoded;
-    stream->stPack.u32Len = sizeof(encoded);
-    stream->stPack.u64PTS = sent.stVFrame.u64PTS;
+    const bool photo = channel >= PHOTO_CHANNEL;
+    stream->stPack.pu8Addr = photo && !jpeg_bad ? jpeg : encoded;
+    stream->stPack.u32Len = photo && !jpeg_bad ? sizeof(jpeg) : sizeof(encoded);
+    stream->stPack.u64PTS = channel_pts[channel].empty() ? 0 : channel_pts[channel].back();
     return 0;
 }
 static int release_stream(uintptr_t channel, uintptr_t, uintptr_t, uintptr_t)
 {
-    assert(channel <= THERMAL_CHANNEL);
+    assert(channel < ENCODER_CHANNELS);
     release_stream_calls++;
+    channel_releases[channel]++;
     return 0;
 }
 /* The sensor: VIN channel 0 is 4K, 1 is 1080p, both at APCAM_FRAME_RATE.
@@ -131,10 +138,44 @@ static AX_S32 unmap(void *pixels, AX_U32 size)
     return 0;
 }
 
+/* JPEG channel set-up; the quality calls can be missing from the library. */
+static AX_VENC_CHN_ATTR_S created_attr;
+static unsigned jpeg_quality, started_channels;
+static bool quality_calls = true;
+static int create_channel(uintptr_t channel, uintptr_t attr, uintptr_t, uintptr_t)
+{
+    assert(channel == PHOTO_CHANNEL || channel == PHOTO_THERMAL_CHANNEL);
+    memcpy(&created_attr, reinterpret_cast<const void *>(attr), sizeof(created_attr));
+    return 0;
+}
+static int get_jpeg(uintptr_t channel, uintptr_t param, uintptr_t, uintptr_t)
+{
+    assert(channel == PHOTO_CHANNEL);
+    reinterpret_cast<AX_VENC_JPEG_PARAM_S *>(param)->u32Qfactor = 50;
+    return 0;
+}
+static int set_jpeg(uintptr_t channel, uintptr_t param, uintptr_t, uintptr_t)
+{
+    assert(channel == PHOTO_CHANNEL);
+    jpeg_quality = reinterpret_cast<const AX_VENC_JPEG_PARAM_S *>(param)->u32Qfactor;
+    return 0;
+}
+static int start_receiving(uintptr_t channel, uintptr_t recv, uintptr_t, uintptr_t)
+{
+    assert(reinterpret_cast<const AX_VENC_RECV_PIC_PARAM_S *>(recv)->s32RecvPicNum == -1);
+    started_channels |= 1U << channel;
+    return 0;
+}
+
 void *test_dlsym(void *handle, const char *name) noexcept
 {
     (void)handle;
+    if (!quality_calls && strstr(name, "JpegParam")) return NULL;
     static const struct { const char *name; void *function; } functions[] = {
+        {"AX_VENC_CreateChn", reinterpret_cast<void *>(create_channel)},
+        {"AX_VENC_GetJpegParam", reinterpret_cast<void *>(get_jpeg)},
+        {"AX_VENC_SetJpegParam", reinterpret_cast<void *>(set_jpeg)},
+        {"AX_VENC_StartRecvFrame", reinterpret_cast<void *>(start_receiving)},
         {"AX_VENC_SendFrame", reinterpret_cast<void *>(send_frame)},
         {"AX_VENC_GetStream", reinterpret_cast<void *>(get_stream)},
         {"AX_VENC_ReleaseStream", reinterpret_cast<void *>(release_stream)},
@@ -392,6 +433,204 @@ static void test_uhd_encode()
     unlink(path);
 }
 
+/* Photos: helpers to read what the helper sent. */
+struct sent_message {
+    struct ca_z1_native_header header;
+    std::vector<uint8_t> data;
+};
+static std::vector<sent_message> read_messages(FILE *file)
+{
+    std::vector<sent_message> messages;
+    fflush(file);
+    rewind(file);
+    sent_message m;
+    while (fread(&m.header, 1, sizeof(m.header), file) == sizeof(m.header)) {
+        m.data.resize(m.header.size);
+        assert(!m.header.size || fread(m.data.data(), 1, m.header.size, file) == m.header.size);
+        messages.push_back(m);
+    }
+    return messages;
+}
+static bool is_photo(const sent_message &m, uint32_t sequence, unsigned stream, uint64_t error)
+{
+    return m.header.magic == CA_Z1_NATIVE_PHOTO_MAGIC && m.header.key == sequence &&
+           m.header.stream == stream &&
+           (error ? m.header.size == 0 && m.header.pts == error
+                  : m.header.size == JPEG_LENGTH && !memcmp(m.data.data(), jpeg, JPEG_LENGTH));
+}
+/* The helper reads requests from fd 3; the test writes to the other end. */
+static int request_socket = -1;
+static void open_request_socket()
+{
+    int sockets[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+    /* Clear of fd 3 before it is replaced, whichever numbers these got. */
+    request_socket = fcntl(sockets[0], F_DUPFD, 10);
+    const int reader = fcntl(sockets[1], F_DUPFD, 10);
+    assert(request_socket >= 10 && reader >= 10 && !close(sockets[0]) && !close(sockets[1]));
+    assert(dup2(reader, 3) == 3 && !close(reader));
+}
+static void send_request(const void *record)
+{
+    assert(write(request_socket, record, 8) == 8);
+    read_overlay_request();
+}
+static void ask_photo(uint32_t sequence, uint8_t lenses)
+{
+    const struct ca_z1_photo_request request = {sequence, lenses, CA_Z1_NATIVE_PHOTO_KIND, {0, 0}};
+    send_request(&request);
+}
+static void make_soc_file(char *path)
+{
+    const int fd = mkstemp(path);
+    assert(fd >= 0 && write(fd, "40000\n", 6) == 6 && close(fd) == 0);
+    snprintf(test_soc_path, sizeof(test_soc_path), "%s", path);
+}
+
+/* Requests on the same socket as the overlay's: a lens without frames is
+ * answered at once, the others wait, and a wait has a limit. */
+static void test_photo_requests()
+{
+    open_request_socket();
+    photo_out = tmpfile();
+    photo_lenses = CA_Z1_PHOTO_LENSES;
+    photo_thermal_ms = 0;  /* no thermal frames yet */
+    ask_photo(7, CA_Z1_PHOTO_LENSES);
+    auto messages = read_messages(photo_out);
+    assert(messages.size() == 1 && is_photo(messages[0], 7, 2, ENODEV));
+    assert(photo_pending == CA_Z1_PHOTO_COLOR && photo_sequence == 7);
+    uint32_t sequence = 0;
+    assert(!photo_take(CA_Z1_PHOTO_THERMAL, &sequence) && photo_take(CA_Z1_PHOTO_COLOR, &sequence));
+    assert(sequence == 7 && photo_pending == 0 && !photo_take(CA_Z1_PHOTO_COLOR, &sequence));
+    /* Thermal frames arriving: both lenses wait for their next frame. */
+    photo_thermal_ms = mono_ms();
+    ask_photo(8, CA_Z1_PHOTO_LENSES);
+    assert(photo_pending == CA_Z1_PHOTO_LENSES && read_messages(photo_out).size() == 1);
+    photo_expire();
+    assert(photo_pending == CA_Z1_PHOTO_LENSES && read_messages(photo_out).size() == 1);
+    photo_asked_ms -= PHOTO_TIMEOUT_MS;
+    photo_expire();
+    messages = read_messages(photo_out);
+    assert(photo_pending == 0 && messages.size() == 3);
+    assert(is_photo(messages[1], 8, 1, ETIMEDOUT) && is_photo(messages[2], 8, 2, ETIMEDOUT));
+    /* Malformed requests change nothing. */
+    ask_photo(0, CA_Z1_PHOTO_COLOR);
+    ask_photo(9, 0);
+    ask_photo(9, 4);
+    const struct ca_z1_photo_request reserved = {9, CA_Z1_PHOTO_COLOR, CA_Z1_NATIVE_PHOTO_KIND, {1, 0}};
+    send_request(&reserved);
+    assert(photo_pending == 0 && photo_sequence == 8 && read_messages(photo_out).size() == 3);
+    /* Overlay requests still reach the overlay. */
+    const unsigned overlay = atomic_load(&overlay_request);
+    const struct ca_z1_overlay_request on = {5, 1, {CA_Z1_NATIVE_OVERLAY_VERSION, 0, 0}};
+    send_request(&on);
+    assert(atomic_load(&overlay_request) == (((overlay & ~1U) + 2U) | 1U));
+    const struct ca_z1_overlay_request off = {6, 0, {CA_Z1_NATIVE_OVERLAY_VERSION, 0, 0}};
+    send_request(&off);
+    assert(!(atomic_load(&overlay_request) & 1U) && photo_pending == 0);
+    /* A JPEG's length ends at its last EOI. */
+    assert(jpeg_length(jpeg, sizeof(jpeg)) == JPEG_LENGTH && !jpeg_length(jpeg + 1, sizeof(jpeg) - 1));
+    assert(!jpeg_length(jpeg, JPEG_LENGTH - 1) && !jpeg_length(NULL, 10));
+    fclose(photo_out);
+}
+
+/* A 4K photo is the next 4K frame, before the video encoder has it. */
+static void test_photo_4k()
+{
+    char path[] = "/tmp/z2mini-soc-XXXXXX";
+    make_soc_file(path);
+    photo_out = tmpfile();
+    photo_lenses = CA_Z1_PHOTO_LENSES;
+    photo_thermal_ms = 0;
+    ask_photo(10, CA_Z1_PHOTO_COLOR);
+    const unsigned vin_before = vin_gets[0], releases = vin_releases[0];
+    channel_pts[1].clear();
+    channel_pts[PHOTO_CHANNEL].clear();
+    struct encoder_worker worker = {};
+    worker.channel = 1;
+    worker.limit = 3;
+    worker.out = photo_out;
+    worker.framed = true;
+    encode(&worker);
+    assert(!worker.failed && !stopped && worker.frames == 3);
+    assert(channel_pts[PHOTO_CHANNEL].size() == 1 && channel_pts[1].size() == 3);
+    assert(channel_pts[PHOTO_CHANNEL][0] == channel_pts[1][0]);  /* the same, first, frame */
+    assert(channel_releases[PHOTO_CHANNEL] == 1 && vin_releases[0] - releases == vin_gets[0] - vin_before);
+    const auto messages = read_messages(photo_out);
+    assert(messages.size() == 4 && is_photo(messages[0], 10, 1, 0));
+    assert(messages[0].header.pts == channel_pts[1][0]);
+    for (unsigned i = 1; i < 4; i++)
+        assert(messages[i].header.magic == CA_Z1_NATIVE_MAGIC && messages[i].header.stream == 1);
+    /* Nothing more is encoded as a JPEG without a request. */
+    fclose(photo_out);
+    photo_out = tmpfile();
+    worker.frames = 0;
+    worker.out = photo_out;
+    encode(&worker);
+    assert(channel_pts[PHOTO_CHANNEL].size() == 1 && read_messages(photo_out).size() == 3);
+    fclose(photo_out);
+    unlink(path);
+}
+
+/* A thermal photo is the next thermal frame, on the JPEG channel as well. */
+static void test_photo_thermal()
+{
+    static uint8_t frame[CA_Z2_THERMAL_FRAME_BYTES];
+    make_frame(frame);
+    std::vector<uint8_t> nv12(ca_z2_thermal_nv12_bytes(THERMAL_WIDTH, THERMAL_HEIGHT));
+    std::vector<uint8_t> scratch(CA_Z2_THERMAL_HEIGHT * THERMAL_WIDTH);
+    struct thermal_worker t = {};
+    t.out = photo_out = tmpfile();
+    t.pool = 3;
+    t.fd = -1;
+    photo_lenses = CA_Z1_PHOTO_LENSES;
+    photo_thermal_ms = mono_ms();
+    ask_photo(11, CA_Z1_PHOTO_THERMAL);
+    const unsigned jpeg_sends = channel_sends[PHOTO_THERMAL_CHANNEL];
+    const unsigned releases = pool_releases;
+    assert(thermal_encode(&t, frame, 200000, 1, nv12.data(), scratch.data()));
+    assert(channel_sends[PHOTO_THERMAL_CHANNEL] == jpeg_sends + 1 && pool_releases == releases + 1);
+    assert(pool_outstanding == 0 && photo_pending == 0);
+    auto messages = read_messages(photo_out);
+    assert(messages.size() == 2 && is_photo(messages[0], 11, 2, 0) && messages[0].header.pts == 200000);
+    assert(messages[1].header.magic == CA_Z1_NATIVE_MAGIC && messages[1].header.stream == 2);
+    /* Only the asked-for frame. */
+    assert(thermal_encode(&t, frame, 240000, 2, nv12.data(), scratch.data()));
+    assert(channel_sends[PHOTO_THERMAL_CHANNEL] == jpeg_sends + 1);
+    /* The JPEG channel refuses the frame: the photo fails, the video goes on. */
+    ask_photo(12, CA_Z1_PHOTO_THERMAL);
+    send_results = {0, NOT_PERMITTED};
+    assert(thermal_encode(&t, frame, 280000, 3, nv12.data(), scratch.data()));
+    /* The encoder gives something that is not a JPEG. */
+    ask_photo(13, CA_Z1_PHOTO_THERMAL);
+    jpeg_bad = true;
+    assert(thermal_encode(&t, frame, 320000, 4, nv12.data(), scratch.data()));
+    jpeg_bad = false;
+    messages = read_messages(photo_out);
+    assert(messages.size() == 7 && is_photo(messages[3], 12, 2, EIO) && is_photo(messages[5], 13, 2, EBADMSG));
+    assert(messages[6].header.magic == CA_Z1_NATIVE_MAGIC && pool_outstanding == 0 && !stopped);
+    fclose(photo_out);
+    photo_out = NULL;
+}
+
+/* JPEG channels: a 4K one at quality 90; without the library's quality calls,
+ * a channel all the same. */
+static void test_photo_channels()
+{
+    assert(photo_channel(PHOTO_CHANNEL, 3840, 2160));
+    const AX_VENC_ATTR_S &a = created_attr.stVencAttr;
+    assert(a.enType == PT_JPEG && a.enLinkMode == AX_NONLINK_MODE);
+    assert(a.u32PicWidthSrc == 3840 && a.u32PicHeightSrc == 2160 && a.u32MaxPicWidth == 3840);
+    assert(a.u32CropWidth == 3840 && a.u32CropHeight == 2160 && a.u32BufSize == 3840 * 2160);
+    assert(jpeg_quality == PHOTO_QUALITY && enc_created[PHOTO_CHANNEL] && enc_started[PHOTO_CHANNEL]);
+    quality_calls = false;
+    jpeg_quality = 0;
+    assert(photo_channel(PHOTO_THERMAL_CHANNEL, THERMAL_WIDTH, THERMAL_HEIGHT));
+    assert(created_attr.stVencAttr.u32PicWidthSrc == THERMAL_WIDTH && jpeg_quality == 0);
+    assert(started_channels == (1U << PHOTO_CHANNEL | 1U << PHOTO_THERMAL_CHANNEL));
+    quality_calls = true;
+}
+
 int main(void)
 {
     setbuf(stdout, NULL);
@@ -402,7 +641,11 @@ int main(void)
     test_thermal_spacing();
     test_uhd_spacing();
     test_uhd_encode();
+    test_photo_requests();
+    test_photo_4k();
+    test_photo_thermal();
+    test_photo_channels();
     puts("PASS Z2-Mini capture: clock-change waits, cached tracking read, thermal frames, encoder and frame spacing, "
-         "4K at 15 fps");
+         "4K at 15 fps, 4K and thermal photos");
     return 0;
 }

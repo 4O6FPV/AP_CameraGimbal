@@ -190,6 +190,7 @@ z2mini-test: z1mini-test-headers z2mini-thermal-dump-test
 	python3 tests/test_z1mini_card.py
 	python3 tests/test_z2mini_uart2.py
 	python3 tests/test_z2mini_fan.py
+	python3 tests/test_z2mini_photo.py
 
 .PHONY: z1mini-overlay-test
 z1mini-overlay-test:

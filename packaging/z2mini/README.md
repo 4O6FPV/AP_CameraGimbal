@@ -20,6 +20,14 @@ Install, check and recover the camera with the numbered steps in
   verified there (see Cooling).
 - 4K recordings take every second sensor frame, 15 fps, at 12 Mbit/s: half
   the Z1-Mini's frame rate and bit rate. Live video stays at 30 fps.
+- Photos: each capture saves a JPEG of the next 4K frame (`_C.jpg`, 3840 x
+  2160) and of the next thermal frame (`_I.jpg`, 640 x 480), or the thermal
+  one alone with **Photo capture scope** set to thermal, in `DCIM/capture` on
+  the card, with the vehicle's position in their EXIF GPS tags and the
+  gimbal's attitude in XMP. They come from the **Photos** page, MAVLink
+  (`MAV_CMD_IMAGE_START_CAPTURE`, which ArduPilot's camera trigger sends) or
+  XFRobot's protocol. The capture helper encodes them with the SoC's hardware
+  JPEG encoder only when one is asked for. Not yet verified on hardware.
 - Thermal video is `/video2` (and the Live page's second stream): the capture
   helper reads the core over USB, scales the core's own 8-bit picture (white
   hot) to 640x480 and encodes every second of the core's 50 frames a second,
