@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A native capture helper that stops is started again; repeated quick stops
-end the camera app for the supervisor, as before."""
+end the camera app for the supervisor, as before. A stop with the SoC too hot
+to start a helper waits for it to cool, and the app stays up."""
 import argparse
 import json
 import os
@@ -41,7 +42,7 @@ sys.exit(1)
 '''
 
 
-def start(root, plan):
+def start(root, plan, **extra):
     (root/'launches').unlink(missing_ok=True)
     records = root/'records'
     records.mkdir(exist_ok=True)
@@ -56,7 +57,7 @@ def start(root, plan):
     ready.unlink(missing_ok=True)
     env = dict(os.environ, TEST_Z1_PLAN=plan, CAMERA_APP_Z1_NATIVE_HELPER=str(root/'capture'),
                CAMERA_APP_RECORD_ROOT=str(records), CAMERA_APP_CAPTURE_ROOT=str(root),
-               CAMERA_APP_READY_PATH=str(ready), CAMERA_APP_RTSP_PORT=str(rtsp_port))
+               CAMERA_APP_READY_PATH=str(ready), CAMERA_APP_RTSP_PORT=str(rtsp_port), **extra)
     log = open(root/'app.log', 'w')
     app = subprocess.Popen([str(ROOT/'camera_app/build'/(args.model+'-host')/'camera-app'), '--uart', mcu.path,
                             '--config', str(config)], env=env, stdout=log, stderr=log)
@@ -146,5 +147,28 @@ with tempfile.TemporaryDirectory(prefix=args.model + '-restart-') as directory:
         assert 'exiting for supervisor recovery' in (root/'app.log').read_text()
     finally:
         stop(app, mcu, log)
+
+    # A helper that stops with the SoC at 76 C (it stops itself at 75 C and will
+    # not start at 70 C): video waits for the SoC to cool below 60 C, without
+    # using up restarts, and the app stays up for the gimbal and MAVLink.
+    soc = root/'soc-temperature'
+    soc.write_text('76000\n')
+    app, mcu, log, _, _ = start(root, '2', CAMERA_APP_SOC_TEMPERATURE_PATH=str(soc))
+    try:
+        end = time.monotonic()+10
+        while 'capture paused' not in (root/'app.log').read_text() and time.monotonic() < end: time.sleep(.1)
+        text = (root/'app.log').read_text()
+        assert 'capture paused: SoC 76.0 C; video restarts below 60 C' in text, text
+        soc.write_text('61000\n')
+        time.sleep(4)
+        assert launches(root) == 1 and app.poll() is None, (root/'app.log').read_text()
+        soc.write_text('52000\n')
+        end = time.monotonic()+10
+        while launches(root) < 2 and time.monotonic() < end: time.sleep(.1)
+        text = (root/'app.log').read_text()
+        assert launches(root) == 2 and 'SoC cooled to 52.0 C' in text, text
+        assert 'restarting (1 of 3)' in text and app.poll() is None, text
+    finally:
+        stop(app, mcu, log)
     print('PASS native', MODELS[args.model][1], ': a stopped capture helper restarts and its recording continues;',
-          'four quick stops end the app for the supervisor')
+          'four quick stops end the app for the supervisor; a stop too hot to restart waits for the SoC to cool')

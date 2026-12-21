@@ -95,7 +95,9 @@ After two minutes open `http://192.168.144.108/` and log in as
    `SERIALx_PROTOCOL` 2, `SERIALx_BAUD` 115), with `MNT1_TYPE` 6 and
    `CAM1_TYPE` 6.
 7. After 15 minutes of 4K recording the SoC temperature on **Status** stays
-   below 70 °C; native capture stops at 75 °C.
+   below 70 °C. The cooling fan runs from 60 °C until the SoC is back to
+   55 °C, as on the stock firmware; video stops at 75 °C and restarts by
+   itself below 60 °C, while gimbal control and MAVLink carry on.
 8. After a power cycle the camera answers at the same address with the same
    settings.
 

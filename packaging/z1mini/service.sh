@@ -12,9 +12,12 @@ STARTED=/tmp/camera-app.started
 READY=/tmp/camera-app.ready
 APP_LOG=/tmp/camera-app.log
 WEB_LOG=/tmp/z1mini-web.log
+# The package build renames this, with the rest of the script, for each model.
+MODEL=z1mini
 app_pid=
 web_pid=
 log_pid=
+fan_pid=
 native=false
 [ ! -x "$APP_ROOT/ax-capture" ] || native=true
 WEB_PORT=8080
@@ -72,6 +75,34 @@ mount_whole_card()
     done
     whole_card=
 }
+# The Z2-Mini cools its SoC with a fan on GPIO 75. XFRobot's application
+# runs it from 60.0 C until the SoC is back to 55.0 C; this does the same,
+# every two seconds, whether or not camera-app is running.
+FAN_GPIO=${FAN_GPIO:-/sys/class/gpio}
+SOC_TEMP=${SOC_TEMP:-/sys/class/thermal/thermal_zone0/temp}
+fan=
+fan_control()
+{
+    [ "$fan" != missing ] || return 0
+    if [ -z "$fan" ]; then
+        [ -d "$FAN_GPIO/gpio75" ] || echo 75 >"$FAN_GPIO/export" 2>/dev/null
+        if ! { echo out >"$FAN_GPIO/gpio75/direction" && echo 0 >"$FAN_GPIO/gpio75/value"; } 2>/dev/null; then
+            echo 'Cooling fan GPIO 75 unavailable; the fan stays off' >&2
+            fan=missing
+            return 0
+        fi
+        fan=off
+    fi
+    temperature=$(cat "$SOC_TEMP" 2>/dev/null) || return 0
+    case $temperature in ''|*[!0-9]*) return 0 ;; esac
+    if [ "$fan" = off ] && [ "$temperature" -ge 60000 ]; then
+        echo 1 >"$FAN_GPIO/gpio75/value" && fan=on &&
+            echo "Cooling fan on: SoC $((temperature / 1000)) C" >&2
+    elif [ "$fan" = on ] && [ "$temperature" -le 55000 ]; then
+        echo 0 >"$FAN_GPIO/gpio75/value" && fan=off &&
+            echo "Cooling fan off: SoC $((temperature / 1000)) C" >&2
+    fi
+}
 stop_child()
 {
     [ -n "$app_pid" ] || return 0
@@ -128,7 +159,7 @@ stop()
 {
     trap '' INT TERM
     stop_child
-    for child in "$web_pid" "$log_pid"; do
+    for child in "$web_pid" "$log_pid" "$fan_pid"; do
         [ -n "$child" ] && kill "$child" 2>/dev/null || true
     done
     rm -f /tmp/z1mini-service.pid "$STARTED"
@@ -177,6 +208,10 @@ web_pid=$!
     done
 ) 9>&- &
 log_pid=$!
+if [ "$MODEL" = z2mini ]; then
+    (while :; do fan_control; sleep 2; done) 9>&- &
+    fan_pid=$!
+fi
 
 check_web()
 {

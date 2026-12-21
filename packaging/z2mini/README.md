@@ -25,6 +25,16 @@ Install, check and recover the camera with the numbered steps in
   XFRobot's software has none either. The frame layout is described in
   `camera_app/src/backends/z1mini/z2_thermal.h`.
 
+## Cooling
+
+The SoC's fan is on GPIO 75. XFRobot's application switches it on at 60.0 °C
+and off at 55.0 °C; the supervisor (`service.sh`) does the same every two
+seconds, whether or not camera-app runs, and logs each change. Without it,
+4K recording took the SoC from 54 °C to 75 °C in ten minutes on the bench.
+The capture helper still stops at 75 °C: camera-app then keeps the gimbal and
+MAVLink running and restarts video once the SoC is below 60 °C, rather than
+exiting.
+
 ## Flight controller
 
 Connect one link, Ethernet or UART2, and set `MNT1_TYPE` 6 and `CAM1_TYPE` 6.

@@ -40,6 +40,12 @@
 /* An unexpected end of the native helper restarts it, up to this many times
  * in a row; a helper that ran for a minute starts a new count. */
 #define Z1_NATIVE_RESTARTS 3U
+/* The capture helper stops at 75 C and will not start at 70 C or more. After a
+ * stop that hot, wait for the SoC to cool below 60 C (where the Z2-Mini's fan
+ * switches on) instead of spending the restarts: exiting would also take the
+ * gimbal and MAVLink down. */
+#define Z1_NATIVE_HOT_MC 70000
+#define Z1_NATIVE_COOLED_MC 60000
 
 class APC_Media_Z1Mini;
 struct APC_Media_Z1Mini_State {
@@ -180,6 +186,22 @@ static void consume_exposure(void *opaque, const struct ca_exposure *sample)
     m->exposure=*sample;
     pthread_mutex_unlock(&m->lock);
 }
+/* SoC temperature in thousandths of a degree, or -1. */
+static int soc_millidegrees(void)
+{
+    const char *path = getenv("CAMERA_APP_SOC_TEMPERATURE_PATH");
+#if defined(SOC_TEMPERATURE_PATH) && !defined(CAMERA_APP_HOST) && !defined(CAMERA_APP_SITL)
+    if (!path || !*path) path = SOC_TEMPERATURE_PATH;
+#endif
+    if (!path || !*path) return -1;
+    int value = -1;
+    FILE *f = fopen(path, "r");
+    if (f) {
+        if (fscanf(f, "%d", &value) != 1) value = -1;
+        fclose(f);
+    }
+    return value;
+}
 static void *receiver(void *opaque)
 {
     struct APC_Media_Z1Mini_State *m = (struct APC_Media_Z1Mini_State*)(opaque);
@@ -204,6 +226,16 @@ static void *receiver(void *opaque)
                 });
             ca_log("Z1 native AX capture stopped result=%d", result);
             if (monotonic_us() - started >= 60000000ULL) restarts = 0;
+            int soc = soc_millidegrees();
+            if (soc >= Z1_NATIVE_HOT_MC && !atomic_load(&m->stop) && atomic_load(&m->ready)) {
+                ca_log("Z1 native AX capture paused: SoC %.1f C; video restarts below %.0f C",
+                       soc / 1000.0, Z1_NATIVE_COOLED_MC / 1000.0);
+                while (!atomic_load(&m->stop) && (soc = soc_millidegrees()) >= Z1_NATIVE_COOLED_MC)
+                    for (unsigned i = 0; i < 10 && !atomic_load(&m->stop); i++) usleep(100000);
+                if (atomic_load(&m->stop)) break;
+                ca_log("Z1 native AX capture: SoC cooled to %.1f C", soc / 1000.0);
+                restarts = 0;  /* cooling down is not a failure */
+            }
             if (atomic_load(&m->stop) || !atomic_load(&m->ready) || ++restarts > Z1_NATIVE_RESTARTS) break;
             ca_log("Z1 native AX capture restarting (%u of %u)", restarts, Z1_NATIVE_RESTARTS);
             pthread_mutex_lock(&m->lock);
