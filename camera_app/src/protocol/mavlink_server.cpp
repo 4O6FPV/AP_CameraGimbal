@@ -32,6 +32,9 @@
 #include "camera_app/telemetry_time.h"
 #include "camera_app/thermal_stream.h"
 #include "camera_app/video_fov.h"
+#if APCAM_MAVLINK_BUILD_VERSION
+#include "binlog_version.h"
+#endif
 #if APCAM_TARGET == APCAM_TARGET_C11
 #include "apcam/c11_zoom.h"
 #endif
@@ -103,6 +106,19 @@ struct ext_parameter_list {
     size_t next;
 };
 
+#if APCAM_MAVLINK_QUIET_REPEATS
+/* A ground station heard through the flight controller, and the camera and
+ * gimbal information it was given in its session (0: none). */
+struct relayed_gcs {
+    uint8_t system, component;
+    uint64_t heartbeat_ms; /* 0: unused */
+    uint32_t camera_sent, gimbal_sent;
+};
+#define RELAYED_GCS_SLOTS 4U
+/* Without a heartbeat for this long, a ground station's session has ended. */
+#define RELAYED_GCS_GAP_MS 5000U
+#endif
+
 struct ca_mavlink_server {
     const bool *manual_control;
     struct ca_support_mavlink *support;
@@ -142,6 +158,11 @@ struct ca_mavlink_server {
     bool parameter_list_active;
     enum ca_photo_scope photo_scope;
     char capture_root[512];
+#if APCAM_MAVLINK_QUIET_REPEATS
+    struct relayed_gcs relayed_gcs[RELAYED_GCS_SLOTS];
+    uint32_t autopilot_gimbal; /* gimbal information the flight controller has; 0: unknown */
+    char gimbal_note[512];
+#endif
     unsigned rtsp_port;
     mavlink_status_t encode_status;
     mavlink_status_t camera_tx;
@@ -350,6 +371,97 @@ static bool route_valid(const struct ca_mavlink_server *server,
     return route->client < CA_MAVLINK_CLIENTS &&
            server->clients[route->client].fd >= 0;
 }
+
+static bool same_route(const struct route *a, const struct route *b)
+{
+    if (a->kind != b->kind) return false;
+    if (a->kind == ROUTE_TCP) return a->client == b->client;
+    if (a->kind == ROUTE_UDP)
+        return a->address.sin_addr.s_addr == b->address.sin_addr.s_addr &&
+               a->address.sin_port == b->address.sin_port;
+    return true;
+}
+
+#if APCAM_MAVLINK_QUIET_REPEATS
+/* Identifies the information in a message, without its time stamp. */
+static uint32_t information_signature(const void *data, size_t size)
+{
+    uint32_t hash = 2166136261U; /* FNV-1a */
+    for (size_t i = 0; i < size; i++) hash = (hash ^ ((const uint8_t *)data)[i]) * 16777619U;
+    return hash ? hash : 1U;
+}
+
+template <typename T> static uint32_t information_signature(T info)
+{
+    info.time_boot_ms = 0;
+    return information_signature(&info, sizeof(info));
+}
+
+/* A ground station's message, relayed by the flight controller: ArduPilot
+ * prints each camera and gimbal information message it relays. */
+static bool from_relayed_gcs(const struct ca_mavlink_server *server, const struct route *route,
+                             const mavlink_message_t *message)
+{
+    return server->have_flight_controller_route && same_route(route, &server->flight_controller_route) &&
+           !(message->sysid == server->autopilot_system_id &&
+             message->compid == server->autopilot_component_id);
+}
+
+static struct relayed_gcs *relayed_gcs(struct ca_mavlink_server *server, const mavlink_message_t *message)
+{
+    for (auto &gcs : server->relayed_gcs)
+        if (gcs.heartbeat_ms && gcs.system == message->sysid && gcs.component == message->compid) return &gcs;
+    return nullptr;
+}
+
+static void heard_relayed_gcs(struct ca_mavlink_server *server, const struct route *route,
+                              const mavlink_message_t *message)
+{
+    if (message->len < 5U || mavlink_msg_heartbeat_get_type(message) != MAV_TYPE_GCS ||
+        !from_relayed_gcs(server, route, message)) return;
+    const uint64_t now = monotonic_ms();
+    struct relayed_gcs *gcs = relayed_gcs(server, message);
+    if (!gcs) {
+        gcs = &server->relayed_gcs[0];
+        for (auto &slot : server->relayed_gcs)
+            if (slot.heartbeat_ms < gcs->heartbeat_ms) gcs = &slot;
+        *gcs = {message->sysid, message->compid, 0, 0, 0};
+    }
+    /* A reconnected ground station starts a new session, and asks afresh. */
+    if (!gcs->heartbeat_ms || now - gcs->heartbeat_ms > RELAYED_GCS_GAP_MS)
+        gcs->camera_sent = gcs->gimbal_sent = 0;
+    gcs->heartbeat_ms = now;
+}
+
+/* false: the requester, a ground station relayed by the flight controller, was
+ * given this information already in its session. */
+static bool needs_information(struct ca_mavlink_server *server, const struct route *route,
+                              const mavlink_message_t *message, uint32_t signature, bool camera)
+{
+    if (!from_relayed_gcs(server, route, message)) return true;
+    struct relayed_gcs *gcs = relayed_gcs(server, message);
+    if (!gcs || monotonic_ms() - gcs->heartbeat_ms > RELAYED_GCS_GAP_MS) return true;
+    uint32_t &sent = camera ? gcs->camera_sent : gcs->gimbal_sent;
+    if (sent == signature) return false;
+    sent = signature;
+    return true;
+}
+
+/* The flight controller was given this gimbal information. A file in /run keeps
+ * this across camera-app restarts, so an unchanged announcement is not repeated. */
+static void autopilot_has_gimbal_information(struct ca_mavlink_server *server,
+                                             const mavlink_gimbal_device_information_t &info)
+{
+    const uint32_t signature = information_signature(info);
+    if (signature == server->autopilot_gimbal) return;
+    server->autopilot_gimbal = signature;
+    if (!server->gimbal_note[0]) return;
+    FILE *note = fopen(server->gimbal_note, "we");
+    if (!note) return;
+    fprintf(note, "%08x\n", signature);
+    fclose(note);
+}
+#endif
 
 static bool have_peer(const struct ca_mavlink_server *server)
 {
@@ -706,13 +818,24 @@ static bool route_local_ipv4(const struct ca_mavlink_server *server,
     return ok;
 }
 
-static void send_camera_information(struct ca_mavlink_server *server,
-                                    const struct route *route)
+/* MAVLink's firmware_version: (dev << 24) | (patch << 16) | (minor << 8) | major. */
+static uint32_t firmware_version(void)
 {
-    mavlink_message_t message;
-    mavlink_camera_information_t info = {};
+#if APCAM_MAVLINK_BUILD_VERSION
+    const uint32_t version = (uint32_t)CA_FIRMWARE_VERSION_PATCH << 16 |
+                             (uint32_t)CA_FIRMWARE_VERSION_MINOR << 8 |
+                             (uint32_t)CA_FIRMWARE_VERSION_MAJOR;
+    if (version) return version; /* a build without a release tag keeps 1 */
+#endif
+    return 1U;
+}
+
+static void camera_information(struct ca_mavlink_server *server,
+                               mavlink_camera_information_t &info)
+{
+    info = {};
     info.time_boot_ms = boot_ms(server);
-    info.firmware_version = 1U;
+    info.firmware_version = firmware_version();
     info.focal_length = NAN;
     info.sensor_size_h = NAN;
     info.sensor_size_v = NAN;
@@ -789,10 +912,34 @@ static void send_camera_information(struct ca_mavlink_server *server,
     put_text((char *)info.vendor_name, sizeof(info.vendor_name), "ArduPilot");
     put_text((char *)info.model_name, sizeof(info.model_name),
              APCAM_MODEL_NAME);
+}
+
+static void send_camera_information(struct ca_mavlink_server *server,
+                                    const struct route *route)
+{
+    mavlink_message_t message;
+    mavlink_camera_information_t info;
+    camera_information(server, info);
     (void)mavlink_msg_camera_information_encode_status(
         server->system_id, server->camera_component_id,
         &server->encode_status, &message, &info);
     (void)send_message(server, route, &message);
+}
+
+/* A request's camera information. Mission Planner asks again every ~38 s, and
+ * ArduPilot prints each copy it relays ("Camera: ... fw:"): a ground station
+ * relayed by the flight controller gets it once a session, while unchanged. */
+static void send_camera_information_once(struct ca_mavlink_server *server, const struct route *route,
+                                         const mavlink_message_t *message)
+{
+#if APCAM_MAVLINK_QUIET_REPEATS
+    mavlink_camera_information_t info;
+    camera_information(server, info);
+    if (!needs_information(server, route, message, information_signature(info), true)) return;
+#else
+    (void)message;
+#endif
+    send_camera_information(server, route);
 }
 
 static float selected_zoom_max(const struct ca_mavlink_server *server)
@@ -1376,13 +1523,17 @@ static uint8_t set_thermal_interval(struct ca_mavlink_server *server,
 }
 #endif
 
-static void send_gimbal_information(struct ca_mavlink_server *server,
-                                    const struct route *route)
+/* The configured mounting's pitch range, in degrees. */
+static void pitch_limits(const struct ca_mavlink_server *server, float *minimum, float *maximum)
 {
-#if APCAM_GIMBAL_OPTIONAL
-    if (!have_gimbal(server)) return;
-#endif
-    mavlink_message_t message;
+    const bool inverted = server->settings.orientation == CA_MOUNT_INVERTED;
+    *minimum = inverted ? APCAM_GIMBAL_PITCH_MIN_INVERTED : APCAM_GIMBAL_PITCH_MIN;
+    *maximum = inverted ? APCAM_GIMBAL_PITCH_MAX_INVERTED : APCAM_GIMBAL_PITCH_MAX;
+}
+
+static void gimbal_information(struct ca_mavlink_server *server,
+                               mavlink_gimbal_device_information_t &info)
+{
     uint32_t flags = GIMBAL_DEVICE_CAP_FLAGS_HAS_NEUTRAL |
                      GIMBAL_DEVICE_CAP_FLAGS_HAS_PITCH_AXIS |
                      GIMBAL_DEVICE_CAP_FLAGS_HAS_PITCH_FOLLOW |
@@ -1395,14 +1546,16 @@ static void send_gimbal_information(struct ca_mavlink_server *server,
     if (server->settings.position_targeting) {
         flags |= GIMBAL_DEVICE_CAP_FLAGS_CAN_POINT_LOCATION_GLOBAL;
     }
-    mavlink_gimbal_device_information_t info = {};
+    float pitch_min, pitch_max;
+    pitch_limits(server, &pitch_min, &pitch_max);
+    info = {};
     info.time_boot_ms = boot_ms(server);
-    info.firmware_version = 1U;
+    info.firmware_version = firmware_version();
     info.hardware_version = 1U;
     info.roll_min = NAN;
     info.roll_max = NAN;
-    info.pitch_min = APCAM_GIMBAL_PITCH_MIN * PI_F / 180.0f;
-    info.pitch_max = APCAM_GIMBAL_PITCH_MAX * PI_F / 180.0f;
+    info.pitch_min = pitch_min * PI_F / 180.0f;
+    info.pitch_max = pitch_max * PI_F / 180.0f;
     info.yaw_min = APCAM_GIMBAL_YAW_MIN * PI_F / 180.0f;
     info.yaw_max = APCAM_GIMBAL_YAW_MAX * PI_F / 180.0f;
     info.cap_flags = (uint16_t)flags;
@@ -1411,11 +1564,27 @@ static void send_gimbal_information(struct ca_mavlink_server *server,
     put_text(info.model_name, sizeof(info.model_name),
              APCAM_MODEL_NAME);
     put_text(info.custom_name, sizeof(info.custom_name), "AP CameraGimbal");
+}
+
+static void send_gimbal_information(struct ca_mavlink_server *server,
+                                    const struct route *route)
+{
+#if APCAM_GIMBAL_OPTIONAL
+    if (!have_gimbal(server)) return;
+#endif
+    mavlink_message_t message;
+    mavlink_gimbal_device_information_t info;
+    gimbal_information(server, info);
     (void)mavlink_msg_gimbal_device_information_encode_status(
         server->system_id, server->gimbal_component_id,
         &server->encode_status, &message, &info);
     if (route) (void)send_message(server, route, &message);
     else broadcast_message(server, &message);
+#if APCAM_MAVLINK_QUIET_REPEATS
+    if (!route || (server->have_flight_controller_route &&
+                   same_route(route, &server->flight_controller_route)))
+        autopilot_has_gimbal_information(server, info);
+#endif
 }
 
 static void euler_to_quaternion(float roll, float pitch, float yaw, float q[4])
@@ -1615,8 +1784,10 @@ static void update_target_location(struct ca_mavlink_server *server, uint64_t no
     float feedback[2] = {attitude.pitch_rad, attitude.yaw_rad};
     // LOS motion is earth-frame. The yaw motor must also cancel vehicle yaw.
     float feed_forward[2] = {pitch_rate, yaw_rate - vehicle_yaw_rate};
-    const float minimum[2] = {APCAM_GIMBAL_PITCH_MIN * radians, APCAM_GIMBAL_YAW_MIN * radians};
-    const float maximum[2] = {APCAM_GIMBAL_PITCH_MAX * radians, APCAM_GIMBAL_YAW_MAX * radians};
+    float pitch_min, pitch_max;
+    pitch_limits(server, &pitch_min, &pitch_max);
+    const float minimum[2] = {pitch_min * radians, APCAM_GIMBAL_YAW_MIN * radians};
+    const float maximum[2] = {pitch_max * radians, APCAM_GIMBAL_YAW_MAX * radians};
     float output[2], command[2];
     const float minimum_rate[2] = {APCAM_TRACKING_MIN_PITCH_RATE * radians,
                                   APCAM_TRACKING_MIN_YAW_RATE * radians};
@@ -1918,7 +2089,7 @@ static uint8_t handle_camera_command(struct ca_mavlink_server *server,
         unsigned instance = isfinite(params[1]) ? (unsigned)params[1] : 0U;
         if (requested == MAVLINK_MSG_ID_AUTOPILOT_VERSION) send_protocol_capabilities(server, route);
         else if(requested==MAVLINK_MSG_ID_CAMERA_TRACKING_IMAGE_STATUS) send_image_tracking(server,route);
-        else if (requested == MAVLINK_MSG_ID_CAMERA_INFORMATION) send_camera_information(server, route);
+        else if (requested == MAVLINK_MSG_ID_CAMERA_INFORMATION) send_camera_information_once(server, route, message);
         else if (requested == MAVLINK_MSG_ID_CAMERA_FOV_STATUS) send_camera_fov(server, route);
         else if (requested == MAVLINK_MSG_ID_CAMERA_SETTINGS) send_camera_settings(server, route);
         else if (requested == MAVLINK_MSG_ID_STORAGE_INFORMATION) send_storage_information(server, route);
@@ -1949,7 +2120,7 @@ static uint8_t handle_camera_command(struct ca_mavlink_server *server,
         send_protocol_capabilities(server, route);
         return MAV_RESULT_ACCEPTED;
     case MAV_CMD_REQUEST_CAMERA_INFORMATION:
-        send_camera_information(server, route);
+        send_camera_information_once(server, route, message);
         return MAV_RESULT_ACCEPTED;
     case MAV_CMD_REQUEST_CAMERA_SETTINGS:
         send_camera_settings(server, route);
@@ -2093,7 +2264,19 @@ static uint8_t handle_command_long(struct ca_mavlink_server *server,
             ((uint32_t)params[0] == MAVLINK_MSG_ID_GIMBAL_DEVICE_INFORMATION ||
              (uint32_t)params[0] == MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS)) {
             if ((uint32_t)params[0] == MAVLINK_MSG_ID_GIMBAL_DEVICE_INFORMATION) {
+#if APCAM_MAVLINK_QUIET_REPEATS
+                mavlink_gimbal_device_information_t info;
+                gimbal_information(server, info);
+                const uint32_t signature = information_signature(info);
+                /* Mission Planner asks every component, once a session; the flight
+                 * controller, which would print it again, has this already. */
+                if (target_component == 0U && from_relayed_gcs(server, route, message) &&
+                    signature == server->autopilot_gimbal) return 255;
+                if (needs_information(server, route, message, signature, false))
+                    send_gimbal_information(server, route);
+#else
                 send_gimbal_information(server, route);
+#endif
             } else {
                 send_gimbal_status(server, route);
             }
@@ -3293,6 +3476,9 @@ static void process_message(struct ca_mavlink_server *server,
         }
     }
     survey_message(server,message);
+#if APCAM_MAVLINK_QUIET_REPEATS
+    if (message->msgid == MAVLINK_MSG_ID_HEARTBEAT) heard_relayed_gcs(server, route, message);
+#endif
     if (message->msgid == MAVLINK_MSG_ID_HEARTBEAT) update_binlog(server, true);
     if (message->msgid == MAVLINK_MSG_ID_FILE_TRANSFER_PROTOCOL) {
         handle_camera_ftp(server, route, message);
@@ -3329,7 +3515,18 @@ static void process_message(struct ca_mavlink_server *server,
          * restarted from the web UI.  Refresh the capability flags once so a
          * position-targeting change takes effect without restarting it too. */
         if (!server->gimbal_information_announced) {
+#if APCAM_MAVLINK_QUIET_REPEATS
+            /* Not when this boot's flight controller has it, unchanged: ArduPilot
+             * would print it again. A rebooted one asks for it itself. */
+            mavlink_gimbal_device_information_t info;
+            gimbal_information(server, info);
+            if (information_signature(info) != server->autopilot_gimbal) {
+                send_gimbal_information(server, route);
+                autopilot_has_gimbal_information(server, info);
+            }
+#else
             send_gimbal_information(server, route);
+#endif
             server->gimbal_information_announced = true;
         }
     } else if (message->msgid == MAVLINK_MSG_ID_COMMAND_LONG) {
@@ -3562,6 +3759,16 @@ int ca_mavlink_server_open(struct ca_mavlink_server **result,
     snprintf(server->network_error, sizeof(server->network_error), "%s", config->network_error ? config->network_error : "");
     server->photo_scope = config->photo_scope;
     server->rtsp_port = config->rtsp_port;
+#if APCAM_MAVLINK_QUIET_REPEATS
+    if (config->gimbal_note_path &&
+        strlen(config->gimbal_note_path) < sizeof(server->gimbal_note)) {
+        strcpy(server->gimbal_note, config->gimbal_note_path);
+        FILE *note = fopen(server->gimbal_note, "re");
+        unsigned signature;
+        if (note && fscanf(note, "%8x", &signature) == 1) server->autopilot_gimbal = signature;
+        if (note) fclose(note);
+    }
+#endif
     server->system_id = (uint8_t)config->settings.mavlink_system_id;
     server->camera_component_id = (uint8_t)config->settings.mavlink_camera_component_id;
     /* Gimbal component IDs are not contiguous: #1 is 154, #2-6 are 171-175.

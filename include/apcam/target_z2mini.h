@@ -21,6 +21,10 @@
 /* JPEG photos of a 4K frame and of the thermal picture, from the native
  * capture helper's hardware JPEG encoder. */
 #define APCAM_HAVE_PHOTO 1
+/* Camera and gimbal information carry the release version (ArduPilot prints
+ * it at start-up), and are not repeated to Mission Planner every ~38 s. */
+#define APCAM_MAVLINK_BUILD_VERSION 1
+#define APCAM_MAVLINK_QUIET_REPEATS 1
 #define APCAM_HAVE_ZOOM 0
 #define APCAM_NUM_RECORDING_CHANNELS 1
 #define APCAM_VENDOR_PROTOCOL APCAM_PROTOCOL_XFROBOT
@@ -99,11 +103,16 @@
 /* vendor-compatible RTSP path aliases for /video1 and /video2 */
 #define APCAM_DEFAULT_MAIN_ALIAS ""
 #define APCAM_DEFAULT_SUB_ALIAS ""
-#define APCAM_GIMBAL_PITCH_MIN -90.0f
-#define APCAM_GIMBAL_PITCH_MAX 30.0f
+/* XFRobot's gcu_config.json allows 110 degrees down and 100 up, and yaw 145
+ * degrees each way (Z1-Mini: 155). The gimbal reports an upside-down mount
+ * itself (bit 0 of feedback byte 4), and XFRobot's gb_control then mirrors the
+ * pitch range to 100 down and 110 up; camera-app does when its orientation is
+ * set to inverted. */
+#define APCAM_GIMBAL_PITCH_MIN -110.0f
+#define APCAM_GIMBAL_PITCH_MAX 100.0f
+#define APCAM_GIMBAL_PITCH_MIN_INVERTED -100.0f
+#define APCAM_GIMBAL_PITCH_MAX_INVERTED 110.0f
 #define APCAM_GIMBAL_YAW_CONTINUOUS 0
-/* The vendor gcu_config limits Z2-Mini yaw to 145 degrees each way (Z1-Mini:
- * 155) and pitch to 110 degrees down; the pitch range above lies within it. */
 #define APCAM_GIMBAL_YAW_MIN -145.0f
 #define APCAM_GIMBAL_YAW_MAX 145.0f
 #define APCAM_GIMBAL_RATE_MAX 60.0f

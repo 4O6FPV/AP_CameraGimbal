@@ -228,4 +228,25 @@
 #ifndef APCAM_RCLONE_CONFIG
 #define APCAM_RCLONE_CONFIG ""
 #endif
+/* The pitch range when the camera's orientation is set to inverted, for
+ * gimbals that mirror their range when mounted upside down.
+ * APCAM_GIMBAL_PITCH_MIN and _MAX are the range hanging down. */
+#ifndef APCAM_GIMBAL_PITCH_MIN_INVERTED
+#define APCAM_GIMBAL_PITCH_MIN_INVERTED APCAM_GIMBAL_PITCH_MIN
+#endif
+#ifndef APCAM_GIMBAL_PITCH_MAX_INVERTED
+#define APCAM_GIMBAL_PITCH_MAX_INVERTED APCAM_GIMBAL_PITCH_MAX
+#endif
+/* 1: CAMERA_INFORMATION and GIMBAL_DEVICE_INFORMATION report this build's
+ * release tag (vMAJOR.MINOR.PATCH) as their firmware version, not 1. */
+#ifndef APCAM_MAVLINK_BUILD_VERSION
+#define APCAM_MAVLINK_BUILD_VERSION 0
+#endif
+/* 1: camera and gimbal information is not repeated, unchanged, to a ground
+ * station heard through the flight controller within one of its sessions.
+ * ArduPilot prints each copy it relays ("Camera: ... fw:", "Mount: ... fw:"),
+ * and Mission Planner asks for camera information again every ~38 seconds. */
+#ifndef APCAM_MAVLINK_QUIET_REPEATS
+#define APCAM_MAVLINK_QUIET_REPEATS 0
+#endif
 #endif

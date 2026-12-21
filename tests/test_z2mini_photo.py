@@ -2,10 +2,14 @@
 """Z2-Mini photos: MAV_CMD_IMAGE_START_CAPTURE asks the native helper for the
 next 4K and thermal frames as JPEGs; camera-app saves them with the vehicle's
 position and acknowledges once they are on the card. A thermal core without
-frames leaves the 4K photo; a helper that never answers fails the capture."""
-import json
+frames leaves the 4K photo; a helper that never answers fails the capture.
+The Photos page takes photos and records over the local control channel, with
+no flight controller heard (camera-app answers MAVLink only after one)."""
+import base64
+import http.client
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import tempfile
@@ -13,6 +17,7 @@ import time
 from PIL import Image
 from pymavlink.dialects.v20 import ardupilotmega as mav
 from test_z1mini import MCU, ROOT, port, run
+from urllib.parse import urlencode
 
 MODEL = 'z2mini'
 HELPER = r'''#!/usr/bin/env python3
@@ -177,7 +182,11 @@ with tempfile.TemporaryDirectory(prefix='z2mini-photo-') as directory:
         raise AssertionError('missing CAMERA_INFORMATION')
 
     def photos():
-        return sorted(captures.glob('*/*.jpg'))
+        """Photos in the order taken: names hold the time, with unpadded milliseconds."""
+        def taken(path):
+            day, clock, milliseconds, lens = path.name.split('_')
+            return day, clock, int(milliseconds), lens
+        return sorted(captures.glob('*/*.jpg'), key=taken)
 
     def asked():
         path = root/'asked.txt'
@@ -242,4 +251,74 @@ with tempfile.TemporaryDirectory(prefix='z2mini-photo-') as directory:
     finally:
         stop(app, mcu)
 
-print('PASS Z2-Mini photos: 4K and thermal JPEGs with GPS, no-thermal fallback, timeout, thermal-only scope')
+    # The Photos page on the bench: no flight controller has been heard, so
+    # camera-app is silent on MAVLink, and the page must not depend on it.
+    web = root/(MODEL + '-web')
+    (root/'web.pass').write_text('test-password\n')
+    paths = {'WEBROOT_PATH': ROOT/'web/webroot', 'APP_DIR': root, 'APP_SELECTION_DIR': root, 'MEDIA_ROOT': root,
+             'PASSWORD_PATH': root/'web.pass', 'REPLACEMENT_CONFIG_PATH': root/'camera.ini',
+             'REPLACEMENT_CONFIG_BACKUP_PATH': root/'config.bak', 'SESSION_PATH': root/'sessions',
+             'USER_LOCK_PATH': root/'users.lock', 'UPGRADE_LOCK_PATH': root/'upgrade.lock',
+             'APP_SELECTION_PATH': root/'selection', 'RUNTIME_DIR': root, 'CAMERA_READY_PATH': root/'ready',
+             'VENDOR_CAMERA_PATH': root/'vendor', 'REPLACEMENT_CAMERA_PATH': ROOT/'camera_app/build'/(MODEL + '-host')/'camera-app',
+             'SOC_TEMPERATURE_PATH': root/'soc_temp'}
+    run('c++', '-std=gnu++17', '-Wno-missing-field-initializers', '-O2', '-Wall', '-Wextra', '-Werror',
+        '-Wno-unused-function', '-Wno-address-of-packed-member', '-DAPCAM_TARGET=APCAM_TARGET_Z2_MINI', '-DMT11_WEB_TEST',
+        '-I' + str(ROOT/'camera_app/build/mavlink/all/include'), *[f'-D{k}="{v}"' for k, v in paths.items()],
+        str(ROOT/'web/mt11-web.cpp'), '-o', str(web), '-lm')
+    auth = 'Basic ' + base64.b64encode(b'admin:test-password').decode()
+
+    def page(path, form=None):
+        connection = http.client.HTTPConnection('127.0.0.1', webport, timeout=10)
+        headers = {'Authorization': auth}
+        if form is not None:
+            headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        connection.request('GET' if form is None else 'POST', path, None if form is None else urlencode(form), headers)
+        response = connection.getresponse()
+        body = response.read().decode()
+        connection.close()
+        return response.status, body
+
+    before = photos()
+    logged = (root/'app.log').stat().st_size
+    app, mcu, mavport = start('all', 'ok')
+    webport = port()
+    server = subprocess.Popen([str(web), '-p', str(webport)], stdout=open(root/'web.log', 'w'), stderr=subprocess.STDOUT)
+    try:
+        end = time.monotonic() + 5
+        while True:
+            try:
+                status, sensors = page('/sensors')
+                break
+            except ConnectionRefusedError:
+                assert time.monotonic() < end, (root/'web.log').read_text()
+                time.sleep(.05)
+        assert status == 200, sensors
+        for action in ('/sensors/capture', '/sensors/record/start', '/sensors/record/stop'):
+            assert action in sensors, (action, sensors)
+        csrf = re.search(r'name=csrf value="([0-9a-f]+)"', sensors)[1]
+        status, body = page('/sensors/capture', {'csrf': csrf})
+        assert status == 200 and 'Photo captured and saved' in body, (status, body, (root/'app.log').read_text()[-2000:])
+        new = [f for f in photos() if f not in before]
+        assert [f.name[-6:] for f in new] == ['_C.jpg', '_I.jpg'], new
+        # The page lists them, from their date folder.
+        assert all(f.name in body for f in new), body
+        assert 'MAVLink system ID' not in (root/'app.log').read_text()[logged:]
+
+        status, body = page('/sensors/record/start', {'csrf': csrf})
+        assert status == 200 and 'Recording started' in body, (status, body)
+        time.sleep(1.5)
+        status, body = page('/sensors/record/stop', {'csrf': csrf})
+        assert status == 200 and 'Recording stopped' in body, (status, body)
+        recordings = [f for f in records.rglob('*') if f.is_file() and f.stat().st_size > 0]
+        assert recordings, (list(records.rglob('*')), (root/'app.log').read_text()[-2000:])
+        # A forged form reaches nothing.
+        count = len(photos())
+        assert page('/sensors/capture', {'csrf': '0' * 64})[0] in (400, 403) and len(photos()) == count
+    finally:
+        server.terminate()
+        server.wait(5)
+        stop(app, mcu)
+
+print('PASS Z2-Mini photos: 4K and thermal JPEGs with GPS, no-thermal fallback, timeout, thermal-only scope, '
+      'Photos page capture and recording without a flight controller')

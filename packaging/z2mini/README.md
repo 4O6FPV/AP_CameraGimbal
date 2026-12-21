@@ -27,7 +27,18 @@ Install, check and recover the camera with the numbered steps in
   gimbal's attitude in XMP. They come from the **Photos** page, MAVLink
   (`MAV_CMD_IMAGE_START_CAPTURE`, which ArduPilot's camera trigger sends) or
   XFRobot's protocol. The capture helper encodes them with the SoC's hardware
-  JPEG encoder only when one is asked for. Not yet verified on hardware.
+  JPEG encoder only when one is asked for. On one Z2-Mini a capture from
+  Mission Planner, through the flight controller, saved both JPEGs.
+- The **Photos** page takes photos and starts and stops recording through
+  camera-app's local control channel, as on the C11 and C13. Its MAVLink
+  answers wait for a flight controller's heartbeat (`system_id = 0`), and a
+  camera on the bench has none.
+- Camera and gimbal information carry the release version (ArduPilot prints
+  `Camera: ArduPilot XFRobot Z2-Mini fw:1.0.2.0` and `Mount: ...`). A ground
+  station relayed by the flight controller gets each once a session:
+  ArduPilot prints every copy it relays, and Mission Planner asks for camera
+  information again every ~38 seconds. The flight controller itself is
+  answered every time.
 - Thermal video is `/video2` (and the Live page's second stream): the capture
   helper reads the core over USB, scales the core's own 8-bit picture (white
   hot) to 640x480 and encodes every second of the core's 50 frames a second,
@@ -38,19 +49,26 @@ Install, check and recover the camera with the numbered steps in
 
 ## Cooling
 
-The SoC's fan is on GPIO 75, and is either off or at full speed. XFRobot's
-application switches it on at 60.0 °C and off at 55.0 °C. On the bench, in
-still air at about 18 °C, 4K recording at 30 fps took the SoC from 54 °C to
-75 °C in ten minutes without the fan, and past 70 °C with the fan started at
-60 °C, still rising. So the supervisor (`service.sh`) switches the fan on as
-it starts and off only while the SoC is below 10.0 °C, on again from 15.0 °C.
-It checks every two seconds, whether or not camera-app runs, and logs each
-change.
+XFRobot's Z-2Mini user manual (V1.4, August 2025) shows no fan inside the
+pod. It says the pod heats while running and should be well cooled, and
+offers a Micro-pod Cooling Kit, sold separately: it screws to the top of the
+pod (four M1.6 x 4 mm screws) and takes its own 10-26.4 V supply (0.5 W), so
+the camera cannot switch it. The manual's overheat protection lowers video to
+5 fps above 80 °C and restores it below 75 °C.
 
-The heat came with recording 4K rather than encoding it: the helper encodes
-4K at all times, and with 1080p recording the SoC stayed near 33 °C. So 4K now
-records half the frames at half the bit rate (above), which halves what is
-written to the card.
+XFRobot's software also switches GPIO 75, on at 60.0 °C and off at 55.0 °C,
+which nothing in the manual uses on this pod. The supervisor (`service.sh`)
+keeps it on from start-up, off only while the SoC is below 10.0 °C and on
+again from 15.0 °C, in case a fan is connected there. It checks every two
+seconds, whether or not camera-app runs, and logs each change.
+
+On the bench, in still air at about 18 °C, 4K recording at 30 fps took the SoC
+from 54 °C to 75 °C in ten minutes; with a fan blowing on the pod it cooled
+quickly. The heat came with recording 4K rather than encoding it: the helper
+encodes 4K at all times, and with 1080p recording the SoC stayed near 33 °C.
+So 4K now records half the frames at half the bit rate (above), which halves
+what is written to the card. A temperature test is meaningful only with the
+airflow of flight, a fan on the bench, or the cooling kit.
 
 The capture helper still stops at 75 °C: camera-app then keeps the gimbal and
 MAVLink running and restarts video once the SoC is below 60 °C, rather than
@@ -77,8 +95,14 @@ flows, the camera log reports `Z2-Mini UART2:` totals each minute.
 
 ## Differences from the Z1-Mini
 
-- Yaw is limited to 145 degrees each way, XFRobot's Z2-Mini setting. Pitch
-  uses the Z1-Mini range of 90 degrees down to 30 degrees up.
+- Pitch and yaw use XFRobot's Z2-Mini settings (`gcu_config.json`): 110
+  degrees down to 100 up, and 145 degrees each way. Mounted upside down (the
+  camera's orientation set to inverted), pitch runs from 100 down to 110 up,
+  as XFRobot's software mirrors it, so the camera looks straight down either
+  way. GIMBAL_DEVICE_INFORMATION reports the mounting's range, from which
+  ArduPilot takes its `MNT1_PITCH_MIN` and `MNT1_PITCH_MAX` defaults. The
+  gimbal reports an upside-down mount itself; the camera log shows it
+  (`Z2-Mini gimbal: reports it is mounted ...`).
 - Packages are `Z2Mini_AP_*.gcu` with manifest target `xfrobot-z2mini`. Each
   camera's web updater refuses the other's packages.
 - The web server is `z2mini-web` and runtime files use `z2mini` names, such

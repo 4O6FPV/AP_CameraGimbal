@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The Z2-Mini supervisor runs the cooling fan (GPIO 75) from start-up and
-turns it off only while the SoC is below 10.0 C, on again from 15.0 C. The
-Z1-Mini build leaves GPIO 75 alone."""
+"""The Z2-Mini supervisor runs the fan output (GPIO 75), for a fan connected
+there, from start-up and turns it off only while the SoC is below 10.0 C, on
+again from 15.0 C. The Z1-Mini build leaves GPIO 75 alone."""
 from pathlib import Path
 import re
 import subprocess
@@ -58,20 +58,20 @@ for t in 45000 80000 10000 9999 12000 14999 15000 x 9000 -3000 x 14000 15500 700
 ''', exported=True)
     assert values == ['1', '1', '1', '0', '0', '0', '1', '1', '0', '0', '0', '0', '1', '1'], values
     assert (gpio / 'gpio75/direction').read_text() == 'out\n'
-    assert log.splitlines() == ['Cooling fan on at start-up', 'Cooling fan off: SoC 9 C',
-                                'Cooling fan on: SoC 15 C', 'Cooling fan off: SoC 9 C',
-                                'Cooling fan on: SoC 15 C'], log
+    assert log.splitlines() == ['Fan output GPIO 75 on at start-up', 'Fan output GPIO 75 off: SoC 9 C',
+                                'Fan output GPIO 75 on: SoC 15 C', 'Fan output GPIO 75 off: SoC 9 C',
+                                'Fan output GPIO 75 on: SoC 15 C'], log
 
     # Cold at start-up: on first, then off at the first reading.
     values, log, _ = run('for t in -12000 -2000 16000; do step $t; done', exported=True)
     assert values == ['0', '0', '1'], values
-    assert log.splitlines() == ['Cooling fan on at start-up', 'Cooling fan off: SoC -12 C',
-                                'Cooling fan on: SoC 16 C'], log
+    assert log.splitlines() == ['Fan output GPIO 75 on at start-up', 'Fan output GPIO 75 off: SoC -12 C',
+                                'Fan output GPIO 75 on: SoC 16 C'], log
 
     # No temperature to read: the fan stays on.
     values, log, _ = run('fan_control 2>>"$LOG"; fan_control 2>>"$LOG"; cat "$FAN_GPIO/gpio75/value"',
                          exported=True)
-    assert values == ['1'] and log.splitlines() == ['Cooling fan on at start-up'], (values, log)
+    assert values == ['1'] and log.splitlines() == ['Fan output GPIO 75 on at start-up'], (values, log)
 
     # Exported on first use when it is not yet; the fake export cannot create
     # the pin, so it is reported missing once and never tried again.
@@ -79,7 +79,7 @@ for t in 45000 80000 10000 9999 12000 14999 15000 x 9000 -3000 x 14000 15500 700
 echo 70000 >"$SOC_TEMP"; fan_control 2>>"$LOG"; fan_control 2>>"$LOG"; fan_control 2>>"$LOG"
 ''', exported=False)
     assert (gpio / 'export').read_text() == '75\n', (gpio / 'export').read_text()
-    assert log.splitlines() == ['Cooling fan GPIO 75 unavailable; the fan stays off'], log
+    assert log.splitlines() == ['Fan output GPIO 75 unavailable'], log
 
-print('PASS Z2-Mini cooling fan: on from start-up, off below 10 C, on again at 15 C, '
+print('PASS Z2-Mini fan output: on from start-up, off below 10 C, on again at 15 C, '
       'exported on first use; not on the Z1-Mini')

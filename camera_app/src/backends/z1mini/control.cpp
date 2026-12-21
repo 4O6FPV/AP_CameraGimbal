@@ -58,12 +58,24 @@ struct ca_backend {
     float pitch, yaw, roll, pitch_rate, yaw_rate;
     uint64_t last_tx, rate_time;
     bool initialized, datagram;
+    int upside_down; /* as the gimbal last reported it; -1 before its first report */
     uint8_t tx[40];
     size_t tx_pending;
 #if APCAM_HAVE_XFROBOT_UART2
     struct uart2_bridge uart2;
 #endif
 };
+/* The configured mounting's pitch range, in radians. */
+static float pitch_min(const struct ca_backend *b)
+{
+    return (b->config.orientation == CA_MOUNT_INVERTED ? APCAM_GIMBAL_PITCH_MIN_INVERTED
+                                                        : APCAM_GIMBAL_PITCH_MIN) * 100 * CD_RAD;
+}
+static float pitch_max(const struct ca_backend *b)
+{
+    return (b->config.orientation == CA_MOUNT_INVERTED ? APCAM_GIMBAL_PITCH_MAX_INVERTED
+                                                        : APCAM_GIMBAL_PITCH_MAX) * 100 * CD_RAD;
+}
 static uint64_t now_ms(void)
 {
     struct timespec t;
@@ -220,6 +232,7 @@ int ca_backend_open(struct ca_backend **out, const struct ca_backend_config *c)
     struct ca_backend *b = (struct ca_backend*)(calloc(1, sizeof(*b)));
     if (!b) return -1;
     b->config = *c;
+    b->upside_down = -1;
     const char *device = c->uart_device ? c->uart_device : "/dev/ttyS3";
     bool datagram = strncmp(device, "udp://", 6) == 0;
     b->datagram = datagram;
@@ -263,6 +276,17 @@ int ca_backend_handle_fd(struct ca_backend *b)
         if (b->used != sizeof(b->rx)) continue;
         ca_binlog_packet(false, CA_PACKET_XFROBOT_MCU, b->datagram ? CA_PACKET_MCU_UDP : CA_PACKET_MCU_UART,
                          0, 0, b->rx, sizeof(b->rx));
+#if APCAM_TARGET == APCAM_TARGET_Z2_MINI
+        /* Bit 0 of byte 4: the gimbal's own sense of an upside-down mount. XFRobot's
+         * gb_control flips the video and mirrors the pitch range by it. */
+        if ((b->rx[4] & 1) != b->upside_down) {
+            b->upside_down = b->rx[4] & 1;
+            const enum ca_mount_orientation setting = b->config.orientation;
+            ca_log("Z2-Mini gimbal: reports it is mounted %s; camera orientation is set to %s",
+                   b->upside_down ? "upside down" : "hanging down",
+                   setting == CA_MOUNT_INVERTED ? "inverted" : setting == CA_MOUNT_UPRIGHT ? "upright" : "auto");
+        }
+#endif
         bool resync = !fresh(b);
         float pose[3] = {angle(b->rx + 12) * (180.0f / 3.14159265358979323846f),
                          angle(b->rx + 14) * (180.0f / 3.14159265358979323846f),
@@ -306,7 +330,7 @@ void ca_backend_periodic(struct ca_backend *b)
     float dt = fminf((now - b->last_tx) * 0.001f, 0.05f);
     b->last_tx = now;
     if (now - b->rate_time > RATE_TIMEOUT_MS) b->pitch_rate = b->yaw_rate = 0;
-    if (b->pitch_rate != 0) b->pitch = clamp(b->pitch + b->pitch_rate * dt, APCAM_GIMBAL_PITCH_MIN * 100 * CD_RAD, APCAM_GIMBAL_PITCH_MAX * 100 * CD_RAD);
+    if (b->pitch_rate != 0) b->pitch = clamp(b->pitch + b->pitch_rate * dt, pitch_min(b), pitch_max(b));
     if (b->yaw_rate != 0) b->yaw = clamp(b->yaw + b->yaw_rate * dt, APCAM_GIMBAL_YAW_MIN * 100 * CD_RAD, APCAM_GIMBAL_YAW_MAX * 100 * CD_RAD);
     memset(b->tx, 0, sizeof(b->tx));
     b->tx[0] = 0xa9; b->tx[1] = 0x5b; b->tx[2] = 0x20; b->tx[3] = 0xc0;
@@ -345,7 +369,7 @@ int ca_backend_set_gimbal_angles(struct ca_backend *b, float pitch, float yaw)
 {
     if (!fresh(b)) { errno = EAGAIN; return -1; }
     if (!isfinite(pitch) || !isfinite(yaw)) { errno = EINVAL; return -1; }
-    b->pitch = clamp(pitch, APCAM_GIMBAL_PITCH_MIN * 100 * CD_RAD, APCAM_GIMBAL_PITCH_MAX * 100 * CD_RAD);
+    b->pitch = clamp(pitch, pitch_min(b), pitch_max(b));
     b->yaw = clamp(yaw, APCAM_GIMBAL_YAW_MIN * 100 * CD_RAD, APCAM_GIMBAL_YAW_MAX * 100 * CD_RAD);
     b->pitch_rate = b->yaw_rate = 0;
     CA_BINLOG(CA_LOG_GCMD,ca_log_gcmd,.mode=1,.pitch=b->pitch*57.295779513f,

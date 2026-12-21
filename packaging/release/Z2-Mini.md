@@ -8,10 +8,10 @@ and separate **1080p or 4K recording** from the RGB camera, **thermal video**
 on `/video2` (black and white, no temperatures), and **photos** from both
 cameras. The overlay keeps
 XFRobot's kernel, root filesystem, AX libraries and calibration. 4K records at
-15 fps and 12 Mbit/s, to keep the camera cool. Thermal video, 1080p recording
-and a flight controller on UART2 are verified on Z2-Mini hardware; 4K
-recording and photos are not yet: complete the checks in step 4 before
-flying.
+15 fps and 12 Mbit/s, to keep the camera cool. Thermal video, 1080p recording,
+a flight controller on UART2 and photos from Mission Planner are verified
+on Z2-Mini hardware; 4K recording is not yet: complete the checks in step 4
+before flying.
 
 ## Before you start
 
@@ -88,20 +88,23 @@ After two minutes open `http://192.168.144.108/` and log in as
 1. **Status** shows {version} and `{short_revision}`.
 2. **Live** shows the RGB camera as `video1` and the thermal camera as
    `video2`; `rtsp://192.168.144.108:8554/video1` and `/video2` play.
-3. **Centre** works, yaw stops at 145 degrees each way and pitch reaches 90
-   degrees down and 30 up.
+3. **Centre** works, yaw stops at 145 degrees each way and pitch reaches 110
+   degrees down and 100 up; mounted upside down, 100 down and 110 up. Either
+   way the camera looks straight down.
 4. With a microSD card in, recordings at 1080p and at 4K, 15 fps (**Parameters**), play,
-   and **Capture photo** on **Photos** saves a 4K JPEG and a thermal JPEG.
+   **Capture photo** on **Photos** saves a 4K JPEG and a thermal JPEG, and
+   **Start recording** and **Stop recording** there record a video.
 5. Inverted mounting (**Parameters**, then restart the camera app) gives
    upright video and correct pan and tilt.
 6. A flight controller moves the gimbal, connected by Ethernet (MAVLink on
    port 16001, as in `camera_app/README.md`) or by UART2 (MAVLink 2 at 115200:
    `SERIALx_PROTOCOL` 2, `SERIALx_BAUD` 115), with `MNT1_TYPE` 6 and
    `CAM1_TYPE` 6.
-7. After 15 minutes of 4K recording the SoC temperature on **Status** stays
-   below 70 °C. The cooling fan runs from start-up and stops only while the
-   SoC is below 10 °C; video stops at 75 °C and restarts by itself below
-   60 °C, while gimbal control and MAVLink carry on.
+7. The pod has no fan inside: 4K recording needs airflow, as in flight, from
+   a fan on the bench, or XFRobot's cooling kit (sold separately, with its own
+   10-26.4 V supply). With airflow, after 15 minutes of 4K recording the SoC
+   temperature on **Status** stays below 70 °C. Video stops at 75 °C and
+   restarts by itself below 60 °C, while gimbal control and MAVLink carry on.
 8. After a power cycle the camera answers at the same address with the same
    settings.
 

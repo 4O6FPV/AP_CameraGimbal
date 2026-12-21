@@ -603,6 +603,8 @@ int APC_CameraApp::run(int argc, char **argv)
 #endif
     const char *upload_ca_file = environment_string("CAMERA_APP_UPLOAD_CA_FILE", APCAM_UPLOAD_CA_FILE);
     const char *rclone_config = environment_string("CAMERA_APP_RCLONE_CONFIG", APCAM_RCLONE_CONFIG);
+    char gimbal_note[512];
+    snprintf(gimbal_note, sizeof(gimbal_note), "%s.gimbal", ready_path());
     struct ca_mavlink_server_config mavlink_config = {
         .manual_control = &_manual.active,
         .tcp_port = mavlink_tcp_port,
@@ -620,6 +622,7 @@ int APC_CameraApp::run(int argc, char **argv)
         .media = _media,
         .upload_ca_file = upload_ca_file,
         .rclone_config = rclone_config,
+        .gimbal_note_path = gimbal_note,
     };
     if (ca_mavlink_server_open(&_mavlink_server, &mavlink_config) < 0) {
         ca_log("cannot initialize MAVLink: %s", strerror(errno));

@@ -26,6 +26,9 @@ struct ca_mavlink_server_config {
     struct ca_media *media;
     const char *upload_ca_file; /* uploads; targets with APCAM_HAVE_UPLOAD */
     const char *rclone_config;
+    /* APCAM_MAVLINK_QUIET_REPEATS: a file, in a RAM file system, noting the
+     * gimbal information the flight controller was last given; NULL for none. */
+    const char *gimbal_note_path;
 };
 
 int ca_mavlink_server_open(struct ca_mavlink_server **server,

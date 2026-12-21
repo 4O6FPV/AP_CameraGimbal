@@ -4018,7 +4018,11 @@ static bool set_lidar_enabled(bool enabled, char *error, size_t error_size)
 }
 #endif
 
-#if APCAM_TARGET == APCAM_TARGET_C11 || APCAM_TARGET == APCAM_TARGET_C13
+/* The Z2-Mini's camera app answers MAVLink only once it has heard a flight
+ * controller, so its Photos page uses the local control channel, which works
+ * on the bench too. */
+#if APCAM_TARGET == APCAM_TARGET_C11 || APCAM_TARGET == APCAM_TARGET_C13 || \
+    APCAM_TARGET == APCAM_TARGET_Z2_MINI
 static bool local_capture(unsigned action, char *error, size_t error_size)
 {
     apcam_manual_packet packet{.magic=APCAM_MANUAL_MAGIC, .action=action}, reply{};
@@ -4029,6 +4033,11 @@ static bool local_capture(unsigned action, char *error, size_t error_size)
     const bool nfs = realpath(MEDIA_ROOT, media) && !strcmp(media, C13_NFS_ROOT);
     if (reply.result == -ENODEV && !nfs) snprintf(error, error_size, T(S_E_FW_MICROSD), strerror(ENODEV));
     else snprintf(error, error_size, "%s", strerror(-reply.result));
+#elif APCAM_TARGET == APCAM_TARGET_Z2_MINI
+    /* The camera log names the exact cause. */
+    if (reply.result == -ENODEV) snprintf(error, error_size, T(S_E_FW_MICROSD), strerror(ENODEV));
+    else if (reply.result == -EAGAIN) snprintf(error, error_size, "%s", T(S_E_CAMERA_NOT_RUNNING));
+    else snprintf(error, error_size, "%s", T(S_E_CAPTURE_FAILED));
 #else
     snprintf(error, error_size, "%s", T(S_E_CAPTURE_FAILED));
 #endif
@@ -5495,7 +5504,7 @@ static char *render_sensors_page(const char *message, bool message_is_error,
     /* No photos to take: say so, rather than offer a button that always fails. */
     page.appendf("<section class=card><h2>%s</h2><p>%s</p>", T(S_SENSORS_SHUTTER), T(S_SENSORS_VIDEO_ONLY));
 #endif
-#if APCAM_TARGET == APCAM_TARGET_C11
+#if APCAM_TARGET == APCAM_TARGET_C11 || APCAM_TARGET == APCAM_TARGET_Z2_MINI
     page.appendf("<form method=post><input type=hidden name=csrf value=\"%s\">"
                  "<button formaction=/sensors/record/start>%s</button> "
                  "<button formaction=/sensors/record/stop>%s</button></form>"
@@ -8473,7 +8482,8 @@ static void handle_request(int fd, const char *peer)
             }
             free(action);
 #endif
-#if APCAM_TARGET == APCAM_TARGET_C11 || APCAM_TARGET == APCAM_TARGET_C13
+#if APCAM_TARGET == APCAM_TARGET_C11 || APCAM_TARGET == APCAM_TARGET_C13 || \
+    APCAM_TARGET == APCAM_TARGET_Z2_MINI
         } else if (strcmp(request.path, "/sensors/record/start") == 0 ||
                    strcmp(request.path, "/sensors/record/stop") == 0) {
             bool start = strcmp(request.path, "/sensors/record/start") == 0;
