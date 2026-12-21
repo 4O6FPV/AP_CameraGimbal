@@ -29,6 +29,13 @@ Install, check and recover the camera with the numbered steps in
   XFRobot's protocol. The capture helper encodes them with the SoC's hardware
   JPEG encoder only when one is asked for. On one Z2-Mini a capture from
   Mission Planner, through the flight controller, saved both JPEGs.
+- Exposure: XFRobot ships no IMX415 tuning file (its `.pro` files in
+  `/opt/etc` are AI noise-reduction models), so auto-exposure runs on the
+  sensor driver's defaults. In one recording they took about 30 seconds to
+  settle from an overexposed, grainy start. The capture helper sets AXERA's
+  convergence speed from its AX620A IPC demo, and the camera log shows
+  exposure (`ae:` lines) each second for 20 seconds after start, then each
+  minute. Not yet verified on hardware.
 - The **Photos** page takes photos and starts and stops recording through
   camera-app's local control channel, as on the C11 and C13. Its MAVLink
   answers wait for a flight controller's heartbeat (`system_id = 0`), and a
