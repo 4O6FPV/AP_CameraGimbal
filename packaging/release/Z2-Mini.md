@@ -90,8 +90,10 @@ After two minutes open `http://192.168.144.108/` and log in as
 4. With a microSD card in, recordings at 1080p and at 4K (**Parameters**) play.
 5. Inverted mounting (**Parameters**, then restart the camera app) gives
    upright video and correct pan and tilt.
-6. A flight controller set up as in `camera_app/README.md` (`MNT1_TYPE` 6,
-   `CAM1_TYPE` 6, MAVLink on port 16001) moves the gimbal.
+6. A flight controller moves the gimbal, connected by Ethernet (MAVLink on
+   port 16001, as in `camera_app/README.md`) or by UART2 (MAVLink 2 at 115200:
+   `SERIALx_PROTOCOL` 2, `SERIALx_BAUD` 115), with `MNT1_TYPE` 6 and
+   `CAM1_TYPE` 6.
 7. After 15 minutes of 4K recording the SoC temperature on **Status** stays
    below 70 °C; native capture stops at 75 °C.
 8. After a power cycle the camera answers at the same address with the same
@@ -136,7 +138,8 @@ only Z2-Mini packages.
 
 ## Ports
 
-MAVLink TCP/UDP **16001**; XFRobot TCP **2332** and UDP **2337**, with replies
-on **2338**; RTSP port **8554**, paths `/video1` (RGB) and `/video2`
+MAVLink TCP/UDP **16001**, and MAVLink 2 on the **UART2** connector (pin 1
+GND, 2 RX, 3 TX, 3.3 V) at **115200** 8N1; XFRobot TCP **2332** and UDP
+**2337**, with replies on **2338**; RTSP port **8554**, paths `/video1` (RGB) and `/video2`
 (thermal). AP startup
 failure leaves the web UI available for logs and recovery.

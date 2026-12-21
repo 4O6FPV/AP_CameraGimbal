@@ -3624,8 +3624,12 @@ int ca_mavlink_server_open(struct ca_mavlink_server **result,
                        config->uart_device, strerror(saved_errno));
             } else {
                 ca_mavlink_parser_init(&server->uart_parser);
-                ca_log("MAVLink 2 UART listening on %s at 230400 8N1",
-                       config->uart_device);
+                if (strncmp(config->uart_device, "fd:", 3) == 0)
+                    ca_log("MAVLink 2 UART listening on relayed connector %s",
+                           config->uart_device);
+                else
+                    ca_log("MAVLink 2 UART listening on %s at 230400 8N1",
+                           config->uart_device);
             }
         }
     }

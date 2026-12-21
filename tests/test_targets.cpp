@@ -119,6 +119,7 @@ int main(void)
     assert(APCAM_HAVE_THERMAL_VIDEO && !APCAM_HAVE_THERMAL && !APCAM_HAVE_THERMAL_RANGE && !APCAM_HAVE_RAW_THERMAL);
     assert(APCAM_THERMAL_STREAM_WIDTH == 640 && APCAM_THERMAL_STREAM_HEIGHT == 480);
     assert(APCAM_GIMBAL_YAW_MIN == -145.0f && APCAM_GIMBAL_YAW_MAX == 145.0f);
+    assert(APCAM_HAVE_XFROBOT_UART2 && !APCAM_HAVE_EXTERNAL_UART);
 #elif APCAM_TARGET == APCAM_TARGET_RPI_LIBCAM_CADDX
     near(ca_lens1_hfov(1), 70.0f);
     /* Up to 1080p, the hardware encoder's limit; smaller sizes save bandwidth. */

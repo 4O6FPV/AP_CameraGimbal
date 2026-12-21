@@ -588,15 +588,26 @@ int APC_CameraApp::run(int argc, char **argv)
     if (!gimbal_ready) { ca_log(APCAM_PRODUCT_NAME " gimbal feedback unavailable"); return result; }
 #endif
     ca_metadata_set_model(APCAM_MODEL_NAME);
+    const char *mavlink_uart = app_config.uart_protocol == CA_UART_MAVLINK
+                                   ? external_uart_device
+                                   : NULL;
+    enum ca_uart_protocol uart_protocol = app_config.uart_protocol;
+#if APCAM_HAVE_XFROBOT_UART2
+    /* As on the stock firmware, UART2 always carries MAVLink. */
+    char uart2_device[24] = "";
+    if (ca_backend_uart2_fd(_backend) >= 0) {
+        snprintf(uart2_device, sizeof(uart2_device), "fd:%d", ca_backend_uart2_fd(_backend));
+        mavlink_uart = uart2_device;
+        uart_protocol = CA_UART_MAVLINK;
+    }
+#endif
     const char *upload_ca_file = environment_string("CAMERA_APP_UPLOAD_CA_FILE", APCAM_UPLOAD_CA_FILE);
     const char *rclone_config = environment_string("CAMERA_APP_RCLONE_CONFIG", APCAM_RCLONE_CONFIG);
     struct ca_mavlink_server_config mavlink_config = {
         .manual_control = &_manual.active,
         .tcp_port = mavlink_tcp_port,
         .udp_port = mavlink_udp_port,
-        .uart_device = app_config.uart_protocol == CA_UART_MAVLINK
-                           ? external_uart_device
-                           : NULL,
+        .uart_device = mavlink_uart,
         .rtsp_port = rtsp_port,
         .record_root = record_root,
         .capture_root = capture_root,
@@ -631,15 +642,23 @@ int APC_CameraApp::run(int argc, char **argv)
      * Restore application-owned shutdown handling once all of them are loaded. */
     install_signal_handlers();
     if (write_ready(_backend, port, mavlink_tcp_port, mavlink_udp_port,
-                    app_config.uart_protocol, _manual.port) < 0) {
+                    uart_protocol, _manual.port) < 0) {
         ca_log("cannot publish readiness: %s", strerror(errno));
         return result;
     }
+#if APCAM_HAVE_XFROBOT_UART2
+    ca_log("ready backend=%s vendor_port=%u configured MAVLink/TCP=%u MAVLink/UDP=%u "
+           "UART2=%s/115200 PID=%ld",
+           backend_name, port, mavlink_tcp_port, mavlink_udp_port,
+           ca_uart_protocol_name(uart_protocol),
+           (long)getpid());
+#else
     ca_log("ready backend=%s vendor_port=%u configured MAVLink/TCP=%u MAVLink/UDP=%u "
            "UART4=%s/230400 PID=%ld",
            backend_name, port, mavlink_tcp_port, mavlink_udp_port,
-           ca_uart_protocol_name(app_config.uart_protocol),
+           ca_uart_protocol_name(uart_protocol),
            (long)getpid());
+#endif
 
     unsigned loops = 0;
 #if APCAM_TARGET == APCAM_TARGET_C13

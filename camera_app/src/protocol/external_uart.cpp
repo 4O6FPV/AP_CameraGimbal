@@ -5,6 +5,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -16,6 +19,23 @@ int ca_external_uart_open(const char *device)
     if (device == NULL || device[0] == '\0') {
         errno = EINVAL;
         return -1;
+    }
+    /* "fd:N": a copy of an open descriptor that already carries the UART's
+     * bytes, such as a backend's bridge to a relayed connector. */
+    if (strncmp(device, "fd:", 3) == 0) {
+        char *end;
+        long source = strtol(device + 3, &end, 10);
+        if (end == device + 3 || *end != '\0' || source < 0 || source > 65535) {
+            errno = EINVAL;
+            return -1;
+        }
+        /* ioctl rather than fcntl: on 32-bit ARM, fcntl with 64-bit file
+         * offsets needs a newer glibc than some cameras have. */
+        int on = 1;
+        fd = dup((int)source);
+        if (fd < 0) return -1;
+        if (ioctl(fd, FIOCLEX) < 0 || ioctl(fd, FIONBIO, &on) < 0) goto fail;
+        return fd;
     }
     fd = open(device, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -1;

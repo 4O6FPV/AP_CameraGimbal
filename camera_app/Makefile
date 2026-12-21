@@ -1010,6 +1010,16 @@ z1mini-overlay-test: media-overlay-test z1-overlay-race-test
 z2mini-capture-test: build/tests/test_z2mini_capture
 	./build/tests/test_z2mini_capture
 
+# UART2 relay framing; needs no SDK.
+.PHONY: z2mini-uart2-test
+z2mini-uart2-test: build/tests/test_z2mini_uart2
+	./build/tests/test_z2mini_uart2
+
+build/tests/test_z2mini_uart2: tests/test_z2mini_uart2.cpp src/backends/z1mini/z2_uart2.h
+	mkdir -p build/tests
+	$(call progress,Linking $@)
+	$(HOST_CXX) -O2 -Wall -Wextra -Werror -std=gnu++17 -Isrc/backends/z1mini $< -o $@
+
 build/tests/test_z2mini_capture: tests/test_z2mini_capture.cpp src/backends/z1mini/ax_capture.cpp src/backends/z1mini/z2_thermal.h src/backends/z1mini/native.h src/media/overlay.cpp $(APCAM_HEADERS)
 	@test -n "$(Z1MINI_AX_SDK_INCLUDE)" || { echo 'Set Z1MINI_AX_SDK_INCLUDE to AX620A msp/out/include' >&2; exit 1; }
 	mkdir -p build/tests

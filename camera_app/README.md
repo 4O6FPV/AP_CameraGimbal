@@ -373,6 +373,15 @@ path has host coverage only. ZR10 uses the A8 arrangement by
 assumption. `make mcu-uart-test` exercises all three backends with fragmented
 MAVLink, FTP reply splitting, SIYI coexistence and independent network routes.
 
+The Z2-Mini's UART2 connector also belongs to its gimbal controller, which
+relays the bytes to Linux on `/dev/ttyS4` (921600 baud) in frames of its own;
+see `camera_app/src/backends/z1mini/z2_uart2.h`. The Z1-Mini backend turns
+them into a plain byte stream for the MAVLink server's UART route, so on the
+Z2-Mini UART2 is an ordinary MAVLink 2 UART at 115200 8N1, with camera and
+gimbal components, whatever `uart.protocol` says.
+`make -C camera_app z2mini-uart2-test` checks the framing and
+`tests/test_z2mini_uart2.py` the route.
+
 When the ArduPilot camera app is running, the web Parameters and Raw config tabs edit
 `/app/camera.ini`; when the vendor is running they continue to edit
 `/app/config.ini`. `make install` installs the repository default only when

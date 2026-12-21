@@ -7,7 +7,8 @@
  * ship the same camera and gimbal programs; only their configuration differs.
  * Lens 2 is the thermal core, as video only (no calibrated temperatures): the
  * native capture helper scales the core's own 8-bit picture to the thermal
- * stream size and encodes it as /video2.
+ * stream size and encodes it as /video2. MAVLink runs on Ethernet and on the
+ * UART2 connector.
  * FOV calibration retains the vendor gcu_config values; see README. */
 #define APCAM_NAME "z2mini"
 #define APCAM_PRODUCT_NAME "Z2-Mini"
@@ -38,6 +39,9 @@
 #define APCAM_HAVE_FOCUS 0
 #define APCAM_HAVE_IMAGE_CONTROLS 0
 #define APCAM_HAVE_EXTERNAL_UART 0
+/* UART2 (GND, RX, TX) carries MAVLink at 115200 8N1 through the gimbal
+ * controller, which relays it to Linux on /dev/ttyS4 at 921600. */
+#define APCAM_HAVE_XFROBOT_UART2 1
 #define APCAM_HAVE_SSH_KEYS 0
 #define APCAM_HAVE_SOC_TEMPERATURE 1
 #ifndef SOC_TEMPERATURE_PATH

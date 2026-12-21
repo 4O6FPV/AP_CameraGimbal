@@ -181,12 +181,14 @@ z2mini-thermal-dump-test:
 .PHONY: z2mini-test
 z2mini-test: z1mini-test-headers z2mini-thermal-dump-test
 	$(MAKE) -C camera_app z2mini-capture-test Z1MINI_AX_SDK_INCLUDE='$(Z1MINI_AX_SDK_INCLUDE)'
+	$(MAKE) -C camera_app z2mini-uart2-test
 	+python3 tests/test_z1mini.py --model z2mini
 	+python3 web/tests/test_z1mini_upgrade.py --model z2mini
 	python3 tests/test_z1mini_4k.py --model z2mini
 	python3 tests/test_z1mini_4k.py --model z2mini --orientation inverted
 	python3 tests/test_z1mini_restart.py --model z2mini
 	python3 tests/test_z1mini_card.py
+	python3 tests/test_z2mini_uart2.py
 
 .PHONY: z1mini-overlay-test
 z1mini-overlay-test:

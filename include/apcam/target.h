@@ -198,6 +198,11 @@
 #ifndef APCAM_STREAM2_THERMAL
 #define APCAM_STREAM2_THERMAL 0
 #endif
+/* The XFRobot gimbal controller relays the pod's UART2 connector over a framed
+ * serial link (Z2-Mini /dev/ttyS4); camera-app serves MAVLink on it. */
+#ifndef APCAM_HAVE_XFROBOT_UART2
+#define APCAM_HAVE_XFROBOT_UART2 0
+#endif
 /* Targets that can upload photos and recordings to a cloud service set this to
  * 1, and the default locations of the credentials file (in rclone's format) and
  * of the PEM bundle of CA certificates the service must chain to. */

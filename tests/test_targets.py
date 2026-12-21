@@ -84,12 +84,15 @@ z2_only = {'name', 'product_name', 'model_name', 'target_id', 'gimbal_yaw_min', 
 # The Z2-Mini adds its thermal core: video only, as lens 2 on /video2.
 z2_thermal = {'num_lenses', 'stream2_lens_mask', 'thermal_frame_rate', 'thermal_stream_width',
               'thermal_stream_height'}
-z2_added = {'have_thermal_palette', 'have_thermal_video', 'stream2_thermal'} | {
+# It also serves MAVLink on UART2, which its gimbal controller relays.
+z2_added = {'have_thermal_palette', 'have_thermal_video', 'stream2_thermal', 'have_xfrobot_uart2'} | {
     'lens2_' + key for key in ('fov_h', 'height', 'name', 'optical_zoom_max', 'type', 'width')}
 assert set(z1) <= set(z2) and set(z2) - set(z1) == z2_added, set(z2) ^ set(z1)
 assert {key for key in z1 if z1[key] != z2[key]} == z2_only | z2_thermal, {key for key in z1 if z1[key] != z2[key]}
 assert (z2['gimbal_yaw_min'], z2['gimbal_yaw_max']) == (-145, 145)
 assert (z2['num_lenses'], z2['stream2_lens_mask'], z2['stream2_thermal'], z2['have_thermal_video']) == (2, 2, 1, 1)
+assert z2['have_xfrobot_uart2'] == 1 and all(not target.get('have_xfrobot_uart2')
+                                             for name, target in TARGETS.items() if name != 'z2mini')
 assert (z2['lens2_width'], z2['lens2_height'], z2['thermal_stream_width'], z2['thermal_stream_height'],
         z2['thermal_frame_rate']) == (256, 192, 640, 480, 25)
 print('PASS target compiler exports, profile defaults, orthogonal mappings and known calibration vectors')

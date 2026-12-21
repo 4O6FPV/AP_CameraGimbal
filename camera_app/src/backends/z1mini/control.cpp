@@ -20,10 +20,35 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#if APCAM_HAVE_XFROBOT_UART2
+#include "z2_uart2.h"
+#include <sys/socket.h>
+#endif
 
 #define CD_RAD (3.14159265358979323846f / 18000.0f)
 #define FRESH_MS 250U
 #define RATE_TIMEOUT_MS 300U
+#if APCAM_HAVE_XFROBOT_UART2
+/* UART2 sends at 115200 8N1. Frames reach the controller eight times faster,
+ * so send no more than UART2 drains, with one packet of headroom. */
+#define UART2_BYTES_PER_MS 11.52
+#define UART2_AHEAD 300.0
+#define UART2_REPORT_MS 60000U
+struct uart2_bridge {
+    int link;   /* /dev/ttyS4, framed */
+    int local;  /* bridge end of the socket pair */
+    int remote; /* MAVLink server end: plain UART2 bytes */
+    const char *device;
+    struct ca_z2_uart2_parser parser;
+    uint8_t pending[1024]; /* MAVLink bytes from the server, not yet framed */
+    size_t pending_used;
+    uint8_t frame[CA_Z2_UART2_PAYLOAD_MAX + 8U];
+    size_t frame_length, frame_sent;
+    double ahead_budget;
+    uint64_t budget_ms, report_ms;
+    unsigned long received, sent, dropped, reported;
+};
+#endif
 struct ca_backend {
     struct ca_backend_config config;
     int fd;
@@ -35,6 +60,9 @@ struct ca_backend {
     bool initialized, datagram;
     uint8_t tx[40];
     size_t tx_pending;
+#if APCAM_HAVE_XFROBOT_UART2
+    struct uart2_bridge uart2;
+#endif
 };
 static uint64_t now_ms(void)
 {
@@ -70,6 +98,121 @@ static bool fresh(const struct ca_backend *b)
 {
     return b && b->initialized && now_ms() - b->attitude.timestamp_ms <= FRESH_MS;
 }
+#if APCAM_HAVE_XFROBOT_UART2
+static void uart2_close(struct uart2_bridge *u)
+{
+    if (u->link >= 0) close(u->link);
+    if (u->local >= 0) close(u->local);
+    if (u->remote >= 0) close(u->remote);
+    u->link = u->local = u->remote = -1;
+}
+static void uart2_fail(struct uart2_bridge *u, const char *what)
+{
+    ca_log(APCAM_PRODUCT_NAME " UART2: %s on %s failed: %s; continuing without UART2",
+           what, u->device, strerror(errno));
+    uart2_close(u);
+}
+static void uart2_open(struct uart2_bridge *u)
+{
+    u->link = u->local = u->remote = -1;
+#if defined(CAMERA_APP_SITL) || defined(CAMERA_APP_HOST)
+    const char *fallback = NULL; /* tests give a PTY; never open a host's ttyS4 */
+#else
+    const char *fallback = "/dev/ttyS4";
+#endif
+    const char *device = getenv("CAMERA_APP_UART2_LINK");
+    if (!device || !*device) device = fallback;
+    if (!device || !strcmp(device, "none")) return;
+    u->device = device;
+    struct termios t;
+    int pair[2];
+    u->link = open(device, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (u->link < 0) { uart2_fail(u, "open"); return; }
+    if (flock(u->link, LOCK_EX | LOCK_NB) || tcgetattr(u->link, &t)) { uart2_fail(u, "setup"); return; }
+    cfmakeraw(&t);
+    t.c_cflag &= ~(PARENB | CSTOPB | CRTSCTS | CSIZE);
+    t.c_cflag |= CS8 | CLOCAL | CREAD;
+    t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0;
+    if (cfsetispeed(&t, B921600) || cfsetospeed(&t, B921600) ||
+        tcsetattr(u->link, TCSANOW, &t)) { uart2_fail(u, "setup"); return; }
+    (void)tcflush(u->link, TCIOFLUSH);
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair)) {
+        uart2_fail(u, "bridge"); return;
+    }
+    u->local = pair[0];
+    u->remote = pair[1];
+    /* Hold back about what a UART's driver buffer would, so a full UART2
+     * makes the MAVLink server wait instead of queueing seconds of data. */
+    int buffer = 4096;
+    (void)setsockopt(u->remote, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
+    u->budget_ms = u->report_ms = now_ms();
+    u->ahead_budget = UART2_AHEAD;
+    ca_log(APCAM_PRODUCT_NAME " UART2: MAVLink 2 at 115200 8N1, through the gimbal controller on %s", device);
+}
+static void uart2_from_controller(struct uart2_bridge *u, unsigned type,
+                                  const uint8_t *data, size_t length)
+{
+    if (type != CA_Z2_UART2_TYPE_DATA || !length) return; /* S.BUS, rangefinder, tracker */
+    if (!u->received) ca_log(APCAM_PRODUCT_NAME " UART2: receiving");
+    u->received += length;
+    ssize_t n;
+    do n = send(u->local, data, length, MSG_DONTWAIT | MSG_NOSIGNAL);
+    while (n < 0 && errno == EINTR);
+    if (n < (ssize_t)length) u->dropped += length - (n > 0 ? (size_t)n : 0U);
+}
+static void uart2_pump(struct uart2_bridge *u)
+{
+    if (u->link < 0) return;
+    uint64_t now = now_ms();
+    for (;;) {
+        uint8_t data[1024];
+        ssize_t n = read(u->link, data, sizeof(data));
+        if (n > 0) {
+            ca_z2_uart2_feed(&u->parser, data, (size_t)n,
+                [u](unsigned type, const uint8_t *p, size_t length) { uart2_from_controller(u, type, p, length); });
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n == 0 || errno == EAGAIN || errno == EWOULDBLOCK) break;
+        uart2_fail(u, "read");
+        return;
+    }
+    u->ahead_budget += (double)(now - u->budget_ms) * UART2_BYTES_PER_MS;
+    if (u->ahead_budget > UART2_AHEAD) u->ahead_budget = UART2_AHEAD;
+    u->budget_ms = now;
+    for (;;) {
+        if (u->frame_sent < u->frame_length) {
+            ssize_t n = write(u->link, u->frame + u->frame_sent, u->frame_length - u->frame_sent);
+            if (n > 0) { u->frame_sent += (size_t)n; continue; }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            uart2_fail(u, "write");
+            return;
+        }
+        if (u->pending_used < sizeof(u->pending)) {
+            ssize_t n = recv(u->local, u->pending + u->pending_used,
+                             sizeof(u->pending) - u->pending_used, MSG_DONTWAIT);
+            if (n > 0) u->pending_used += (size_t)n;
+        }
+        size_t chunk = ca_z2_uart2_chunk(u->pending, u->pending_used);
+        if (!chunk || (double)chunk > u->ahead_budget) break;
+        u->frame_length = ca_z2_uart2_encode(u->pending, chunk, u->frame, sizeof(u->frame));
+        u->frame_sent = 0;
+        u->ahead_budget -= (double)chunk;
+        u->sent += chunk;
+        u->pending_used -= chunk;
+        memmove(u->pending, u->pending + chunk, u->pending_used);
+    }
+    unsigned long total = u->received + u->sent + u->parser.crc_errors + u->dropped;
+    if (now - u->report_ms >= UART2_REPORT_MS && total != u->reported) {
+        ca_log(APCAM_PRODUCT_NAME " UART2: received=%lu sent=%lu crc_errors=%lu dropped=%lu",
+               u->received, u->sent, u->parser.crc_errors, u->dropped);
+        u->reported = total;
+        u->report_ms = now;
+    }
+}
+int ca_backend_uart2_fd(const struct ca_backend *b) { return b ? b->uart2.remote : -1; }
+#endif
 int ca_backend_open(struct ca_backend **out, const struct ca_backend_config *c)
 {
     /* APCAM_NAME: "z1mini", or "z2mini" when built for the Z2-Mini. */
@@ -95,6 +238,9 @@ int ca_backend_open(struct ca_backend **out, const struct ca_backend_config *c)
     }
     *out = b;
     ca_log(APCAM_PRODUCT_NAME " gimbal: requesting MCU feedback with zero pitch/yaw rates");
+#if APCAM_HAVE_XFROBOT_UART2
+    uart2_open(&b->uart2);
+#endif
     return 0;
 fail:;
     int saved = errno;
@@ -145,6 +291,9 @@ int ca_backend_handle_fd(struct ca_backend *b)
 }
 void ca_backend_periodic(struct ca_backend *b)
 {
+#if APCAM_HAVE_XFROBOT_UART2
+    uart2_pump(&b->uart2);
+#endif
     uint64_t now = now_ms();
     bool wake = !fresh(b);
     if (wake) b->pitch_rate = b->yaw_rate = 0;
@@ -224,7 +373,15 @@ int ca_backend_handle_siyi(struct ca_backend *b, const uint8_t *p, size_t n)
 {
     (void)b; (void)p; (void)n; errno = ENOTSUP; return -1;
 }
-void ca_backend_close(struct ca_backend *b) { if (b) { close(b->fd); free(b); } }
+void ca_backend_close(struct ca_backend *b)
+{
+    if (!b) return;
+#if APCAM_HAVE_XFROBOT_UART2
+    uart2_close(&b->uart2);
+#endif
+    close(b->fd);
+    free(b);
+}
 
 int ca_backend_set_zoom(struct ca_backend *backend, float ratio)
 { (void)backend; (void)ratio; errno = ENOTSUP; return -1; }

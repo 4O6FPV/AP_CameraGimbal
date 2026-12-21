@@ -10,8 +10,9 @@ Install, check and recover the camera with the numbered steps in
 
 ## Status
 
-- Gimbal control, MAVLink, XFRobot control, 1080p live video, 1080p or 4K
-  recording and thermal video pass the Z1-Mini software tests for this target.
+- Gimbal control, MAVLink (Ethernet and UART2), XFRobot control, 1080p live
+  video, 1080p or 4K recording and thermal video pass the Z1-Mini software
+  tests for this target.
 - On one Z2-Mini (XFRobot's standard `z2mini.gcu` build), installation, live
   video, gimbal control, inverted mounting and a power cycle work. Recording,
   a flight controller link and the thermal video are not yet verified there.
@@ -21,6 +22,25 @@ Install, check and recover the camera with the numbered steps in
   no palettes, raw data or temperatures: the core reports no calibration, and
   XFRobot's software has none either. The frame layout is described in
   `camera_app/src/backends/z1mini/z2_thermal.h`.
+
+## Flight controller
+
+Connect one link, Ethernet or UART2, and set `MNT1_TYPE` 6 and `CAM1_TYPE` 6.
+
+- Ethernet (`ETH`, 4-pin JST SH 1.0 mm): 1 Tx+, 2 Tx-, 3 Rx+, 4 Rx-. Pair the
+  camera's Tx with the flight controller's Rx. MAVLink is TCP/UDP 16001 at
+  192.168.144.108; the ArduPilot `NET_` settings are in `camera_app/README.md`.
+- UART2 (3-pin JST SH 1.0 mm): 1 GND, 2 RX, 3 TX, at 3.3 V. Connect the camera's
+  RX to the flight controller's TX, TX to RX and GND to GND, and set that
+  port's `SERIALx_PROTOCOL` 2 and `SERIALx_BAUD` 115. UART1 is the gimbal
+  controller's firmware port; it carries no MAVLink.
+
+UART2 is not a Linux serial port: the gimbal controller relays it on
+`/dev/ttyS4` at 921600, in the frames described in
+`camera_app/src/backends/z1mini/z2_uart2.h`. As the stock application does,
+camera-app always serves MAVLink on it, sending no faster than UART2's 115200
+baud. `CAMERA_APP_UART2_LINK` selects another device, or `none`. While data
+flows, the camera log reports `Z2-Mini UART2:` totals each minute.
 
 ## Differences from the Z1-Mini
 
@@ -89,6 +109,7 @@ the retained-ISP development package depends on Z1-Mini vendor files.
 ## Operation
 
 - Web UI: `http://CAMERA/`, initial login **admin / ardupilot**.
-- MAVLink: TCP/UDP 16001. System ID 0 selects a flight controller automatically.
+- MAVLink: TCP/UDP 16001, and UART2 at 115200 8N1. System ID 0 selects a
+  flight controller automatically.
 - XFRobot: TCP 2332 and UDP 2337, with replies on UDP 2338.
 - RTSP: `rtsp://CAMERA:8554/video1` (RGB) and `/video2` (thermal).
