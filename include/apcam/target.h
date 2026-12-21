@@ -249,4 +249,22 @@
 #ifndef APCAM_MAVLINK_QUIET_REPEATS
 #define APCAM_MAVLINK_QUIET_REPEATS 0
 #endif
+/* SoC temperatures, in millidegrees C, for the native AX capture helper: it
+ * stops video at APCAM_SOC_STOP_MC and will not start at APCAM_SOC_START_MAX_MC
+ * or more; after a stop that hot, video restarts below APCAM_SOC_RESUME_MC. */
+#ifndef APCAM_SOC_STOP_MC
+#define APCAM_SOC_STOP_MC 75000
+#endif
+#ifndef APCAM_SOC_START_MAX_MC
+#define APCAM_SOC_START_MAX_MC 70000
+#endif
+#ifndef APCAM_SOC_RESUME_MC
+#define APCAM_SOC_RESUME_MC 60000
+#endif
+/* 1: the native AX capture helper sets AXERA's faster AE convergence, where it
+ * can find it in the camera's own AE parameters (z1mini/ae_speed.h), and logs
+ * the live picture's brightness while it settles. */
+#ifndef APCAM_AE_FAST_CONVERGENCE
+#define APCAM_AE_FAST_CONVERGENCE 0
+#endif
 #endif

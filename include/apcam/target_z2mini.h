@@ -25,6 +25,14 @@
  * it at start-up), and are not repeated to Mission Planner every ~38 s. */
 #define APCAM_MAVLINK_BUILD_VERSION 1
 #define APCAM_MAVLINK_QUIET_REPEATS 1
+/* Video stops at 80 C, XFRobot's own limit (its firmware drops to 5 fps above
+ * 80 C and recovers below 75 C); a helper will not start at 75 C or more, and
+ * after a stop that hot video restarts below 65 C. */
+#define APCAM_SOC_STOP_MC 80000
+#define APCAM_SOC_START_MAX_MC 75000
+#define APCAM_SOC_RESUME_MC 65000
+/* Without an IMX415 tuning file the sensor driver's AE settles slowly. */
+#define APCAM_AE_FAST_CONVERGENCE 1
 #define APCAM_HAVE_ZOOM 0
 #define APCAM_NUM_RECORDING_CHANNELS 1
 #define APCAM_VENDOR_PROTOCOL APCAM_PROTOCOL_XFROBOT

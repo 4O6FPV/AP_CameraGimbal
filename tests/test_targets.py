@@ -91,9 +91,11 @@ z2_thermal = {'num_lenses', 'stream2_lens_mask', 'thermal_frame_rate', 'thermal_
 # records 4K at half the frame rate and bit rate, to run cooler.
 # Mounted upside down, it mirrors that range; ArduPilot is told its version,
 # and Mission Planner's repeated requests are not echoed through the autopilot.
+# Video stops at XFRobot's 80 C, and its auto exposure is set to settle faster.
 z2_added = {'have_thermal_palette', 'have_thermal_video', 'stream2_thermal', 'have_xfrobot_uart2',
             'recording_4k_frame_rate', 'recording_4k_bitrate_kbps', 'gimbal_pitch_min_inverted',
-            'gimbal_pitch_max_inverted', 'mavlink_build_version', 'mavlink_quiet_repeats'} | {
+            'gimbal_pitch_max_inverted', 'mavlink_build_version', 'mavlink_quiet_repeats',
+            'soc_stop_mc', 'soc_start_max_mc', 'soc_resume_mc', 'ae_fast_convergence'} | {
     'lens2_' + key for key in ('fov_h', 'height', 'name', 'optical_zoom_max', 'type', 'width')}
 assert set(z1) <= set(z2) and set(z2) - set(z1) == z2_added, set(z2) ^ set(z1)
 assert {key for key in z1 if z1[key] != z2[key]} == z2_only | z2_thermal, {key for key in z1 if z1[key] != z2[key]}
@@ -108,6 +110,8 @@ assert (z1['have_photo'], z2['have_photo']) == (0, 1)
 assert (z2['gimbal_pitch_min'], z2['gimbal_pitch_max'], z2['gimbal_pitch_min_inverted'],
         z2['gimbal_pitch_max_inverted']) == (-110, 100, -100, 110)
 assert (z2['mavlink_build_version'], z2['mavlink_quiet_repeats']) == (1, 1)
+assert (z2['soc_stop_mc'], z2['soc_start_max_mc'], z2['soc_resume_mc'], z2['ae_fast_convergence']) == \
+    (80000, 75000, 65000, 1)
 print('PASS target compiler exports, profile defaults, orthogonal mappings and known calibration vectors')
 
 # The Windows packaged self-test must accept each native thermal geometry

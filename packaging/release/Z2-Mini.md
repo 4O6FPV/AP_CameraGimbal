@@ -93,7 +93,10 @@ After two minutes open `http://192.168.144.108/` and log in as
    way the camera looks straight down.
 4. With a microSD card in, recordings at 1080p and at 4K, 15 fps (**Parameters**), play,
    **Capture photo** on **Photos** saves a 4K JPEG and a thermal JPEG, and
-   **Start recording** and **Stop recording** there record a video.
+   **Start recording** and **Stop recording** there record a video. After
+   a photo, **Live** keeps playing and the gimbal keeps moving.
+   After a power cycle, **Live** is no longer washed out within a few
+   seconds, and `/tmp/camera-app.log` shows `ae: convergence speed set`.
 5. Inverted mounting (**Parameters**, then restart the camera app) gives
    upright video and correct pan and tilt.
 6. A flight controller moves the gimbal, connected by Ethernet (MAVLink on
@@ -103,8 +106,8 @@ After two minutes open `http://192.168.144.108/` and log in as
 7. The pod has no fan inside: 4K recording needs airflow, as in flight, from
    a fan on the bench, or XFRobot's cooling kit (sold separately, with its own
    10-26.4 V supply). With airflow, after 15 minutes of 4K recording the SoC
-   temperature on **Status** stays below 70 °C. Video stops at 75 °C and
-   restarts by itself below 60 °C, while gimbal control and MAVLink carry on.
+   temperature on **Status** stays below 75 °C. Video stops at 80 °C and
+   restarts by itself below 65 °C, while gimbal control and MAVLink carry on.
 8. After a power cycle the camera answers at the same address with the same
    settings.
 

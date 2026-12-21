@@ -148,18 +148,20 @@ with tempfile.TemporaryDirectory(prefix=args.model + '-restart-') as directory:
     finally:
         stop(app, mcu, log)
 
-    # A helper that stops with the SoC at 76 C (it stops itself at 75 C and will
-    # not start at 70 C): video waits for the SoC to cool below 60 C, without
-    # using up restarts, and the app stays up for the gimbal and MAVLink.
+    # A helper that stops with the SoC too hot for another: video waits for the
+    # SoC to cool, without using up restarts, and the app stays up for the
+    # gimbal and MAVLink. The Z1-Mini's helper stops itself at 75 C, will not
+    # start at 70 C and video restarts below 60 C; the Z2-Mini's at 80, 75, 65.
+    stop_c, resume_c = (80, 65) if args.model == 'z2mini' else (75, 60)
     soc = root/'soc-temperature'
-    soc.write_text('76000\n')
+    soc.write_text(f'{stop_c + 1}000\n')
     app, mcu, log, _, _ = start(root, '2', CAMERA_APP_SOC_TEMPERATURE_PATH=str(soc))
     try:
         end = time.monotonic()+10
         while 'capture paused' not in (root/'app.log').read_text() and time.monotonic() < end: time.sleep(.1)
         text = (root/'app.log').read_text()
-        assert 'capture paused: SoC 76.0 C; video restarts below 60 C' in text, text
-        soc.write_text('61000\n')
+        assert f'capture paused: SoC {stop_c + 1}.0 C; video restarts below {resume_c} C' in text, text
+        soc.write_text(f'{resume_c + 1}000\n')
         time.sleep(4)
         assert launches(root) == 1 and app.poll() is None, (root/'app.log').read_text()
         soc.write_text('52000\n')

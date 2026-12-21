@@ -3,6 +3,9 @@
  * 4K stream at half the sensor's frame rate. */
 static char test_soc_path[64] = "/nonexistent";
 #define CA_Z1_SOC_TEMPERATURE_PATH test_soc_path
+static char test_ae_log[128], test_ae_state[128];
+#define Z2_AE_LOG_PATH test_ae_log
+#define Z2_AE_STATE_PATH test_ae_state
 #define main capture_main
 #define dlsym test_dlsym
 #include "../src/backends/z1mini/ax_capture.cpp"
@@ -10,6 +13,7 @@ static char test_soc_path[64] = "/nonexistent";
 #undef main
 #include <assert.h>
 #include <algorithm>
+#include <string>
 #include <vector>
 
 #define QUEUE_EMPTY ((int)0x80070222U)    /* AX_VENC_GetStream after a clock change */
@@ -167,6 +171,48 @@ static int start_receiving(uintptr_t channel, uintptr_t recv, uintptr_t, uintptr
     return 0;
 }
 
+/* The camera's AE library: GetAeParam writes camera_ae, whatever its size;
+ * SetAeParam reads as many bytes, and keeps them if ae_set_keeps. */
+static std::vector<uint8_t> camera_ae, camera_ae_set;
+static unsigned ae_gets, ae_sets;
+static int ae_get_result, ae_set_result;
+static bool ae_unstable, ae_set_keeps = true, ae_no_set;
+static uint8_t camera_status[112];
+static int get_ae_param(AX_U8 pipe, void *block)
+{
+    assert(pipe == 0);
+    ae_gets++;
+    if (ae_get_result) return ae_get_result;
+    memcpy(block, camera_ae.data(), camera_ae.size());
+    if (ae_unstable) static_cast<uint8_t *>(block)[100] = (uint8_t)ae_gets;
+    return 0;
+}
+static int set_ae_param(AX_U8 pipe, void *block)
+{
+    assert(pipe == 0);
+    ae_sets++;
+    const uint8_t *bytes = static_cast<const uint8_t *>(block);
+    camera_ae_set.assign(bytes, bytes + camera_ae.size());
+    if (ae_set_result) return ae_set_result;
+    if (ae_set_keeps) camera_ae = camera_ae_set;
+    return 0;
+}
+static int get_ae_status(AX_U8 pipe, void *block)
+{
+    assert(pipe == 0);
+    memcpy(block, camera_status, sizeof(camera_status));
+    return 0;
+}
+static int get_isp_version(AX_U8 pipe, void *block)
+{
+    assert(pipe == 0);
+    uint8_t version[12 + 32 + 64] = {1, 0, 0, 0, 23, 0, 0, 0, 4, 0, 0, 0};
+    memcpy(version + 12, "Mar 31 2025 18:51:53", 20);
+    memcpy(version + 44, "AX620_ISP_V1.23.4", 17);
+    memcpy(block, version, sizeof(version));
+    return 0;
+}
+
 void *test_dlsym(void *handle, const char *name) noexcept
 {
     (void)handle;
@@ -189,7 +235,12 @@ void *test_dlsym(void *handle, const char *name) noexcept
         {"AX_SYS_MinvalidateCache", reinterpret_cast<void *>(invalidate)},
         {"AX_SYS_Mmap", reinterpret_cast<void *>(map_uncached)},
         {"AX_SYS_Munmap", reinterpret_cast<void *>(unmap)},
+        {"AX_ISP_IQ_GetAeParam", reinterpret_cast<void *>(get_ae_param)},
+        {"AX_ISP_IQ_SetAeParam", reinterpret_cast<void *>(set_ae_param)},
+        {"AX_ISP_IQ_GetAeStatus", reinterpret_cast<void *>(get_ae_status)},
+        {"AX_ISP_GetVersion", reinterpret_cast<void *>(get_isp_version)},
     };
+    if (ae_no_set && !strcmp(name, "AX_ISP_IQ_SetAeParam")) return NULL;
     for (const auto &f : functions)
         if (!strcmp(name, f.name)) return f.function;
     return NULL;
@@ -631,9 +682,302 @@ static void test_photo_channels()
     quality_calls = true;
 }
 
+/* What run() prints. */
+template <typename Run> static std::string printed(Run run)
+{
+    char path[] = "/tmp/z2-capture-outXXXXXX";
+    const int file = mkstemp(path);
+    assert(file >= 0);
+    const int saved = dup(1);
+    assert(saved >= 0 && dup2(file, 1) == 1);
+    run();
+    assert(dup2(saved, 1) == 1);
+    close(saved);
+    std::string text;
+    char buffer[4096];
+    ssize_t n;
+    assert(lseek(file, 0, SEEK_SET) == 0);
+    while ((n = read(file, buffer, sizeof(buffer))) > 0) text.append(buffer, (size_t)n);
+    close(file);
+    unlink(path);
+    return text;
+}
+static std::string file_text(const char *path)
+{
+    std::string text;
+    FILE *f = fopen(path, "r");
+    if (!f) return text;
+    char buffer[4096];
+    size_t n;
+    while ((n = fread(buffer, 1, sizeof(buffer), f)) > 0) text.append(buffer, n);
+    fclose(f);
+    return text;
+}
+static bool has(const std::string &text, const char *part) { return text.find(part) != std::string::npos; }
+
+/* A slow speed block, as the IMX415 driver's might be. */
+static z2_ae::Speed slow_speed()
+{
+    z2_ae::Speed s = {};
+    s.to_fast_over = 4096;
+    s.to_fast_under = 1024;
+    s.to_slow_over = 2048;
+    s.to_slow_under = 512;
+    s.to_slow_frames = 10;
+    s.to_converged_frames = 10;
+    const uint32_t fast_luma[] = {20480, 51200, 153600, 262144}, fast_step[] = {10, 20, 40, 870};
+    const uint32_t slow_luma[] = {5120, 10240, 262144}, slow_step[] = {5, 5, 10};
+    for (unsigned l = 0; l < 4; l++) {
+        z2_ae::Knees &k = s.list[l];
+        const bool fast = l < 2;
+        k.count = fast ? 4 : 3;
+        for (unsigned i = 0; i < k.count; i++) {
+            k.luma[i] = fast ? fast_luma[i] : slow_luma[i];
+            k.step[i] = fast ? fast_step[i] : slow_step[i];
+            k.skip[i] = 2;
+        }
+    }
+    return s;
+}
+/* A camera AE parameter block: the public header's start (enabled, setpoint
+ * 32.5, grid weights 1.0), `shift` more bytes before the speed block, and
+ * `tail` bytes after it. */
+static std::vector<uint8_t> camera_block(size_t shift, size_t tail, const z2_ae::Speed &speed)
+{
+    std::vector<uint8_t> block(z2_ae::HEADER_SPEED + shift + sizeof(speed) + tail, 0);
+    block[0] = 1;
+    const uint32_t setpoint = 33280;
+    memcpy(&block[80], &setpoint, sizeof(setpoint));
+    for (size_t at = 170; at < 170 + 48 * 64 * 2; at += 2) block[at + 1] = 0x04;
+    memcpy(&block[6336 + 2], "default", 7);
+    memcpy(&block[z2_ae::HEADER_SPEED + shift], &speed, sizeof(speed));
+    return block;
+}
+static long located(const std::vector<uint8_t> &block, const char **why)
+{
+    return z2_ae::locate(block.data(), block.size(), why);
+}
+
+static void test_ae_locate()
+{
+    const char *why = "unset";
+    const z2_ae::Speed slow = slow_speed();
+    /* The public header's layout, and the 2023 library's if it adds 4 or 8
+     * bytes before the speed block. */
+    assert(located(camera_block(0, 0, slow), &why) == 8864 && !*why);
+    assert(located(camera_block(4, 0, slow), &why) == 8868 && !*why);
+    assert(located(camera_block(8, 0, slow), &why) == 8872 && !*why);
+    /* Four bytes of padding after it, as with 8-byte alignment. */
+    assert(located(camera_block(4, 4, slow), &why) == 8868 && !*why);
+    /* Members after the speed block: its end is something else. */
+    assert(located(camera_block(0, 8, slow), &why) < 0 && has(why, "not a speed block"));
+    assert(located(camera_block(0, 64, slow), &why) < 0 && has(why, "not a speed block"));
+    /* Out of range, or never moving the exposure. */
+    z2_ae::Speed bad = slow;
+    bad.list[z2_ae::SLOW_OVER].step[1] = 0x401;
+    assert(located(camera_block(4, 0, bad), &why) < 0);
+    bad = slow;
+    bad.to_converged_frames = 11;
+    assert(located(camera_block(4, 0, bad), &why) < 0);
+    bad = slow;
+    bad.list[z2_ae::FAST_UNDER].luma[2] = bad.list[z2_ae::FAST_UNDER].luma[1];
+    assert(located(camera_block(4, 0, bad), &why) < 0);
+    bad = slow;
+    bad.list[z2_ae::FAST_OVER].count = 17;
+    assert(located(camera_block(4, 0, bad), &why) < 0);
+    const z2_ae::Speed zero = {};
+    assert(located(camera_block(4, 0, zero), &why) < 0 && has(why, "not a speed block"));
+    /* A block that also reads as one 4 bytes earlier: both ends qualify. */
+    z2_ae::Speed sparse = {};
+    sparse.to_converged_frames = 2;
+    sparse.list[z2_ae::FAST_OVER].count = 2;
+    sparse.list[z2_ae::FAST_OVER].luma[0] = 100;
+    sparse.list[z2_ae::FAST_OVER].luma[1] = 200;
+    sparse.list[z2_ae::FAST_OVER].step[0] = 50;
+    sparse.list[z2_ae::FAST_OVER].step[1] = 60;
+    assert(z2_ae::well_formed(sparse));
+    assert(located(camera_block(4, 0, sparse), &why) < 0 && has(why, "both ends"));
+    /* ... or 8 bytes earlier: a neighbour. */
+    sparse = {};
+    sparse.to_slow_frames = 3;
+    sparse.list[z2_ae::FAST_OVER].count = 3;
+    for (unsigned i = 0; i < 3; i++) {
+        sparse.list[z2_ae::FAST_OVER].luma[i] = 100 * (i + 1);
+        sparse.list[z2_ae::FAST_OVER].step[i] = 50 + 10 * i;
+    }
+    assert(z2_ae::well_formed(sparse));
+    assert(located(camera_block(8, 0, sparse), &why) < 0 && has(why, "within 32 bytes"));
+    /* Far from the header's place, or a size that is not whole words. */
+    assert(located(camera_block(2048, 0, slow), &why) < 0 && has(why, "1024 bytes"));
+    std::vector<uint8_t> odd = camera_block(4, 0, slow);
+    odd.push_back(0);
+    assert(located(odd, &why) < 0 && has(why, "whole number"));
+    /* What a query wrote: either buffer's fill byte may be written. */
+    uint8_t a[16], b[16];
+    memset(a, 0xa5, sizeof(a));
+    memset(b, 0x5a, sizeof(b));
+    a[0] = b[0] = 1;
+    a[5] = b[5] = 0xa5;
+    assert(z2_ae::written(a, b, sizeof(a), 0xa5, 0x5a) == 6);
+    a[9] = b[9] = 0x5a;
+    assert(z2_ae::written(a, b, sizeof(a), 0xa5, 0x5a) == 10);
+    /* AXERA's values are themselves a well-formed speed block. */
+    z2_ae::Speed axera = slow;
+    z2_ae::axera(axera);
+    assert(z2_ae::well_formed(axera) && axera.list[z2_ae::FAST_OVER].count == 7 &&
+           axera.list[z2_ae::FAST_OVER].step[6] == 819 && axera.list[z2_ae::SLOW_UNDER].luma[0] == 5120 &&
+           axera.list[z2_ae::FAST_OVER].skip[0] == 0 && axera.list[z2_ae::FAST_OVER].luma[7] == 0);
+    char text[512];
+    z2_ae::describe(slow, text, sizeof(text));
+    assert(!strcmp(text, "state machine 4096/1024/2048/512/10/10; fast-over 4 knees, steps 0.010-0.850, skip 2; "
+                         "fast-under 4 knees, steps 0.010-0.850, skip 2; slow-over 3 knees, steps 0.005-0.010, "
+                         "skip 2; slow-under 3 knees, steps 0.005-0.010, skip 2"));
+}
+
+static void ae_reset(const std::vector<uint8_t> &block)
+{
+    ae_offset = -1;
+    ae_disagreements = 0;
+    camera_ae = block;
+    camera_ae_set.clear();
+    ae_gets = ae_sets = 0;
+    ae_get_result = ae_set_result = 0;
+    ae_unstable = ae_no_set = false;
+    ae_set_keeps = true;
+    ae_set_ms = 0;
+    unlink(test_ae_log);
+    unlink(test_ae_state);
+    for (size_t i = 0; i < sizeof(camera_status); i++) camera_status[i] = (uint8_t)i;
+}
+static void test_ae_speed()
+{
+    const z2_ae::Speed slow = slow_speed();
+    z2_ae::Speed fast = slow;
+    z2_ae::axera(fast);
+    /* The 2023 library, 4 bytes larger before the speed block: AXERA's speed
+     * goes there, and nothing else in the block changes. */
+    const std::vector<uint8_t> original = camera_block(4, 0, slow);
+    ae_reset(original);
+    bool done = false;
+    std::string out = printed([&] { done = ae_speed(); });
+    assert(done && ae_sets == 1 && camera_ae_set.size() == original.size());
+    assert(!memcmp(camera_ae_set.data(), original.data(), 8868));
+    assert(!memcmp(camera_ae_set.data() + 8868, &fast, sizeof(fast)));
+    assert(has(out, "ae: parameter block 9932 bytes (public header 9928)\n"));
+    assert(has(out, "ae: speed block at byte 8868 (public header 8864); the camera's values: state machine "
+                    "4096/1024/2048/512/10/10; fast-over 4 knees"));
+    assert(has(out, "ae: setting AXERA's AX620A IPC convergence speed\nae: convergence speed set; the camera reads "
+                    "it back unchanged\n"));
+    assert(file_text(test_ae_state) == "trying\n");
+    std::string log = file_text(test_ae_log);
+    assert(has(log, "AX_ISP_GetVersion text: \"Mar 31 2025 18:51:53\" \"AX620_ISP_V1.23.4\"\n"));
+    assert(has(log, "AX_ISP_IQ_GetAeStatus: 112 bytes, offset: little-endian words\n00000: 03020100 07060504"));
+    assert(has(log, "public header: AX_ISP_IQ_AE_PARAM_T 9928 bytes, speed block at byte 8864\n"
+                    "AX_ISP_IQ_GetAeParam: 9932 bytes, offset: little-endian words\n00000: 00000001 00000000"));
+    assert(has(log, "\n022a0: 00000000 00001000 00000400 00000800 00000200 0000000a 0000000a 00000004\n"));
+    assert(has(log, "speed block: at byte 8868\n") && !has(log, "second read"));
+    /* Three seconds on, the helper still runs: the next helper may set it too.
+     * The status block goes to the AE log once a second for a minute. */
+    ae_set_ms = mono_ms() - AE_SURVIVED_MS;
+    out = printed([] { ae_watch(); });
+    assert(has(out, "ae: capture still running 3 s after setting the convergence speed; the camera still holds it\n"));
+    assert(file_text(test_ae_state) == "ok\n" && has(file_text(test_ae_log), "status  0.0s: 03020100 07060504"));
+    out = printed([] { ae_watch(); });
+    assert(out.empty());
+    /* A library that has put its own values back by then. */
+    ae_set_ms = mono_ms() - AE_SURVIVED_MS;
+    camera_ae = original;
+    out = printed([] { ae_watch(); });
+    assert(has(out, "3 s after setting the convergence speed; the camera no longer holds it\n"));
+
+    /* A helper of this boot set it and stopped within 3 s: leave it. */
+    ae_reset(original);
+    FILE *state = fopen(test_ae_state, "w");
+    assert(state);
+    fputs("trying\n", state);
+    fclose(state);
+    out = printed([&] { done = ae_speed(); });
+    assert(done && !ae_sets && file_text(test_ae_state) == "trying\n");
+    assert(has(out, "ae: the sensor driver's exposure speed stays: the last capture helper stopped within 3 s of "
+                    "setting it\n"));
+    /* The public layout: the same, at the header's place. */
+    ae_reset(camera_block(0, 0, slow));
+    out = printed([&] { done = ae_speed(); });
+    assert(done && ae_sets == 1 && !memcmp(camera_ae_set.data() + 8864, &fast, sizeof(fast)));
+    /* No speed block at the end: nothing is set. */
+    ae_reset(camera_block(4, 0, z2_ae::Speed{}));
+    out = printed([&] { done = ae_speed(); });
+    assert(done && !ae_sets && !file_text(test_ae_state).size());
+    assert(has(out, "ae: the sensor driver's exposure speed stays: the end of the parameter block is not a speed "
+                    "block; see "));
+    assert(has(file_text(test_ae_log), "speed block: not found: the end of the parameter block is not a speed block"));
+    ae_reset(camera_block(0, 8, slow));
+    out = printed([&] { done = ae_speed(); });
+    assert(done && !ae_sets);
+    /* Reads that differ (a byte the library does not write, or a changing
+     * one) are not trusted. */
+    ae_reset(original);
+    ae_unstable = true;
+    for (unsigned attempt = 1; attempt < AE_READ_ATTEMPTS; attempt++) {
+        out = printed([&] { done = ae_speed(); });
+        assert(!done && out.empty());
+    }
+    out = printed([&] { done = ae_speed(); });
+    assert(done && !ae_sets && has(out, "two reads of the parameter block differ"));
+    assert(has(file_text(test_ae_log), "AX_ISP_IQ_GetAeParam, second read: 9932 bytes"));
+    ae_reset(original);
+    ae_unstable = true;
+    out = printed([&] { done = ae_speed(); });
+    assert(!done && out.empty() && !ae_sets);
+    ae_unstable = false;
+    out = printed([&] { done = ae_speed(); });
+    assert(done && ae_sets == 1 && has(out, "convergence speed set; the camera reads it back unchanged"));
+    /* Larger than the buffers allow for. */
+    ae_reset(std::vector<uint8_t>(AE_BLOCK_CAPACITY - 4092, 1));
+    out = printed([&] { done = ae_speed(); });
+    assert(done && !ae_sets && has(out, "not the size expected"));
+    /* AE not answering yet: try again later, with nothing written. */
+    ae_reset(original);
+    ae_get_result = (int)0x80000001U;
+    out = printed([&] { done = ae_speed(); });
+    assert(!done && !ae_sets && out.empty() && !file_text(test_ae_log).size());
+    /* The library refuses the speed, or keeps something else. */
+    ae_reset(original);
+    ae_set_result = (int)0x8000000aU;
+    out = printed([&] { done = ae_speed(); });
+    assert(done && ae_sets == 1 && file_text(test_ae_state) == "unchanged\n");
+    assert(has(out, "ae: AX_ISP_IQ_SetAeParam=8000000a; the sensor driver's speed stays\n"));
+    ae_reset(original);
+    ae_set_keeps = false;
+    out = printed([&] { done = ae_speed(); });
+    assert(done && ae_sets == 1 && has(out, "reads back a different block (9932 bytes)"));
+    ae_reset(original);
+    ae_no_set = true;
+    out = printed([&] { done = ae_speed(); });
+    assert(done && !ae_sets && has(out, "ae: no AE parameter calls; the sensor driver's speed stays\n"));
+    ae_set_ms = 0;
+    unlink(test_ae_log);
+    unlink(test_ae_state);
+}
+
+static void test_luma_stats()
+{
+    uint8_t samples[100];
+    for (unsigned i = 0; i < 100; i++) samples[i] = (uint8_t)(99 - i);
+    double mean;
+    unsigned p10, p90;
+    luma_stats(samples, sizeof(samples), &mean, &p10, &p90);
+    assert(mean == 49.5 && p10 == 9 && p90 == 89);
+    memset(samples, 200, sizeof(samples));
+    luma_stats(samples, sizeof(samples), &mean, &p10, &p90);
+    assert(mean == 200.0 && p10 == 200 && p90 == 200);
+}
+
 int main(void)
 {
     setbuf(stdout, NULL);
+    snprintf(test_ae_log, sizeof(test_ae_log), "/tmp/z2-capture-ae-%d.log", (int)getpid());
+    snprintf(test_ae_state, sizeof(test_ae_state), "/tmp/z2-capture-ae-%d.state", (int)getpid());
     test_wait_again();
     test_luma();
     test_frames_and_pictures();
@@ -645,7 +989,11 @@ int main(void)
     test_photo_4k();
     test_photo_thermal();
     test_photo_channels();
+    test_ae_locate();
+    test_ae_speed();
+    test_luma_stats();
+    static_assert(APCAM_SOC_STOP_MC == 80000 && APCAM_SOC_START_MAX_MC == 75000, "the Z2-Mini's SoC limits");
     puts("PASS Z2-Mini capture: clock-change waits, cached tracking read, thermal frames, encoder and frame spacing, "
-         "4K at 15 fps, 4K and thermal photos");
+         "4K at 15 fps, 4K and thermal photos, the AE speed block found and set alone, brightness statistics");
     return 0;
 }

@@ -42,12 +42,13 @@
 /* An unexpected end of the native helper restarts it, up to this many times
  * in a row; a helper that ran for a minute starts a new count. */
 #define Z1_NATIVE_RESTARTS 3U
-/* The capture helper stops at 75 C and will not start at 70 C or more. After a
- * stop that hot, wait for the SoC to cool below 60 C (where the Z2-Mini's fan
- * switches on) instead of spending the restarts: exiting would also take the
- * gimbal and MAVLink down. */
-#define Z1_NATIVE_HOT_MC 70000
-#define Z1_NATIVE_COOLED_MC 60000
+/* The capture helper stops at APCAM_SOC_STOP_MC and will not start at
+ * APCAM_SOC_START_MAX_MC or more: 75 C and 70 C on the Z1-Mini, 80 C and 75 C
+ * on the Z2-Mini. After a stop that hot, wait for the SoC to cool below
+ * APCAM_SOC_RESUME_MC instead of spending the restarts: exiting would also
+ * take the gimbal and MAVLink down. */
+#define Z1_NATIVE_HOT_MC APCAM_SOC_START_MAX_MC
+#define Z1_NATIVE_COOLED_MC APCAM_SOC_RESUME_MC
 /* A photo is the next frame of each lens, and its JPEG takes tens of
  * milliseconds; the helper answers any lens still waiting after two seconds. */
 #define Z1_PHOTO_WAIT_MS 3000U

@@ -29,15 +29,28 @@ Install, check and recover the camera with the numbered steps in
   XFRobot's protocol. The capture helper encodes them with the SoC's hardware
   JPEG encoder only when one is asked for. On one Z2-Mini a capture from
   Mission Planner, through the flight controller, saved both JPEGs.
-- Exposure: XFRobot ships no IMX415 tuning file (its `.pro` files in
-  `/opt/etc` are AI noise-reduction models), so auto-exposure runs on the
-  sensor driver's defaults. In one recording they took about 30 seconds to
-  settle from an overexposed, grainy start. Setting AXERA's convergence speed
-  (from its AX620A IPC demo) with `AX_ISP_IQ_SetAeParam` broke video on the
-  camera: the call ran for about 7 seconds, and the capture helper ended
-  without an error message within a second of its return, at each of four
-  starts. Why is not known; this SDK's AE parameter layout may differ from
-  the camera's library. The driver's speed stays.
+- Exposure: the camera has no IMX415 tuning file. The AXERA configuration
+  on it names `/opt/etc/imx415_sdr_3840x2160.bin`, which is not there, and
+  the `.pro` files in `/opt/etc` are AI noise-reduction models. So
+  auto-exposure runs on the sensor driver's own parameters, and in one
+  recording took about 35 seconds to settle from an overexposed, grainy
+  start. The capture helper sets the faster convergence of AXERA's AX620A
+  IPC demo (the AE state machine and its four knee lists) with
+  `AX_ISP_IQ_SetAeParam`.
+- The camera's ISP libraries are a 2023 build, newer than the public AX620A
+  headers (V0.31). Writing that speed at the headers' offset (build 0080ef)
+  stopped the capture helper within a second, at each of four starts, and
+  the values read there fit a block that lies further on. So the helper
+  reads the AE parameter block into a 64 KiB buffer, twice, with different
+  fill bytes: the block's size is how far the library wrote, and the two
+  reads must agree. It changes only the speed block at the block's end (its
+  place in the headers) when exactly one well-formed block is there and
+  none other within 32 bytes (`camera_app/src/backends/z1mini/ae_speed.h`);
+  otherwise the driver's speed stays. If a helper stops within 3 s of
+  setting it, the later helpers of that boot leave it. The helper saves the
+  library's AE blocks to `/tmp/z2mini-ae.log`, and logs the live picture's
+  brightness each second for its first minute (`luma:` lines in
+  `/tmp/camera-app.log`).
 - The **Photos** page takes photos and starts and stops recording through
   camera-app's local control channel, as on the C11 and C13. Its MAVLink
   answers wait for a flight controller's heartbeat (`system_id = 0`), and a
@@ -79,9 +92,10 @@ So 4K now records half the frames at half the bit rate (above), which halves
 what is written to the card. A temperature test is meaningful only with the
 airflow of flight, a fan on the bench, or the cooling kit.
 
-The capture helper still stops at 75 °C: camera-app then keeps the gimbal and
-MAVLink running and restarts video once the SoC is below 60 °C, rather than
-exiting.
+The capture helper stops video at 80 °C, XFRobot's own limit, and a new one
+will not start at 75 °C or more: camera-app then keeps the gimbal and MAVLink
+running and restarts video once the SoC is below 65 °C, rather than exiting.
+The Z1-Mini keeps 75, 70 and 60 °C.
 
 ## Flight controller
 

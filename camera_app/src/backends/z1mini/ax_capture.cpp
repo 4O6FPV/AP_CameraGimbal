@@ -16,6 +16,10 @@
 #include "ax_sys_api.h"
 #include <errno.h>
 #include "native.h"
+#if APCAM_AE_FAST_CONVERGENCE
+#include "ae_speed.h"
+#include <stddef.h>
+#endif
 #if APCAM_TARGET == APCAM_TARGET_Z2_MINI
 #include "z2_thermal.h"
 #include <linux/usbdevice_fs.h>
@@ -362,6 +366,232 @@ static bool photo_channel(unsigned channel, unsigned width, unsigned height)
     return true;
 }
 #endif
+/* Room for the AE parameter and status blocks of any library version. The
+ * camera's ISP library is newer than the public headers (9928 and 112 bytes
+ * there) and writes its own block into whatever it is given. */
+#define AE_BLOCK_CAPACITY 65536U
+static union {
+    AX_ISP_IQ_AE_PARAM_T param;
+    uint8_t bytes[AE_BLOCK_CAPACITY];
+} ae_param_block;
+static union {
+    AX_ISP_IQ_AE_STATUS_T status;
+    uint8_t bytes[AE_BLOCK_CAPACITY];
+} ae_status_block;
+
+#if APCAM_AE_FAST_CONVERGENCE
+static_assert(sizeof(AX_ISP_IQ_AE_PARAM_T) == z2_ae::HEADER_BLOCK, "the public AE parameter block");
+static_assert(offsetof(AX_ISP_IQ_AE_PARAM_T, tAeAlgAuto.tTimeSmoothParam) == z2_ae::HEADER_SPEED,
+              "the public speed block's place");
+static_assert(sizeof(AX_ISP_IQ_AE_TIME_SMOOTH_PARAM_T) == sizeof(z2_ae::Speed), "the speed block");
+#ifndef Z2_AE_LOG_PATH
+#define Z2_AE_LOG_PATH "/tmp/z2mini-ae.log"
+#endif
+/* "trying" while a helper sets the speed, "ok" once it has run 3 s after,
+ * "unchanged" if the library refused it. /tmp starts empty each boot. */
+#ifndef Z2_AE_STATE_PATH
+#define Z2_AE_STATE_PATH "/tmp/z2mini-ae.state"
+#endif
+#define AE_SURVIVED_MS 3000U
+/* Two reads into buffers filled with different bytes, and the block written. */
+static uint8_t ae_first[AE_BLOCK_CAPACITY] __attribute__((aligned(8)));
+static uint8_t ae_second[AE_BLOCK_CAPACITY] __attribute__((aligned(8)));
+static uint8_t ae_changed[AE_BLOCK_CAPACITY] __attribute__((aligned(8)));
+static uint64_t ae_set_ms, ae_trace_start_ms, ae_trace_next_ms;
+/* Reads that disagree are taken again, this many times in all. */
+#define AE_READ_ATTEMPTS 5U
+static unsigned ae_disagreements;
+/* Where the speed was set, and what, for the check 3 s later. */
+static long ae_offset = -1;
+static z2_ae::Speed ae_written;
+typedef AX_S32 (*ae_query_fn)(AX_U8, void *);
+
+/* One query twice, into buffers filled with 0xa5 and with 0x5a: its block
+ * ends where neither buffer still holds its fill. */
+static int ae_read_twice(ae_query_fn query, size_t *size)
+{
+    memset(ae_first, 0xa5, sizeof(ae_first));
+    memset(ae_second, 0x5a, sizeof(ae_second));
+    int r = query(0, ae_first);
+    if (!r) r = query(0, ae_second);
+    *size = r ? 0 : z2_ae::written(ae_first, ae_second, AE_BLOCK_CAPACITY, 0xa5, 0x5a);
+    return r;
+}
+static void ae_dump(FILE *f, const char *title, const uint8_t *block, size_t size)
+{
+    fprintf(f, "%s: %zu bytes, offset: little-endian words\n", title, size);
+    for (size_t offset = 0; offset < size; offset += 32) {
+        fprintf(f, "%05zx:", offset);
+        for (size_t at = offset; at < offset + 32 && at < size; at += 4) {
+            uint32_t word = 0;
+            memcpy(&word, block + at, size - at < 4 ? size - at : 4);
+            fprintf(f, " %08x", (unsigned)word);
+        }
+        fputc('\n', f);
+    }
+}
+static const char *ae_state(char *text, size_t size)
+{
+    *text = 0;
+    FILE *f = fopen(Z2_AE_STATE_PATH, "r");
+    if (f) {
+        if (!fgets(text, (int)size, f)) *text = 0;
+        fclose(f);
+    }
+    text[strcspn(text, "\r\n")] = 0;
+    return text;
+}
+static void ae_set_state(const char *state)
+{
+    FILE *f = fopen(Z2_AE_STATE_PATH, "w");
+    if (f) {
+        fprintf(f, "%s\n", state);
+        fclose(f);
+    }
+}
+/* Once AE answers: saves the camera's AE blocks to Z2_AE_LOG_PATH, then sets
+ * AXERA's convergence speed if exactly one place in the parameter block can
+ * hold it (ae_speed.h), changing nothing else. If a helper earlier in this
+ * boot set it and stopped within 3 s, the sensor driver's speed stays. False
+ * until the AE parameters can be read. */
+static bool ae_speed(void)
+{
+    const auto get = reinterpret_cast<ae_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_IQ_GetAeParam"));
+    const auto set = reinterpret_cast<ae_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_IQ_SetAeParam"));
+    const auto status = reinterpret_cast<ae_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_IQ_GetAeStatus"));
+    const auto version = reinterpret_cast<ae_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_GetVersion"));
+    if (!get || !set) {
+        puts("ae: no AE parameter calls; the sensor driver's speed stays");
+        return true;
+    }
+    size_t size = 0;
+    if (ae_read_twice(get, &size)) return false;
+    FILE *log = fopen(Z2_AE_LOG_PATH, "w");
+    if (log) {
+        fprintf(log, "Z2-Mini AE blocks as the camera's ISP library returns them\n");
+        size_t other = 0;
+        if (version && !ae_read_twice(version, &other)) {
+            fprintf(log, "AX_ISP_GetVersion text:");
+            size_t run = 0;
+            for (size_t at = 0; at <= other; at++) {
+                if (at < other && ae_first[at] >= 0x20 && ae_first[at] < 0x7f) {
+                    run++;
+                    continue;
+                }
+                if (run >= 4) fprintf(log, " \"%.*s\"", (int)run, reinterpret_cast<const char *>(ae_first) + at - run);
+                run = 0;
+            }
+            fputc('\n', log);
+            ae_dump(log, "AX_ISP_GetVersion", ae_first, other);
+        }
+        if (status && !ae_read_twice(status, &other)) ae_dump(log, "AX_ISP_IQ_GetAeStatus", ae_first, other);
+    }
+    /* The parameter block last, so that the read buffers hold it. */
+    if (ae_read_twice(get, &size)) {
+        if (log) fclose(log);
+        return false;
+    }
+    const char *why = "";
+    long offset = -1;
+    if (!size || size > AE_BLOCK_CAPACITY - 4096U) {
+        why = "the parameter block is not the size expected";
+    } else if (memcmp(ae_first, ae_second, size)) {
+        /* An exposure update between the reads, or bytes the library does
+         * not write: read again a few times before giving up. */
+        why = "two reads of the parameter block differ";
+        if (++ae_disagreements < AE_READ_ATTEMPTS) {
+            if (log) fclose(log);
+            return false;
+        }
+    } else {
+        offset = z2_ae::locate(ae_first, size, &why);
+    }
+    if (log) {
+        fprintf(log, "public header: AX_ISP_IQ_AE_PARAM_T %zu bytes, speed block at byte %zu\n",
+                z2_ae::HEADER_BLOCK, z2_ae::HEADER_SPEED);
+        ae_dump(log, "AX_ISP_IQ_GetAeParam", ae_first, size);
+        if (size && size <= AE_BLOCK_CAPACITY && memcmp(ae_first, ae_second, size))
+            ae_dump(log, "AX_ISP_IQ_GetAeParam, second read", ae_second, size);
+        if (offset < 0) fprintf(log, "speed block: not found: %s\n", why);
+        else fprintf(log, "speed block: at byte %ld\n", offset);
+        fclose(log);
+    }
+    printf("ae: parameter block %zu bytes (public header %zu)\n", size, z2_ae::HEADER_BLOCK);
+    if (offset < 0) {
+        printf("ae: the sensor driver's exposure speed stays: %s; see %s\n", why, Z2_AE_LOG_PATH);
+        return true;
+    }
+    const z2_ae::Speed defaults = z2_ae::speed_at(ae_first, (size_t)offset);
+    char text[512];
+    z2_ae::describe(defaults, text, sizeof(text));
+    printf("ae: speed block at byte %ld (public header %zu); the camera's values: %s\n", offset,
+           z2_ae::HEADER_SPEED, text);
+    char state[32];
+    if (!strcmp(ae_state(state, sizeof(state)), "trying")) {
+        puts("ae: the sensor driver's exposure speed stays: the last capture helper stopped within 3 s of setting it");
+        return true;
+    }
+    z2_ae::Speed speed = defaults;
+    z2_ae::axera(speed);
+    /* Past the block, zeros rather than the fill byte. */
+    memset(ae_changed, 0, sizeof(ae_changed));
+    memcpy(ae_changed, ae_first, size);
+    memcpy(ae_changed + offset, &speed, sizeof(speed));
+    ae_set_state("trying");
+    puts("ae: setting AXERA's AX620A IPC convergence speed");
+    fflush(stdout);
+    const int r = set(0, ae_changed);
+    if (r) {
+        printf("ae: AX_ISP_IQ_SetAeParam=%08x; the sensor driver's speed stays\n", (unsigned)r);
+        ae_set_state("unchanged");
+        return true;
+    }
+    ae_set_ms = mono_ms();
+    ae_offset = offset;
+    ae_written = speed;
+    size_t again = 0;
+    if (!ae_read_twice(get, &again) && again == size && !memcmp(ae_first, ae_changed, size))
+        puts("ae: convergence speed set; the camera reads it back unchanged");
+    else
+        printf("ae: convergence speed set, but the camera reads back a different block (%zu bytes)\n", again);
+    return true;
+}
+/* After ae_speed: "ok" once the helper has run 3 s since setting the speed,
+ * with a check that the camera still holds it, and the raw status block once a
+ * second for a minute, in Z2_AE_LOG_PATH. */
+static void ae_watch(void)
+{
+    static const auto status = reinterpret_cast<ae_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_IQ_GetAeStatus"));
+    static const auto get = reinterpret_cast<ae_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_IQ_GetAeParam"));
+    const uint64_t now = mono_ms();
+    if (ae_set_ms && now - ae_set_ms >= AE_SURVIVED_MS) {
+        ae_set_state("ok");
+        ae_set_ms = 0;
+        size_t size = 0;
+        const bool held = get && ae_offset >= 0 && !ae_read_twice(get, &size) &&
+                          size >= (size_t)ae_offset + sizeof(ae_written) &&
+                          !memcmp(ae_first + ae_offset, &ae_written, sizeof(ae_written));
+        printf("ae: capture still running 3 s after setting the convergence speed; the camera %s\n",
+               held ? "still holds it" : "no longer holds it");
+    }
+    if (!ae_trace_start_ms) ae_trace_start_ms = ae_trace_next_ms = now;
+    if (!status || now < ae_trace_next_ms || now - ae_trace_start_ms > 60000U) return;
+    ae_trace_next_ms = now + 1000U;
+    memset(ae_second, 0, 256);
+    if (status(0, ae_second)) return;
+    FILE *log = fopen(Z2_AE_LOG_PATH, "a");
+    if (!log) return;
+    fprintf(log, "status %4.1fs:", (now - ae_trace_start_ms) / 1000.0);
+    for (size_t at = 0; at < 160; at += 4) {
+        uint32_t word;
+        memcpy(&word, ae_second + at, sizeof(word));
+        fprintf(log, " %08x", (unsigned)word);
+    }
+    fputc('\n', log);
+    fclose(log);
+}
+#endif
+
 /* SDK queries run independently of video encoding and gimbal control. */
 static void *exposure_poll(void *opaque)
 {
@@ -370,9 +600,22 @@ static void *exposure_poll(void *opaque)
     typedef AX_S32 (*param_fn)(AX_U8, AX_ISP_IQ_AE_PARAM_T *);
     status_fn query=(status_fn)dlsym(RTLD_DEFAULT,"AX_ISP_IQ_GetAeStatus");
     param_fn param=(param_fn)dlsym(RTLD_DEFAULT,"AX_ISP_IQ_GetAeParam");
+#if APCAM_AE_FAST_CONVERGENCE
+    /* AE usually answers at once; give up after five seconds. */
+    unsigned ae_tries = 0;
+    bool ae_done = false;
+#endif
     while (!stopped) {
+#if APCAM_AE_FAST_CONVERGENCE
+        if (!ae_done && !(ae_done = ae_speed()) && ++ae_tries == 25) {
+            puts("ae: AE parameters unreadable for 5 s; the sensor driver's speed stays");
+            ae_done = true;
+        }
+        if (ae_done) ae_watch();
+#endif
         struct ca_exposure s=ca_exposure_empty(0,mono_ms()*1000);
-        AX_ISP_IQ_AE_STATUS_T status= {};
+        AX_ISP_IQ_AE_STATUS_T &status=ae_status_block.status;
+        memset(&status,0,sizeof(status));
         s.result=query ? query(0,&status) : -ENOTSUP;
         if (!s.result) {
             s.shutter_us=status.tExpStatus.nShutter;
@@ -385,7 +628,8 @@ static void *exposure_poll(void *opaque)
             s.valid=CA_AE_SHUTTER|CA_AE_AGAIN|CA_AE_DGAIN|CA_AE_IGAIN|
                     CA_AE_LUMA|CA_AE_TARGET|CA_AE_ERROR;
         }
-        AX_ISP_IQ_AE_PARAM_T p= {};
+        AX_ISP_IQ_AE_PARAM_T &p=ae_param_block.param;
+        memset(&p,0,sizeof(p));
         int r=param ? param(0,&p) : -ENOTSUP;
         if (!r) { s.mode=p.nEnable ? CA_AE_AUTO : CA_AE_MANUAL; s.valid|=CA_AE_MODE; }
         if (!s.result) s.result=r;
@@ -541,6 +785,42 @@ static bool uhd_keep(bool *have, uint64_t *kept_pts, uint64_t pts)
     return true;
 }
 
+#if APCAM_AE_FAST_CONVERGENCE
+/* The mean of n samples and their 10th and 90th percentiles. */
+static void luma_stats(const uint8_t *luma, size_t n, double *mean, unsigned *p10, unsigned *p90)
+{
+    size_t histogram[256] = {};
+    uint64_t sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        histogram[luma[i]]++;
+        sum += luma[i];
+    }
+    *mean = n ? (double)sum / (double)n : 0.0;
+    *p10 = *p90 = 255;
+    size_t seen = 0;
+    bool have10 = false, have90 = false;
+    for (unsigned value = 0; value < 256; value++) {
+        seen += histogram[value];
+        if (!have10 && seen * 10 >= n) { *p10 = value; have10 = true; }
+        if (!have90 && seen * 10 >= n * 9) { *p90 = value; have90 = true; }
+    }
+}
+static uint64_t luma_start_ms, luma_next_ms;
+/* The live picture's brightness from the tracking samples (video levels
+ * 0-255), each second for the helper's first minute, then each minute. */
+static void report_luma(const uint8_t *luma, size_t n)
+{
+    const uint64_t now = mono_ms();
+    if (!luma_start_ms) luma_start_ms = luma_next_ms = now;
+    if (!n || now < luma_next_ms) return;
+    const uint64_t elapsed = now - luma_start_ms;
+    luma_next_ms = now + (elapsed < 60000U ? 1000U : 60000U);
+    double mean;
+    unsigned p10, p90;
+    luma_stats(luma, n, &mean, &p10, &p90);
+    printf("luma: %.1fs mean %.1f p10 %u p90 %u\n", elapsed / 1000.0, mean, p10, p90);
+}
+#endif
 static void publish_tracking_luma(AX_VIDEO_FRAME_S *v,FILE *out)
 {
     if(v->enCompressMode!=AX_COMPRESS_MODE_NONE || v->u32PicStride[0]<v->u32Width ||
@@ -565,6 +845,9 @@ static void publish_tracking_luma(AX_VIDEO_FRAME_S *v,FILE *out)
     for(unsigned y=0;y<180;y++) for(unsigned x=0;x<320;x++)
         luma[y*320+x]=pixels[(uint64_t(y)*v->u32Height/180)*v->u32PicStride[0]+uint64_t(x)*v->u32Width/320];
     (void)unmap(pixels,size);
+#if APCAM_AE_FAST_CONVERGENCE
+    report_luma(luma,sizeof(luma));
+#endif
     const ca_z1_native_header header={CA_Z1_NATIVE_LUMA_MAGIC,sizeof(luma),mono_ms(),0,0};
     pthread_mutex_lock(&output_lock);
     if(fwrite(&header,1,sizeof(header),out)!=sizeof(header) || fwrite(luma,1,sizeof(luma),out)!=sizeof(luma)) stopped=true;
@@ -580,7 +863,7 @@ static void *encode(void *opaque) {
     uint64_t deadline = framed ? UINT64_MAX : mono_ms() + 15000ULL * divisor, first_pts = 0, kept_pts = 0;
     bool have_kept = false;
     while (worker->frames < worker->limit && !stopped && mono_ms() < deadline) {
-        if (temp() >= 75000) {
+        if (temp() >= APCAM_SOC_STOP_MC) {
             puts("thermal stop");
             goto failed;
         }
@@ -1126,7 +1409,7 @@ int main(int argc, char **argv) {
         if (framed)
             setbuf(out[c], NULL);
     }
-    if (temp() >= 70000) {
+    if (temp() >= APCAM_SOC_START_MAX_MC) {
         fprintf(stderr, "too hot or sensor unavailable\n");
         return 2;
     }
