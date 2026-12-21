@@ -6,10 +6,12 @@
  * afterwards. The AP application does not use the device yet.
  *
  * Each bulk transfer from endpoint 0x81 is one frame of 512x193 16-bit words
- * by default. The stock program displays the right half of the first 192 rows
- * as 256x192 YUYV video and discards the rest. For each frame this writes:
+ * by default (the layout is described in camera_app/src/backends/z1mini/
+ * z2_thermal.h). The right half of the first 192 rows is the core's own 8-bit
+ * picture as grey UYVY: the picture is in the odd bytes. For each frame this
+ * writes:
  *   thermal-N.raw        the complete transfer
- *   thermal-N-image.pgm  the right half's Y samples (8 bit, 256x192)
+ *   thermal-N-image.pgm  the right half's picture (8 bit, 256x192)
  *   thermal-N-left.pgm   the left half as 16-bit little-endian words (256x192)
  * and prints statistics and the extra line, to identify the left half's data.
  *
@@ -29,54 +31,14 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "../camera_app/src/backends/z1mini/z2_thermal.h"
 
-#define THERMAL_VID 0x04b4
-#define THERMAL_PID 0xf7f7
-#define EP_FRAMES 0x81
-#define EP_REPLIES 0x83
-#define EP_COMMANDS 0x02
+#define THERMAL_VID CA_Z2_THERMAL_VID
+#define THERMAL_PID CA_Z2_THERMAL_PID
+#define EP_FRAMES CA_Z2_THERMAL_EP_FRAMES
 #define DESCRIPTORS_MAX 4096
-
-struct thermal_interface {
-    int number;
-    unsigned endpoints;     /* bit 0: 0x81, bit 1: 0x83, bit 2: 0x02 */
-    unsigned max_packet;    /* endpoint 0x81 */
-};
-
-/* Parse usbfs descriptors (device descriptor, then configurations). Returns 1
- * for the thermal core with its three-endpoint interface, 0 for another
- * device, -1 for malformed descriptors. */
-static int parse_descriptors(const uint8_t *d, size_t length, unsigned *vid, unsigned *pid,
-                             struct thermal_interface *found)
-{
-    if (length < 18 || d[0] < 18 || d[1] != 1) return -1;
-    *vid = d[8] | (unsigned)d[9] << 8;
-    *pid = d[10] | (unsigned)d[11] << 8;
-    if (*vid != THERMAL_VID || *pid != THERMAL_PID) return 0;
-    struct thermal_interface current = {-1, 0, 0};
-    found->number = -1;
-    for (size_t at = d[0]; at + 2 <= length;) {
-        unsigned size = d[at], type = d[at + 1];
-        if (size < 2 || at + size > length) return -1;
-        if (type == 4 && size >= 9) {               /* interface */
-            if (current.number >= 0 && current.endpoints == 7 && found->number < 0) *found = current;
-            current.number = d[at + 2];
-            current.endpoints = 0;
-            current.max_packet = 0;
-            if (d[at + 4] != 3) current.number = -2;  /* the stock driver wants three endpoints */
-        } else if (type == 5 && size >= 7 && current.number >= 0) {   /* endpoint */
-            unsigned address = d[at + 2];
-            if (address == EP_FRAMES) {
-                current.endpoints |= 1;
-                current.max_packet = (d[at + 4] | (unsigned)d[at + 5] << 8) & 0x7ff;
-            } else if (address == EP_REPLIES) current.endpoints |= 2;
-            else if (address == EP_COMMANDS) current.endpoints |= 4;
-        }
-        at += size;
-    }
-    if (current.number >= 0 && current.endpoints == 7 && found->number < 0) *found = current;
-    return found->number >= 0 ? 1 : -1;
-}
+#define thermal_interface ca_z2_thermal_interface
+#define parse_descriptors ca_z2_thermal_parse_descriptors
 
 static int write_file(const char *path, const void *header, size_t header_length,
                       const void *data, size_t length)
@@ -109,7 +71,7 @@ static int save_frame(const char *directory, unsigned index, const uint8_t *fram
             left_sum += word;
             left[2 * ((size_t)r * half + c)] = word >> 8;     /* PGM samples are big-endian */
             left[2 * ((size_t)r * half + c) + 1] = word & 255;
-            unsigned y = row[row_bytes / 2 + 2 * c];          /* YUYV: Y at even bytes */
+            unsigned y = row[row_bytes / 2 + 2 * c + 1];      /* grey UYVY: picture in odd bytes */
             image[(size_t)r * half + c] = y;
             if (y < y_min) y_min = y;
             if (y > y_max) y_max = y;
@@ -268,8 +230,8 @@ static int self_test(const char *directory)
             unsigned word = 20000 + r * 10 + c;
             frame[r * width * 2 + 2 * c] = word & 255;
             frame[r * width * 2 + 2 * c + 1] = word >> 8;
-            frame[r * width * 2 + width + 2 * c] = (uint8_t)(r + c);       /* Y */
-            frame[r * width * 2 + width + 2 * c + 1] = 128;               /* U or V */
+            frame[r * width * 2 + width + 2 * c] = 128;                   /* U or V */
+            frame[r * width * 2 + width + 2 * c + 1] = (uint8_t)(r + c);   /* Y */
         }
     memcpy(frame + (height - 1) * width * 2, "extra line", 10);
     int result = save_frame(directory, 0, frame, width, height);
