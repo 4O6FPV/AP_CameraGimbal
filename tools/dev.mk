@@ -158,6 +158,7 @@ z1mini-test: z1mini-test-headers
 	+python3 web/tests/test_z1mini_upgrade.py
 	python3 tests/test_z1mini_4k.py
 	python3 tests/test_z1mini_4k.py --orientation inverted
+	python3 tests/test_z1mini_restart.py
 	python3 tests/test_z1mini_service.py
 	python3 tests/test_z1mini_service.py --native
 
@@ -178,10 +179,12 @@ z2mini-thermal-dump-test:
 # names and packages (the simulator test is make sitl-test CAMERA=z2mini).
 .PHONY: z2mini-test
 z2mini-test: z1mini-test-headers z2mini-thermal-dump-test
+	$(MAKE) -C camera_app z2mini-capture-test Z1MINI_AX_SDK_INCLUDE='$(Z1MINI_AX_SDK_INCLUDE)'
 	+python3 tests/test_z1mini.py --model z2mini
 	+python3 web/tests/test_z1mini_upgrade.py --model z2mini
 	python3 tests/test_z1mini_4k.py --model z2mini
 	python3 tests/test_z1mini_4k.py --model z2mini --orientation inverted
+	python3 tests/test_z1mini_restart.py --model z2mini
 
 .PHONY: z1mini-overlay-test
 z1mini-overlay-test:

@@ -10,10 +10,17 @@ Install, check and recover the camera with the numbered steps in
 
 ## Status
 
-- Gimbal control, MAVLink, XFRobot control, 1080p live video and 1080p or 4K
-  recording pass the Z1-Mini software tests for this target.
-- Not yet verified on Z2-Mini hardware.
-- The thermal camera is not supported yet; the overlay leaves it idle.
+- Gimbal control, MAVLink, XFRobot control, 1080p live video, 1080p or 4K
+  recording and thermal video pass the Z1-Mini software tests for this target.
+- On one Z2-Mini (XFRobot's standard `z2mini.gcu` build), installation, live
+  video, gimbal control, inverted mounting and a power cycle work. Recording,
+  a flight controller link and the thermal video are not yet verified there.
+- Thermal video is `/video2` (and the Live page's second stream): the capture
+  helper reads the core over USB, scales the core's own 8-bit picture (white
+  hot) to 640x480 and encodes it at the core's rate, expected 25 fps. There are
+  no palettes, raw data or temperatures: the core reports no calibration, and
+  XFRobot's software has none either. The frame layout is described in
+  `camera_app/src/backends/z1mini/z2_thermal.h`.
 
 ## Differences from the Z1-Mini
 
@@ -36,9 +43,11 @@ Install, check and recover the camera with the numbered steps in
   where the thermal core appears as `04b4:f7f7`. It then runs
   `post_action.sh` from the microSD card, or else `/opt/post_action.sh`, and
   finally `/opt/bin/gcu/ipc/run.sh`.
-- XFRobot's `run.sh` sets the address by running `/opt/bin/gcu/ip_info`. The
-  overlay's does not, so installation copies `ip_info` to
-  `/opt/post_action.sh`.
+- XFRobot's root filesystem sets 192.168.144.108 at boot
+  (`/etc/init.d/S40network`). XFRobot's `run.sh` then sets the address in
+  `/opt/bin/gcu/ip_info`, which keeps an address changed in XFRobot's
+  software. The overlay's `run.sh` does not, so installation copies `ip_info`
+  to `/opt/post_action.sh`.
 - The flash is a 256 MiB SPI NAND with UBI volumes for the root filesystem,
   `/soc` and `/opt`. The overlay changes only `/opt/bin` and
   `/opt/ap_cameragimbal`.
@@ -60,10 +69,10 @@ ssh root@192.168.144.108 "cd /tmp && tar -cf - thermal" > thermal.tar
 ```
 
 Each frame gives `thermal-N.raw`, the whole 512x193-word transfer;
-`thermal-N-image.pgm`, the 256x192 picture XFRobot's program shows; and
-`thermal-N-left.pgm`, the other half as 16-bit words. On stock firmware
-`killall main` frees the core; reboot afterwards. Under the overlay nothing
-holds it.
+`thermal-N-image.pgm`, the core's own 256x192 8-bit picture (the odd bytes of
+the right half); and `thermal-N-left.pgm`, the raw detector counts as 16-bit
+words. On stock firmware `killall main` frees the core; reboot afterwards.
+Under the overlay the capture helper holds it, so stop the camera app first.
 
 ## Build
 
@@ -82,4 +91,4 @@ the retained-ISP development package depends on Z1-Mini vendor files.
 - Web UI: `http://CAMERA/`, initial login **admin / ardupilot**.
 - MAVLink: TCP/UDP 16001. System ID 0 selects a flight controller automatically.
 - XFRobot: TCP 2332 and UDP 2337, with replies on UDP 2338.
-- RTSP: `rtsp://CAMERA:8554/video1` and `/video2`.
+- RTSP: `rtsp://CAMERA:8554/video1` (RGB) and `/video2` (thermal).

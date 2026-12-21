@@ -5568,7 +5568,8 @@ static char *render_live_page(size_t *page_len)
     /* The second stream is only offered when the target has one. */
     char secondary[160] = "";
     if (APCAM_NUM_STREAMS >= 2)
-        snprintf(secondary, sizeof(secondary), "<option value=1>%s</option>", T(S_LIVE_SECONDARY));
+        snprintf(secondary, sizeof(secondary), "<option value=1>%s</option>",
+                 T(APCAM_STREAM2_THERMAL ? S_LIVE_THERMAL : S_LIVE_SECONDARY));
     const bool hevc_fallback = APC_WebRoot::known_asset("hevc-worker.js");
     const char *hevc_help = hevc_fallback ? T(S_LIVE_HELP) : "";
     webroot.render(page, "live-video.html", {T(S_LIVE_STREAM), T(S_LIVE_MAIN), secondary, T(S_LIVE_STARTING), hevc_help, T(S_LIVE_PTZ), T(S_LIVE_ENABLE_MANUAL), T(S_LIVE_MANUAL_NOTICE), T(S_LIVE_EXTERNAL), T(S_LIVE_EXTERNAL_HELP), APC_TemplateValue("%u", port_from_env("CAMERA_APP_RTSP_PORT", 8554))});

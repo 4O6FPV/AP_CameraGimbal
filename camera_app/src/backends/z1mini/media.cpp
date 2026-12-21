@@ -26,6 +26,20 @@
 /* Nominal lens HFOV supplied for this camera; both VIN outputs use the full crop. */
 #include "apcam/target.h"
 #define Z1_HFOV_DEG APCAM_LENS1_FOV_H
+/* The Z2-Mini's thermal video arrives from the helper as stream 2 and is served
+ * as /video2; on the Z1-Mini /video2 repeats the live RGB stream. */
+#if APCAM_HAVE_THERMAL_VIDEO
+#define Z1_SUB_WIDTH APCAM_THERMAL_STREAM_WIDTH
+#define Z1_SUB_HEIGHT APCAM_THERMAL_STREAM_HEIGHT
+#define Z1_SUB_FPS APCAM_THERMAL_FRAME_RATE
+#else
+#define Z1_SUB_WIDTH 1920U
+#define Z1_SUB_HEIGHT 1080U
+#define Z1_SUB_FPS 30U
+#endif
+/* An unexpected end of the native helper restarts it, up to this many times
+ * in a row; a helper that ran for a minute starts a new count. */
+#define Z1_NATIVE_RESTARTS 3U
 
 class APC_Media_Z1Mini;
 struct APC_Media_Z1Mini_State {
@@ -33,7 +47,7 @@ struct APC_Media_Z1Mini_State {
     struct ca_z1_overlay_control overlay;
     atomic_bool stop, ready, recording;
     pthread_t thread;
-    bool started, wait_key, have_pts;
+    bool started, wait_key, have_pts, have_thermal_pts;
     unsigned streams_seen;
     pthread_mutex_t lock;
     struct ca_rtsp *rtsp;
@@ -41,7 +55,7 @@ struct APC_Media_Z1Mini_State {
     unsigned sub;
     struct ca_mp4 *mp4;
     char path[PATH_MAX];
-    uint64_t pts_offset, last_pts[2];
+    uint64_t pts_offset, thermal_pts_offset, last_pts[3];
     struct ca_exposure exposure;
     ca_tracking_frame tracking;
 
@@ -115,15 +129,28 @@ static uint64_t monotonic_us(void)
 static void consume_native(void *opaque, const uint8_t *data, size_t n, uint64_t pts, bool key, unsigned stream)
 {
     struct APC_Media_Z1Mini_State *m = (struct APC_Media_Z1Mini_State*)(opaque);
+#if APCAM_HAVE_THERMAL_VIDEO
+    if (stream == 2) {
+        /* Thermal frames carry the helper's own clock, not the VIN clock. */
+        if (!m->have_thermal_pts) { m->thermal_pts_offset = monotonic_us() - pts; m->have_thermal_pts = true; }
+        pts += m->thermal_pts_offset;
+        if (pts <= m->last_pts[2]) pts = m->last_pts[2] + 1;
+        m->last_pts[2] = pts;
+        const ca_optics thermal = ca_optics_sample(CA_CAL_THERMAL, APCAM_LENS2_FOV_H, 0);
+        (void)ca_rtsp_push_video_timed(m->rtsp, m->sub, data, n, key, &thermal, pts);
+        (void)ca_live_video_server_publish(m->live, 1, data, n, pts, key, &thermal);
+        return;
+    }
+#endif
+    if (stream > 1) return;
     if (!m->have_pts) { m->pts_offset = monotonic_us() - pts; m->have_pts = true; }
     pts += m->pts_offset;
-    if (stream > 1) return;
     if (pts <= m->last_pts[stream]) pts = m->last_pts[stream] + 1;
     m->last_pts[stream] = pts;
     // one pose and field of view for every copy of this frame
     const ca_optics optics = ca_optics_sample(CA_CAL_WIDE, Z1_HFOV_DEG, 0);
-    /* Both advertised paths expose the same fixed 1080p stream for now. */
-    if (stream == 0) for (unsigned i = 0; i < 2; i++) {
+    /* The live RGB stream; on the Z1-Mini /video2 repeats it. */
+    if (stream == 0) for (unsigned i = 0; i < (APCAM_HAVE_THERMAL_VIDEO ? 1U : 2U); i++) {
         (void)ca_rtsp_push_video_timed(m->rtsp, i ? m->sub : 0, data, n, key, &optics, pts);
         (void)ca_live_video_server_publish(m->live, i, data, n, pts, key, &optics);
     }
@@ -160,14 +187,33 @@ static void *receiver(void *opaque)
      * in an exclusive child process, separate from the direct MCU controller. */
     const char *native_path = getenv("CAMERA_APP_Z1_NATIVE_HELPER");
     if (native_path && *native_path) {
-        ca_log("Z1 native AX capture starting; exclusive media ownership required");
-        int result = ca_z1_native_receive(native_path, &m->stop, consume_native, consume_exposure, m, &m->overlay,
-            m->config.settings.orientation == CA_MOUNT_INVERTED,
-            [](void *opaque,const ca_tracking_frame &frame) {
-                auto *m=static_cast<APC_Media_Z1Mini_State *>(opaque);
-                pthread_mutex_lock(&m->lock); m->tracking=frame; pthread_mutex_unlock(&m->lock);
-            });
-        ca_log("Z1 native AX capture stopped result=%d", result);
+        /* The helper exits on any encoder failure. Start a new one rather than
+         * leaving the camera without video until someone restarts it: the
+         * helper owns all SDK state, so its exit releases the hardware. While
+         * it restarts the camera stays ready and an open recording stays open,
+         * continuing from the new helper's first key frame. */
+        unsigned restarts = 0;
+        for (;;) {
+            const uint64_t started = monotonic_us();
+            ca_log("Z1 native AX capture starting; exclusive media ownership required");
+            int result = ca_z1_native_receive(native_path, &m->stop, consume_native, consume_exposure, m, &m->overlay,
+                m->config.settings.orientation == CA_MOUNT_INVERTED,
+                [](void *opaque,const ca_tracking_frame &frame) {
+                    auto *m=static_cast<APC_Media_Z1Mini_State *>(opaque);
+                    pthread_mutex_lock(&m->lock); m->tracking=frame; pthread_mutex_unlock(&m->lock);
+                });
+            ca_log("Z1 native AX capture stopped result=%d", result);
+            if (monotonic_us() - started >= 60000000ULL) restarts = 0;
+            if (atomic_load(&m->stop) || !atomic_load(&m->ready) || ++restarts > Z1_NATIVE_RESTARTS) break;
+            ca_log("Z1 native AX capture restarting (%u of %u)", restarts, Z1_NATIVE_RESTARTS);
+            pthread_mutex_lock(&m->lock);
+            m->wait_key = true;
+            pthread_mutex_unlock(&m->lock);
+            m->have_pts = m->have_thermal_pts = false;  /* a new helper, a new clock */
+            /* The new helper starts without the cross: send the setting again. */
+            if (atomic_load(&m->overlay.desired)) atomic_store(&m->overlay.applied, -EINPROGRESS);
+            for (unsigned i = 0; i < 20 && !atomic_load(&m->stop); i++) usleep(100000);
+        }
         atomic_store(&m->ready, false);
         pthread_mutex_lock(&m->lock);
         if (m->mp4) { (void)ca_mp4_close(m->mp4); m->mp4 = NULL; }
@@ -215,10 +261,10 @@ int APC_Media_Z1Mini::init(const struct ca_media_config *c)
     pthread_mutex_init(&m->lock, NULL);
     int error;
     if (ca_rtsp_open(&m->rtsp, c->rtsp_port, "video1", CA_VIDEO_H264, 30) < 0 ||
-        ca_rtsp_add_video(m->rtsp, "video2", CA_VIDEO_H264, 30, &m->sub) < 0 ||
+        ca_rtsp_add_video(m->rtsp, "video2", CA_VIDEO_H264, Z1_SUB_FPS, &m->sub) < 0 ||
         ca_live_video_server_open(&m->live, c->rtsp_port + 1U) < 0 ||
         ca_live_video_server_configure(m->live, 0, 1920, 1080, 30, true) < 0 ||
-        ca_live_video_server_configure(m->live, 1, 1920, 1080, 30, true) < 0) goto fail;
+        ca_live_video_server_configure(m->live, 1, Z1_SUB_WIDTH, Z1_SUB_HEIGHT, Z1_SUB_FPS, true) < 0) goto fail;
     ca_rtsp_add_config_aliases(m->rtsp, &c->settings);
     if (ca_rtsp_support_proxy(m->rtsp, &c->settings.support) < 0)
         ca_log("Z1 SupportProxy startup failed: %s", strerror(errno));
@@ -227,9 +273,10 @@ int APC_Media_Z1Mini::init(const struct ca_media_config *c)
     m->started = true;
     for (unsigned i = 0; i < 150 && !atomic_load(&m->ready); i++) usleep(100000);
     if (!atomic_load(&m->ready)) { errno = ETIMEDOUT; goto fail; }
-    ca_log("Z1 media ready: %s -> 1080p live H264, %s recording",
+    ca_log("Z1 media ready: %s -> 1080p live H264, %s recording%s",
            native ? "native AX ISP" : "retained AX ISP",
-           c->settings.recording_resolution == CA_VIDEO_2160P ? "4K" : "1080p");
+           c->settings.recording_resolution == CA_VIDEO_2160P ? "4K" : "1080p",
+           APCAM_HAVE_THERMAL_VIDEO && native ? ", thermal on /video2" : "");
      return 0;
 fail:;
     int saved = errno; m->owner->shutdown(); errno = saved; return -1;
@@ -294,7 +341,12 @@ float APC_Media_Z1Mini::zoom() const
     const auto *m = _state; (void)m; return 1; }
 float APC_Media_Z1Mini::hfov(bool thermal) const
 {
-    const auto *m = _state; (void)m; return thermal ? NAN : Z1_HFOV_DEG; }
+    const auto *m = _state; (void)m;
+#if APCAM_HAVE_THERMAL_VIDEO
+    return thermal ? APCAM_LENS2_FOV_H : Z1_HFOV_DEG; }
+#else
+    return thermal ? NAN : Z1_HFOV_DEG; }
+#endif
 int APC_Media_Z1Mini::set_lens(enum ca_media_lens l)
 {
     auto *m = _state; (void)m; return l == CA_MEDIA_LENS_WIDE ? 0 : unsupported(); }

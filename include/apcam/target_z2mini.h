@@ -5,21 +5,27 @@
  * The Z2-Mini is the Z1-Mini platform (AX620A, IMX415, internal gimbal MCU on
  * ttyS3) plus a 256x192 USB thermal core. The vendor packages for both cameras
  * ship the same camera and gimbal programs; only their configuration differs.
- * The thermal camera is not supported yet, so this is a single RGB lens.
+ * Lens 2 is the thermal core, as video only (no calibrated temperatures): the
+ * native capture helper scales the core's own 8-bit picture to the thermal
+ * stream size and encodes it as /video2.
  * FOV calibration retains the vendor gcu_config values; see README. */
 #define APCAM_NAME "z2mini"
 #define APCAM_PRODUCT_NAME "Z2-Mini"
 #define APCAM_MODEL_NAME "XFRobot Z2-Mini"
 #define APCAM_MANUFACTURER "XFRobot"
-#define APCAM_NUM_LENSES 1
+#define APCAM_NUM_LENSES 2
 #define APCAM_NUM_STREAMS 2
 #define APCAM_STREAM1_LENS_MASK 1
-#define APCAM_STREAM2_LENS_MASK 1
+#define APCAM_STREAM2_LENS_MASK 2
 #define APCAM_HAVE_PHOTO 0
 #define APCAM_HAVE_ZOOM 0
 #define APCAM_NUM_RECORDING_CHANNELS 1
 #define APCAM_VENDOR_PROTOCOL APCAM_PROTOCOL_XFROBOT
 #define APCAM_HAVE_THERMAL 0
+/* Thermal video without module controls, raw data or temperatures. */
+#define APCAM_HAVE_THERMAL_VIDEO 1
+#define APCAM_HAVE_THERMAL_PALETTE 0
+#define APCAM_STREAM2_THERMAL 1
 #define APCAM_HAVE_LIDAR 0
 #define APCAM_ZOOM_NATIVE_RATE 0
 #define APCAM_ZOOM_CONTROL_MAX APCAM_ZOOM_MAX
@@ -49,15 +55,23 @@
 #define APCAM_LENS1_OPTICAL_ZOOM_MAX 1
 #define APCAM_LENS1_WIDTH 3840
 #define APCAM_LENS1_HEIGHT 2160
+/* 256x192 thermal core; the vendor gcu_config gives IrFovh 17.5, IrFovv 13.2. */
+#define APCAM_LENS2_TYPE APCAM_LENS_TYPE_THERMAL
+#define APCAM_LENS2_NAME "Thermal"
+#define APCAM_LENS2_FOV_H 17.5f
+#define APCAM_LENS2_OPTICAL_ZOOM_MAX 1
+#define APCAM_LENS2_WIDTH 256
+#define APCAM_LENS2_HEIGHT 192
 #define APCAM_ZOOM_MAX 8.0f
 #define APCAM_FRAME_RATE 30
 /* IMX415 mounting correction: sensor callback bits 0/1 mirror/flip.
  * Inverting the mount adds a 180-degree rotation to the normal correction. */
 #define APCAM_SENSOR_MIRROR_FLIP_UPRIGHT 3
 #define APCAM_SENSOR_MIRROR_FLIP_INVERTED 0
-#define APCAM_THERMAL_FRAME_RATE 0
-#define APCAM_THERMAL_STREAM_WIDTH 0
-#define APCAM_THERMAL_STREAM_HEIGHT 0
+/* The core's 4:3 picture scaled 2.5 times; the helper logs the core's rate. */
+#define APCAM_THERMAL_FRAME_RATE 25
+#define APCAM_THERMAL_STREAM_WIDTH 640
+#define APCAM_THERMAL_STREAM_HEIGHT 480
 #define APCAM_MAIN_RESOLUTIONS 2
 #define APCAM_SUB_RESOLUTIONS 2
 #define APCAM_RECORDING_RESOLUTIONS 6

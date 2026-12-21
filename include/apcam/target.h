@@ -194,6 +194,10 @@
 #ifndef APCAM_HAVE_THERMAL_VIDEO
 #define APCAM_HAVE_THERMAL_VIDEO APCAM_HAVE_THERMAL
 #endif
+/* /video2 always carries the thermal lens: there is no thermal/main swap. */
+#ifndef APCAM_STREAM2_THERMAL
+#define APCAM_STREAM2_THERMAL 0
+#endif
 /* Targets that can upload photos and recordings to a cloud service set this to
  * 1, and the default locations of the credentials file (in rclone's format) and
  * of the PEM bundle of CA certificates the service must chain to. */

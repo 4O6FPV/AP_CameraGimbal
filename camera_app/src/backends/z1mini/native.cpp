@@ -151,7 +151,7 @@ int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
             if(tracking) tracking(opaque,luma);
             continue;
         }
-        if (header.magic != CA_Z1_NATIVE_MAGIC || header.stream > 1 ||
+        if (header.magic != CA_Z1_NATIVE_MAGIC || header.stream > CA_Z1_NATIVE_MAX_STREAM ||
             header.key > 1 || !header.size || header.size > CA_Z1_NATIVE_MAX_FRAME) {
             ca_log("Z1 native capture helper sent an invalid frame header");
             break;

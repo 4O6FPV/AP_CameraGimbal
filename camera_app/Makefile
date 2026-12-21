@@ -1006,7 +1006,17 @@ z1mini-overlay-test: media-overlay-test z1-overlay-race-test
 	$(HOST_CXX) -O2 -Wall -Wextra -Werror -std=gnu++17 -Wno-missing-field-initializers -ffunction-sections -fdata-sections -Wl,--gc-sections -I../include -DAPCAM_TARGET=APCAM_TARGET_Z1_MINI -Iinclude -I'$(Z1MINI_AX_SDK_INCLUDE)' -Isrc/backends/z1mini tests/test_z1mini_overlay.cpp src/media/overlay.cpp -o build/tests/test_z1mini_overlay -ldl -pthread -lm
 	./build/tests/test_z1mini_overlay
 
-build/z1mini/ax-capture build/z2mini/ax-capture: src/backends/z1mini/ax_capture.cpp Makefile src/media/overlay.cpp include/camera_app/overlay.h src/backends/z1mini/ax_config.h src/backends/z1mini/native.h include/camera_app/exposure.h $(APCAM_HEADERS)
+.PHONY: z2mini-capture-test
+z2mini-capture-test: build/tests/test_z2mini_capture
+	./build/tests/test_z2mini_capture
+
+build/tests/test_z2mini_capture: tests/test_z2mini_capture.cpp src/backends/z1mini/ax_capture.cpp src/backends/z1mini/z2_thermal.h src/backends/z1mini/native.h src/media/overlay.cpp $(APCAM_HEADERS)
+	@test -n "$(Z1MINI_AX_SDK_INCLUDE)" || { echo 'Set Z1MINI_AX_SDK_INCLUDE to AX620A msp/out/include' >&2; exit 1; }
+	mkdir -p build/tests
+	$(call progress,Linking $@)
+	$(HOST_CXX) -O2 -Wall -Wextra -Werror -std=gnu++17 -Wno-missing-field-initializers -ffunction-sections -fdata-sections -Wl,--gc-sections -I../include -DAPCAM_TARGET=APCAM_TARGET_Z2_MINI -Iinclude -I'$(Z1MINI_AX_SDK_INCLUDE)' -Isrc/backends/z1mini $< src/media/overlay.cpp -o $@ -ldl -pthread -lm
+
+build/z1mini/ax-capture build/z2mini/ax-capture: src/backends/z1mini/ax_capture.cpp Makefile src/media/overlay.cpp include/camera_app/overlay.h src/backends/z1mini/ax_config.h src/backends/z1mini/native.h src/backends/z1mini/z2_thermal.h include/camera_app/exposure.h $(APCAM_HEADERS)
 	@test -n "$(Z1MINI_AX_SDK_INCLUDE)" || { echo 'Set Z1MINI_AX_SDK_INCLUDE to AX620A msp/out/include' >&2; exit 1; }
 	mkdir -p $(dir $@)
 	$(call progress,Linking $@)

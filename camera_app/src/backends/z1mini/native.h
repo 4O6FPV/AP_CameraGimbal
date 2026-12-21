@@ -9,7 +9,8 @@
 #include <stdint.h>
 /* Experimental local ARM-native helper wire format, followed by size bytes of
  * one Annex-B access unit. PTS is microseconds. Data uses child fd 3; stdout and
- * stderr remain diagnostic logs. Stream 0 is live 1080p, stream 1 recording 4K.
+ * stderr remain diagnostic logs. Stream 0 is live 1080p, stream 1 recording 4K,
+ * stream 2 thermal (Z2-Mini only).
  * CA_Z1_NATIVE_AE_MAGIC carries a ca_exposure payload (stream/key zero).
  * The helper exclusively owns the AX pipeline. */
 #define CA_Z1_NATIVE_MAGIC UINT32_C(0x34363248)
@@ -34,6 +35,7 @@ APC_STATIC_ASSERT(sizeof(struct ca_z1_overlay_request) == 8, "overlay request AB
 #define CA_Z1_NATIVE_AE_MAGIC UINT32_C(0x31454143)
 #define CA_Z1_NATIVE_LUMA_MAGIC UINT32_C(0x314d554c)
 #define CA_Z1_NATIVE_MAX_FRAME (8U * 1024U * 1024U)
+#define CA_Z1_NATIVE_MAX_STREAM 2U
 struct ca_z1_native_header {
     uint32_t magic, size;
     uint64_t pts;

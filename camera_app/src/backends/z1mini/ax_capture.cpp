@@ -13,8 +13,14 @@
 #include "ax_venc_api.h"
 #include "ax_vin_api.h"
 #include "ax_isp_3a_api.h"
+#include "ax_sys_api.h"
 #include <errno.h>
 #include "native.h"
+#if APCAM_TARGET == APCAM_TARGET_Z2_MINI
+#include "z2_thermal.h"
+#include <linux/usbdevice_fs.h>
+#include <sys/ioctl.h>
+#endif
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -35,11 +41,16 @@ static unsigned overlay_acked;
 static uint8_t overlay_request_bytes[sizeof(struct ca_z1_overlay_request)];
 static size_t overlay_request_length;
 
-static int created, isp_open, vin_started, dev_enabled, stream_on, enc_created[2], enc_started[2];
+/* Encoder channels: 0 live 1080p, 1 recording 4K, 2 thermal (Z2-Mini). */
+static int created, isp_open, vin_started, dev_enabled, stream_on, enc_created[3], enc_started[3];
 static pthread_t isp_thread;
 static int thread_started;
 static pthread_t exposure_thread;
 static bool exposure_started;
+#if APCAM_TARGET == APCAM_TARGET_Z2_MINI
+static pthread_t thermal_thread;
+static bool thermal_started;
+#endif
 static uint64_t mono_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -79,6 +90,44 @@ static int call(const char *n, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t 
         if (call(#n, (uintptr_t)(a), (uintptr_t)(b), (uintptr_t)(c), (uintptr_t)(d)))              \
             goto cleanup;                                                                          \
     } while (0)
+/* An SDK function with its declared prototype, for arguments or results wider
+ * than one register (64-bit sizes and addresses), which fn4 would misplace. */
+template <typename Function> static Function ax_function(const char *name)
+{
+    return reinterpret_cast<Function>(sym(name));
+}
+#define AX_FUNCTION(name) ax_function<decltype(&name)>(#name)
+
+/* The SDK measures the timeouts of its waits (AX_VIN_GetYuvFrame,
+ * AX_VENC_SendFrame, AX_VENC_GetStream) on the wall clock. Setting the clock
+ * ends a wait in progress at once with "queue empty", "queue full" or "timed
+ * out", although the frame is on its way. The camera has no clock battery and
+ * starts in 1970, so this happens whenever the time is set: from the web
+ * page, or from the autopilot's GPS time (MAVLink SYSTEM_TIME) in flight.
+ * Such a result is a failure only if it lasts on the monotonic clock. */
+#define AX_WAIT_MS 3000U
+static bool ax_wait_again(int result)
+{
+    const unsigned id = (unsigned)result & 0xffU;
+    return ((unsigned)result & 0x80000000U) &&
+           (id == AX_ERR_BUF_EMPTY || id == AX_ERR_QUEUE_EMPTY || id == AX_ERR_QUEUE_FULL ||
+            id == AX_ERR_TIMED_OUT);
+}
+template <typename Call> static int ax_wait(const char *name, unsigned channel, Call attempt)
+{
+    const uint64_t until = mono_ms() + AX_WAIT_MS;
+    unsigned retries = 0;
+    int result;
+    while ((result = attempt()) && ax_wait_again(result) && !stopped && mono_ms() < until) {
+        if (!retries++)
+            printf("%s channel=%u result=%08x: waiting again\n", name, channel, (unsigned)result);
+        usleep(1000);
+    }
+    if (retries && !result)
+        printf("%s channel=%u resumed after %u retr%s\n", name, channel, retries,
+               retries == 1 ? "y" : "ies");
+    return result;
+}
 static void *isp_run(void *unused) {
     (void)unused;
     fn4 run = (fn4)(sym("AX_ISP_Run"));
@@ -312,9 +361,20 @@ static void publish_tracking_luma(AX_VIDEO_FRAME_S *v,FILE *out)
        v->u32LeftPadding || !v->u32Width || !v->u32Height) return;
     auto map=reinterpret_cast<void*(*)(AX_U64,AX_U32)>(sym("AX_SYS_Mmap"));
     auto unmap=reinterpret_cast<int(*)(void*,AX_U32)>(sym("AX_SYS_Munmap"));
+    /* Through an uncached mapping every sampled byte is its own bus read,
+     * about 12 ms per call on the live stream's encode thread: enough to drop
+     * it to 25 fps. Read through the cache instead, invalidated first because
+     * the ISP has written this pool buffer since it was last read. Older SDKs
+     * without these functions keep the uncached read. */
+    typedef void *(*cached_map_fn)(AX_U64, AX_U32);
+    typedef AX_S32 (*invalidate_fn)(AX_U64, AX_VOID *, AX_U32);
+    static const cached_map_fn map_cached=reinterpret_cast<cached_map_fn>(dlsym(RTLD_DEFAULT,"AX_SYS_MmapCache"));
+    static const invalidate_fn invalidate=reinterpret_cast<invalidate_fn>(dlsym(RTLD_DEFAULT,"AX_SYS_MinvalidateCache"));
+    const bool cached=map_cached && invalidate;
     const unsigned size=v->u32PicStride[0]*v->u32Height;
-    auto *pixels=static_cast<uint8_t *>(map(v->u64PhyAddr[0],size));
+    auto *pixels=static_cast<uint8_t *>(cached ? map_cached(v->u64PhyAddr[0],size) : map(v->u64PhyAddr[0],size));
     if(!pixels || pixels==reinterpret_cast<void *>(-1)) return;
+    if(cached && invalidate(v->u64PhyAddr[0],pixels,size)) { (void)unmap(pixels,size); return; }
     uint8_t luma[320*180];
     for(unsigned y=0;y<180;y++) for(unsigned x=0;x<320;x++)
         luma[y*320+x]=pixels[(uint64_t(y)*v->u32Height/180)*v->u32PicStride[0]+uint64_t(x)*v->u32Width/320];
@@ -342,7 +402,9 @@ static void *encode(void *opaque) {
             unsigned char raw[2048];
             AX_IMG_INFO_T info;
         } f = {};
-        r = ((fn4)sym("AX_VIN_GetYuvFrame"))(0, vin, (uintptr_t)&f, 1000);
+        r = ax_wait("GetYuvFrame", vin, [&] {
+            return ((fn4)sym("AX_VIN_GetYuvFrame"))(0, vin, (uintptr_t)&f, 1000);
+        });
         if (r) {
             printf("GetYuvFrame vin=%u r=%08x\n", vin, r);
             goto failed;
@@ -360,14 +422,18 @@ static void *encode(void *opaque) {
             if (c==0) read_overlay_request();
             overlay_frame(c,v,worker->out,&cross);
         }
-        r = ((fn4)sym("AX_VENC_SendFrame"))(c, (uintptr_t)&f.info.tFrameInfo, 1000, 0);
+        r = ax_wait("SendFrame", c, [&] {
+            return ((fn4)sym("AX_VENC_SendFrame"))(c, (uintptr_t)&f.info.tFrameInfo, 1000, 0);
+        });
         int released = call("AX_VIN_ReleaseYuvFrame", 0, vin, (uintptr_t)&f, 0);
         if (r || released) {
             printf("SendFrame=%08x\n", r);
             goto failed;
         }
         AX_VENC_STREAM_S stream = {};
-        r = ((fn4)sym("AX_VENC_GetStream"))(c, (uintptr_t)&stream, 1000, 0);
+        r = ax_wait("GetStream", c, [&] {
+            return ((fn4)sym("AX_VENC_GetStream"))(c, (uintptr_t)&stream, 1000, 0);
+        });
         if (r) {
             printf("GetStream=%08x\n", r);
             goto failed;
@@ -411,6 +477,351 @@ failed:
     ca_overlay_free(cross.bits);
     return NULL;
 }
+#if APCAM_TARGET == APCAM_TARGET_Z2_MINI
+#define CA_Z2_THERMAL_VIDEO 1
+/* Thermal video (Z2-Mini): the USB core's own 8-bit picture, scaled to the
+ * thermal stream size, encoded on its own channel and sent as stream 2. It is
+ * best effort: a missing core or a failure here is logged and retried, and
+ * never stops or slows the RGB streams. */
+#define THERMAL_CHANNEL 2U
+#define THERMAL_WIDTH APCAM_THERMAL_STREAM_WIDTH
+#define THERMAL_HEIGHT APCAM_THERMAL_STREAM_HEIGHT
+#define THERMAL_FPS APCAM_THERMAL_FRAME_RATE
+#define THERMAL_BLOCKS 4U
+#define THERMAL_BUFFERS 3
+
+struct thermal_worker {
+    FILE *out;
+    bool inverted;
+    AX_POOL pool;
+    int fd;
+    unsigned interface;
+    /* Reader to encoder hand-over: three USB buffers, one being filled, the
+     * latest complete frame, and the one being encoded. */
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    uint8_t *buffers[THERMAL_BUFFERS];
+    int writing, ready, encoding;
+    uint64_t ready_us;
+    bool reader_done;
+    unsigned received, skipped, encoded, failures;
+    unsigned seconds;
+};
+static struct thermal_worker thermal;
+
+static uint64_t mono_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000ULL + t.tv_nsec / 1000;
+}
+
+/* Find and claim the core. Quiet while it stays missing. */
+static int thermal_open(struct thermal_worker *t, bool *reported_missing)
+{
+    char path[300] = "";
+    struct ca_z2_thermal_interface found = {-1, 0, 0};
+    DIR *buses = opendir("/dev/bus/usb");
+    struct dirent *bus;
+    while (buses && !*path && (bus = readdir(buses))) {
+        if (bus->d_name[0] == '.') continue;
+        char bus_path[300];
+        snprintf(bus_path, sizeof(bus_path), "/dev/bus/usb/%s", bus->d_name);
+        DIR *devices = opendir(bus_path);
+        struct dirent *device;
+        while (devices && !*path && (device = readdir(devices))) {
+            if (device->d_name[0] == '.') continue;
+            char candidate[600];
+            snprintf(candidate, sizeof(candidate), "%s/%s", bus_path, device->d_name);
+            int fd = open(candidate, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            uint8_t descriptors[4096];
+            ssize_t length = read(fd, descriptors, sizeof(descriptors));
+            close(fd);
+            unsigned vid = 0, pid = 0;
+            if (length > 0 &&
+                ca_z2_thermal_parse_descriptors(descriptors, (size_t)length, &vid, &pid, &found) > 0)
+                snprintf(path, sizeof(path), "%.299s", candidate);
+        }
+        if (devices) closedir(devices);
+    }
+    if (buses) closedir(buses);
+    if (!*path) {
+        if (!*reported_missing) puts("thermal: no thermal core on USB; checking every 5 s");
+        *reported_missing = true;
+        return -1;
+    }
+    *reported_missing = false;
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        printf("thermal: opening %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    struct usbdevfs_ioctl detach = {};
+    detach.ifno = found.number;
+    detach.ioctl_code = USBDEVFS_DISCONNECT;
+    if (ioctl(fd, USBDEVFS_IOCTL, &detach) < 0 && errno != ENODATA)
+        printf("thermal: detaching the kernel driver: %s\n", strerror(errno));
+    unsigned number = (unsigned)found.number;
+    if (ioctl(fd, USBDEVFS_CLAIMINTERFACE, &number) < 0) {
+        printf("thermal: claiming interface %u: %s\n", number, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    printf("thermal: core %s interface %u, endpoint 0x81 max packet %u\n", path, number,
+           found.max_packet);
+    t->fd = fd;
+    t->interface = number;
+    return 0;
+}
+
+static void thermal_close(struct thermal_worker *t)
+{
+    if (t->fd < 0) return;
+    unsigned number = t->interface;
+    ioctl(t->fd, USBDEVFS_RELEASEINTERFACE, &number);
+    close(t->fd);
+    t->fd = -1;
+}
+
+/* Read whole frames into the free buffer; publish each as the latest. */
+static void *thermal_read(void *opaque)
+{
+    struct thermal_worker *t = (struct thermal_worker *)opaque;
+    bool first = true;
+    while (!stopped) {
+        struct usbdevfs_bulktransfer transfer = {};
+        transfer.ep = CA_Z2_THERMAL_EP_FRAMES;
+        transfer.len = CA_Z2_THERMAL_FRAME_BYTES;
+        transfer.timeout = 1000;
+        transfer.data = t->buffers[t->writing];
+        int n = ioctl(t->fd, USBDEVFS_BULK, &transfer);
+        if (n < 0) {
+            if (errno == ETIMEDOUT || errno == EINTR) continue;
+            printf("thermal: reading the core: %s\n", strerror(errno));
+            break;
+        }
+        pthread_mutex_lock(&t->lock);
+        const bool valid = ca_z2_thermal_frame_valid(t->buffers[t->writing], (size_t)n);
+        if (!valid || first) {
+            t->skipped++;
+            if (valid) first = false;  /* the first frame after opening can be corrupt */
+        } else {
+            t->received++;
+            t->ready = t->writing;
+            t->ready_us = mono_us();
+            for (int i = 0; i < THERMAL_BUFFERS; i++)
+                if (i != t->ready && i != t->encoding) { t->writing = i; break; }
+            pthread_cond_signal(&t->changed);
+        }
+        pthread_mutex_unlock(&t->lock);
+    }
+    pthread_mutex_lock(&t->lock);
+    t->reader_done = true;
+    pthread_cond_signal(&t->changed);
+    pthread_mutex_unlock(&t->lock);
+    return NULL;
+}
+
+/* Encode one frame as stream 2. False if it was not sent. */
+static bool thermal_encode(struct thermal_worker *t, const uint8_t *frame, uint64_t pts,
+                           uint64_t sequence, uint8_t *nv12, uint8_t *scratch)
+{
+    const size_t size = ca_z2_thermal_nv12_bytes(THERMAL_WIDTH, THERMAL_HEIGHT);
+    ca_z2_thermal_nv12(frame, t->inverted, THERMAL_WIDTH, THERMAL_HEIGHT, nv12, scratch);
+    AX_BLK block = AX_FUNCTION(AX_POOL_GetBlock)(t->pool, size, NULL);
+    if (block == AX_INVALID_BLOCKID) {
+        if (!t->failures++) puts("thermal: no free frame buffer");
+        return false;
+    }
+    void *pixels = AX_FUNCTION(AX_POOL_GetBlockVirAddr)(block);
+    AX_U64 address = AX_FUNCTION(AX_POOL_Handle2PhysAddr)(block);
+    if (!pixels || !address) {
+        if (!t->failures++) puts("thermal: frame buffer has no address");
+        AX_FUNCTION(AX_POOL_ReleaseBlock)(block);
+        return false;
+    }
+    memcpy(pixels, nv12, size);
+    AX_VIDEO_FRAME_INFO_S input = {};
+    AX_VIDEO_FRAME_S *v = &input.stVFrame;
+    v->u32Width = THERMAL_WIDTH;
+    v->u32Height = THERMAL_HEIGHT;
+    v->enImgFormat = AX_YUV420_SEMIPLANAR;
+    v->enCompressMode = AX_COMPRESS_MODE_NONE;
+    v->u32PicStride[0] = v->u32PicStride[1] = THERMAL_WIDTH;
+    v->u64PhyAddr[0] = address;
+    v->u64PhyAddr[1] = address + (AX_U64)THERMAL_WIDTH * THERMAL_HEIGHT;
+    v->u32BlkId[0] = block;  /* the encoder releases it once it has encoded the frame */
+    v->u64PTS = pts;
+    v->u64SeqNum = sequence;
+    v->u32FrameSize = (AX_U32)size;
+    int r = ax_wait("thermal SendFrame", THERMAL_CHANNEL, [&] {
+        return ((fn4)sym("AX_VENC_SendFrame"))(THERMAL_CHANNEL, (uintptr_t)&input, 1000, 0);
+    });
+    if (r) {
+        AX_FUNCTION(AX_POOL_ReleaseBlock)(block);
+        if (!t->failures++) printf("thermal: SendFrame=%08x\n", (unsigned)r);
+        return false;
+    }
+    AX_VENC_STREAM_S stream = {};
+    r = ax_wait("thermal GetStream", THERMAL_CHANNEL, [&] {
+        return ((fn4)sym("AX_VENC_GetStream"))(THERMAL_CHANNEL, (uintptr_t)&stream, 1000, 0);
+    });
+    if (r) {
+        if (!t->failures++) printf("thermal: GetStream=%08x\n", (unsigned)r);
+        return false;
+    }
+    const size_t n = stream.stPack.u32Len;
+    const uint8_t *data = stream.stPack.pu8Addr;
+    bool ok = data && n && n < CA_Z1_NATIVE_MAX_FRAME;
+    if (ok) {
+        bool key = false;
+        for (size_t i = 0; i + 3 < n; i++)
+            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 && (data[i + 3] & 31) == 5) {
+                key = true;
+                break;
+            }
+        struct ca_z1_native_header header = {CA_Z1_NATIVE_MAGIC, (uint32_t)n, pts, key,
+                                             THERMAL_CHANNEL};
+        pthread_mutex_lock(&output_lock);
+        if (fwrite(&header, 1, sizeof(header), t->out) != sizeof(header) ||
+            fwrite(data, 1, n, t->out) != n)
+            stopped = true;  /* camera-app has gone: the whole helper ends */
+        pthread_mutex_unlock(&output_lock);
+    }
+    call("AX_VENC_ReleaseStream", THERMAL_CHANNEL, (uintptr_t)&stream, 0, 0);
+    if (ok) {
+        t->failures = 0;
+        t->encoded++;
+    }
+    return ok;
+}
+
+static void *thermal_run(void *opaque)
+{
+    struct thermal_worker *t = (struct thermal_worker *)opaque;
+    const size_t nv12_bytes = ca_z2_thermal_nv12_bytes(THERMAL_WIDTH, THERMAL_HEIGHT);
+    uint8_t *nv12 = (uint8_t *)malloc(nv12_bytes);
+    uint8_t *scratch = (uint8_t *)malloc((size_t)CA_Z2_THERMAL_HEIGHT * THERMAL_WIDTH);
+    for (int i = 0; i < THERMAL_BUFFERS; i++)
+        t->buffers[i] = (uint8_t *)malloc(CA_Z2_THERMAL_FRAME_BYTES);
+    bool missing = false, memory = nv12 && scratch;
+    for (int i = 0; i < THERMAL_BUFFERS; i++) memory = memory && t->buffers[i];
+    if (!memory) puts("thermal: out of memory; thermal video off");
+    uint64_t sequence = 0;
+    while (memory && !stopped) {
+        if (thermal_open(t, &missing)) {
+            for (unsigned i = 0; i < 50 && !stopped; i++) usleep(100000);
+            continue;
+        }
+        pthread_mutex_lock(&t->lock);
+        t->writing = 0;
+        t->ready = t->encoding = -1;
+        t->reader_done = false;
+        pthread_mutex_unlock(&t->lock);
+        pthread_t reader;
+        if (pthread_create(&reader, NULL, thermal_read, t)) {
+            thermal_close(t);
+            break;
+        }
+        uint64_t report_at = mono_ms() + 5000;
+        unsigned reported_encoded = t->encoded;
+        for (;;) {
+            pthread_mutex_lock(&t->lock);
+            while (t->ready < 0 && !t->reader_done && !stopped) {
+                struct timespec until;
+                clock_gettime(CLOCK_MONOTONIC, &until);
+                until.tv_sec += 1;
+                pthread_cond_timedwait(&t->changed, &t->lock, &until);
+            }
+            if (t->ready < 0) {
+                pthread_mutex_unlock(&t->lock);
+                break;  /* the reader stopped, or the helper is stopping */
+            }
+            t->encoding = t->ready;
+            t->ready = -1;
+            const uint64_t pts = t->ready_us;
+            pthread_mutex_unlock(&t->lock);
+            const uint8_t *frame = t->buffers[t->encoding];
+            t->seconds = ca_z2_thermal_status_word(frame, CA_Z2_THERMAL_STATUS_SECONDS);
+            thermal_encode(t, frame, pts, ++sequence, nv12, scratch);
+            pthread_mutex_lock(&t->lock);
+            t->encoding = -1;
+            pthread_mutex_unlock(&t->lock);
+            if (mono_ms() >= report_at) {
+                pthread_mutex_lock(&t->lock);
+                const unsigned received = t->received, skipped = t->skipped;
+                pthread_mutex_unlock(&t->lock);
+                printf("thermal: received=%u skipped=%u encoded=%u fps=%.1f core_s=%u\n",
+                       received, skipped, t->encoded, (t->encoded - reported_encoded) / 5.0,
+                       t->seconds);
+                reported_encoded = t->encoded;
+                report_at += 5000;
+            }
+            if (t->failures >= 100) {
+                puts("thermal: 100 frames in a row failed; reopening the core");
+                break;
+            }
+        }
+        pthread_join(reader, NULL);
+        thermal_close(t);
+        t->failures = 0;
+        for (unsigned i = 0; i < 20 && !stopped; i++) usleep(100000);
+    }
+    free(nv12);
+    free(scratch);
+    for (int i = 0; i < THERMAL_BUFFERS; i++) free(t->buffers[i]);
+    return NULL;
+}
+
+/* The thermal encoder channel and its input pool. Any failure leaves thermal
+ * video off and RGB unaffected. */
+static bool thermal_channel(struct thermal_worker *t)
+{
+    AX_POOL_CONFIG_T pool = {};
+    APC_STATIC_ASSERT(sizeof(pool) == sizeof(cfg_raw_pool), "pool descriptor ABI");
+    memcpy(&pool, cfg_raw_pool, sizeof(pool));
+    pool.BlkSize = (ca_z2_thermal_nv12_bytes(THERMAL_WIDTH, THERMAL_HEIGHT) + 4095U) & ~(AX_U64)4095U;
+    pool.BlkCnt = THERMAL_BLOCKS;
+    pool.CacheMode = POOL_CACHE_MODE_NONCACHE;
+    t->pool = AX_FUNCTION(AX_POOL_CreatePool)(&pool);
+    printf("thermal AX_POOL_CreatePool=%08x\n", (unsigned)t->pool);
+    if (t->pool == AX_INVALID_POOLID) return false;
+    AX_VENC_CHN_ATTR_S attr = {};
+    attr.stVencAttr.enType = PT_H264;
+    attr.stVencAttr.u32MaxPicWidth = attr.stVencAttr.u32PicWidthSrc = THERMAL_WIDTH;
+    attr.stVencAttr.u32MaxPicHeight = attr.stVencAttr.u32PicHeightSrc = THERMAL_HEIGHT;
+    attr.stVencAttr.u32CropWidth = THERMAL_WIDTH;
+    attr.stVencAttr.u32CropHeight = THERMAL_HEIGHT;
+    attr.stVencAttr.u32BufSize = 2 * THERMAL_WIDTH * THERMAL_HEIGHT;
+    attr.stVencAttr.enProfile = VENC_H264_MAIN_PROFILE;
+    attr.stVencAttr.enLevel = VENC_H264_LEVEL_4;
+    attr.stVencAttr.enLinkMode = AX_NONLINK_MODE;
+    attr.stVencAttr.u8InFifoDepth = 2;
+    attr.stVencAttr.u8OutFifoDepth = 2;
+    attr.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
+    attr.stRcAttr.s32FirstFrameStartQp = -1;
+    attr.stRcAttr.stH264Cbr = (AX_VENC_H264_CBR_S){.u32Gop = THERMAL_FPS,
+                                                   .u32StatTime = 1,
+                                                   .u32SrcFrameRate = THERMAL_FPS,
+                                                   .fr32DstFrameRate = THERMAL_FPS,
+                                                   .u32BitRate = 1500,
+                                                   .u32MaxQp = 51,
+                                                   .u32MinQp = 20,
+                                                   .u32MaxIQp = 51,
+                                                   .u32MinIQp = 20,
+                                                   .u32MaxIprop = 10,
+                                                   .u32MinIprop = 1,
+                                                   .s32IntraQpDelta = -2};
+    if (call("AX_VENC_CreateChn", THERMAL_CHANNEL, (uintptr_t)&attr, 0, 0)) return false;
+    enc_created[THERMAL_CHANNEL] = 1;
+    AX_VENC_RECV_PIC_PARAM_S recv = {.s32RecvPicNum = -1};
+    if (call("AX_VENC_StartRecvFrame", THERMAL_CHANNEL, (uintptr_t)&recv, 0, 0)) return false;
+    enc_started[THERMAL_CHANNEL] = 1;
+    return true;
+}
+#endif
+
 static int sensor_orientation(void **sensor, bool inverted)
 {
     unsigned mode = inverted ? APCAM_SENSOR_MIRROR_FLIP_INVERTED : APCAM_SENSOR_MIRROR_FLIP_UPRIGHT;
@@ -588,6 +999,24 @@ int main(int argc, char **argv) {
         struct ca_z1_native_header hello={CA_Z1_NATIVE_OVERLAY_MAGIC,0,CA_Z1_NATIVE_OVERLAY_READY,0,0};
         if (fwrite(&hello,1,sizeof(hello),out[0])!=sizeof(hello)) goto cleanup;
     }
+#ifdef CA_Z2_THERMAL_VIDEO
+    if (framed) {
+        thermal.out = out[0];
+        thermal.inverted = inverted;
+        thermal.fd = -1;
+        pthread_mutex_init(&thermal.lock, NULL);
+        pthread_condattr_t monotonic;
+        pthread_condattr_init(&monotonic);
+        pthread_condattr_setclock(&monotonic, CLOCK_MONOTONIC);  /* see ax_wait */
+        pthread_cond_init(&thermal.changed, &monotonic);
+        pthread_condattr_destroy(&monotonic);
+        if (!thermal_channel(&thermal))
+            puts("thermal: encoder unavailable; thermal video off");
+        /* After the hello: the receiver expects it before any frame. */
+        else if (!pthread_create(&thermal_thread, NULL, thermal_run, &thermal))
+            thermal_started = true;
+    }
+#endif
     if (framed && !pthread_create(&exposure_thread,NULL,exposure_poll,out[0])) exposure_started=true;
     struct encoder_worker workers[2] = {};
     pthread_t encoders[2];
@@ -616,7 +1045,10 @@ int main(int argc, char **argv) {
 cleanup:
     stopped = 1;
     if (exposure_started) pthread_join(exposure_thread,NULL);
-    for (unsigned c = 0; c < 2; c++) {
+#ifdef CA_Z2_THERMAL_VIDEO
+    if (thermal_started) pthread_join(thermal_thread, NULL);
+#endif
+    for (unsigned c = 0; c < 3; c++) {
         if (enc_started[c])
             call("AX_VENC_StopRecvFrame", c, 0, 0, 0);
         if (enc_created[c])

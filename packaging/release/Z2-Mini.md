@@ -4,10 +4,11 @@ Firmware: **{filename}**. Source revision: `{revision}`.
 `BUILD_INFO.json` records whether the build includes uncommitted changes.
 
 This is the Z1-Mini application built for the Z2-Mini: **1080p live video**
-and separate **1080p or 4K recording** from the RGB camera. The thermal camera
-is not supported yet and stays idle. The overlay keeps XFRobot's kernel, root
-filesystem, AX libraries and calibration. It has not yet been verified on
-Z2-Mini hardware: complete the checks in step 4 before flying.
+and separate **1080p or 4K recording** from the RGB camera, and **thermal
+video** on `/video2` (black and white, no temperatures). The overlay keeps
+XFRobot's kernel, root filesystem, AX libraries and calibration. Recording, a
+flight controller link and the thermal video are not yet verified on Z2-Mini
+hardware: complete the checks in step 4 before flying.
 
 ## Before you start
 
@@ -82,7 +83,8 @@ After two minutes open `http://192.168.144.108/` and log in as
 **admin / ardupilot**. Then check:
 
 1. **Status** shows {version} and `{short_revision}`.
-2. **Live** shows video; `rtsp://192.168.144.108:8554/video1` and `/video2` play.
+2. **Live** shows the RGB camera as `video1` and the thermal camera as
+   `video2`; `rtsp://192.168.144.108:8554/video1` and `/video2` play.
 3. **Centre** works, yaw stops at 145 degrees each way and pitch reaches 90
    degrees down and 30 up.
 4. With a microSD card in, recordings at 1080p and at 4K (**Parameters**) play.
@@ -135,5 +137,6 @@ only Z2-Mini packages.
 ## Ports
 
 MAVLink TCP/UDP **16001**; XFRobot TCP **2332** and UDP **2337**, with replies
-on **2338**; RTSP port **8554**, paths `/video1` and `/video2`. AP startup
+on **2338**; RTSP port **8554**, paths `/video1` (RGB) and `/video2`
+(thermal). AP startup
 failure leaves the web UI available for logs and recovery.

@@ -12,7 +12,7 @@ The following hardware is currently supported:
  - SIYI ZT30 (application updates for cameras with the AP launchers installed)
  - SkyDroid C11 (draft media port and SITL camera, see [C11 build and installation](packaging/c11/README.md))
  - XFRobot Z1-Mini
- - XFRobot Z2-Mini (the Z1-Mini application with Z2-Mini limits; its thermal camera is not supported yet, see [`packaging/z2mini/README.md`](packaging/z2mini/README.md))
+ - XFRobot Z2-Mini (the Z1-Mini application with Z2-Mini limits, and thermal video on `/video2`, see [`packaging/z2mini/README.md`](packaging/z2mini/README.md))
  - Raspberry Pi CM4 with an IMX477 CSI camera and CADDX gimbal (see [`packaging/rpi_libcam_caddx/README.md`](packaging/rpi_libcam_caddx/README.md))
 
 Adding support for new hardware is usually fairly straight forward.

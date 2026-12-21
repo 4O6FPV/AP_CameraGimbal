@@ -543,6 +543,7 @@ enum string_id {
     S_LIVE_STREAM,
     S_LIVE_MAIN,
     S_LIVE_SECONDARY,
+    S_LIVE_THERMAL,
     S_LIVE_STARTING,
     S_LIVE_HELP,
     S_LIVE_EXTERNAL,
@@ -1381,6 +1382,7 @@ static constexpr Translations translations = [] {
     result[S_LIVE_STREAM] = {"Stream", "视频流", "ストリーム"};
     result[S_LIVE_MAIN] = {"Main / video1", "主码流 / video1", "メイン / video1"};
     result[S_LIVE_SECONDARY] = {"Secondary / video2", "子码流 / video2", "サブ / video2"};
+    result[S_LIVE_THERMAL] = {"Thermal / video2", "热成像 / video2", "サーマル / video2"};
     result[S_LIVE_STARTING] = {"Starting live stream&hellip;", "正在启动实时视频流&hellip;", "ライブストリームを開始しています&hellip;"};
     result[S_LIVE_HELP] = {"If native HEVC playback is unavailable, the browser downloads a software decoder from the camera.", "若浏览器无法原生播放 HEVC，将从相机下载软件解码器。", "HEVC を標準機能で再生できない場合は、カメラからソフトウェアデコーダーを読み込みます。"};
     result[S_LIVE_EXTERNAL] = {"View outside the browser", "在浏览器外观看", "ブラウザー以外で再生"};
