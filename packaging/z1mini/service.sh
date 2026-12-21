@@ -40,6 +40,38 @@ controller_running()
     done
     return 1
 }
+# XFRobot's hotplug script (/etc/mdev.conf) mounts only a card's first
+# partition. A card formatted without a partition table, with its filesystem on
+# the whole card, is left unmounted: mount it here, once each time one appears.
+# Their remove script unmounts /mnt/mmc either way.
+CARD_MOUNT=${CARD_MOUNT:-/mnt/mmc}
+CARD_SYS=${CARD_SYS:-/sys/block}
+CARD_DEV=${CARD_DEV:-/dev}
+CARD_MOUNTS=${CARD_MOUNTS:-/proc/mounts}
+whole_card=
+mount_whole_card()
+{
+    if awk -v m="$CARD_MOUNT" '$2 == m {found=1} END {exit !found}' "$CARD_MOUNTS"; then
+        whole_card=
+        return 0
+    fi
+    for block in "$CARD_SYS"/mmcblk[0-9]; do
+        [ "$(cat "$block/device/type" 2>/dev/null)" = SD ] || continue
+        name=${block##*/}
+        ls -d "$block/${name}p"[0-9]* >/dev/null 2>&1 && continue
+        [ "$whole_card" = "$name" ] && return 0
+        whole_card=$name
+        mkdir -p "$CARD_MOUNT"
+        if mount "$CARD_DEV/$name" "$CARD_MOUNT" 2>/dev/null; then
+            echo "Mounted microSD card $name, which has no partition table" >&2
+            mkdir -p "$CARD_MOUNT/DCIM/record" "$CARD_MOUNT/DCIM/capture"
+        else
+            echo "microSD card $name has no partition table and no filesystem to mount; format it as FAT32 or exFAT" >&2
+        fi
+        return 0
+    done
+    whole_card=
+}
 stop_child()
 {
     [ -n "$app_pid" ] || return 0
@@ -59,6 +91,7 @@ wait_for_restart()
     echo 'Camera stopped; web UI remains available for diagnosis and restart' >&2
     while [ "$(cat "$REQUEST" 2>/dev/null || echo 0)" = "$generation" ]; do
         check_web
+        mount_whole_card
         sleep 1
     done
 }
@@ -113,6 +146,7 @@ fi
 mkdir -p "$CONFIG_ROOT"
 ifconfig lo 127.0.0.1 up
 # The vendor mounts its card at /mnt/mmc. Do not create output paths on rootfs.
+mount_whole_card
 if awk '$1 ~ /^\/dev\/mmcblk/ && $2 == "/mnt/mmc" {found=1} END {exit !found}' /proc/mounts; then
     mkdir -p /mnt/mmc/DCIM/record /mnt/mmc/DCIM/capture
 fi
@@ -194,6 +228,7 @@ while true; do
     # ourselves as well, so a missed old instance cannot block a switch.
     while process_alive "$app_pid"; do
         check_web
+        mount_whole_card
         if [ "$native" = false ] && ! isp_running; then
             stop_child
             break

@@ -487,7 +487,9 @@ failed:
 #define THERMAL_WIDTH APCAM_THERMAL_STREAM_WIDTH
 #define THERMAL_HEIGHT APCAM_THERMAL_STREAM_HEIGHT
 #define THERMAL_FPS APCAM_THERMAL_FRAME_RATE
-#define THERMAL_BLOCKS 4U
+/* The encoder can hold three frames (two queued, one encoding); one more is
+ * being filled. */
+#define THERMAL_BLOCKS 6U
 #define THERMAL_BUFFERS 3
 
 struct thermal_worker {
@@ -503,8 +505,8 @@ struct thermal_worker {
     uint8_t *buffers[THERMAL_BUFFERS];
     int writing, ready, encoding;
     uint64_t ready_us;
-    bool reader_done;
-    unsigned received, skipped, encoded, failures;
+    bool reader_done, reader_stop;
+    unsigned received, skipped, encoded, failures, failed;
     unsigned seconds;
 };
 static struct thermal_worker thermal;
@@ -589,7 +591,11 @@ static void *thermal_read(void *opaque)
 {
     struct thermal_worker *t = (struct thermal_worker *)opaque;
     bool first = true;
-    while (!stopped) {
+    for (;;) {
+        pthread_mutex_lock(&t->lock);
+        const bool stop_reading = t->reader_stop;
+        pthread_mutex_unlock(&t->lock);
+        if (stopped || stop_reading) break;
         struct usbdevfs_bulktransfer transfer = {};
         transfer.ep = CA_Z2_THERMAL_EP_FRAMES;
         transfer.len = CA_Z2_THERMAL_FRAME_BYTES;
@@ -631,12 +637,14 @@ static bool thermal_encode(struct thermal_worker *t, const uint8_t *frame, uint6
     ca_z2_thermal_nv12(frame, t->inverted, THERMAL_WIDTH, THERMAL_HEIGHT, nv12, scratch);
     AX_BLK block = AX_FUNCTION(AX_POOL_GetBlock)(t->pool, size, NULL);
     if (block == AX_INVALID_BLOCKID) {
+        t->failed++;
         if (!t->failures++) puts("thermal: no free frame buffer");
         return false;
     }
     void *pixels = AX_FUNCTION(AX_POOL_GetBlockVirAddr)(block);
     AX_U64 address = AX_FUNCTION(AX_POOL_Handle2PhysAddr)(block);
     if (!pixels || !address) {
+        t->failed++;
         if (!t->failures++) puts("thermal: frame buffer has no address");
         AX_FUNCTION(AX_POOL_ReleaseBlock)(block);
         return false;
@@ -651,15 +659,19 @@ static bool thermal_encode(struct thermal_worker *t, const uint8_t *frame, uint6
     v->u32PicStride[0] = v->u32PicStride[1] = THERMAL_WIDTH;
     v->u64PhyAddr[0] = address;
     v->u64PhyAddr[1] = address + (AX_U64)THERMAL_WIDTH * THERMAL_HEIGHT;
-    v->u32BlkId[0] = block;  /* the encoder releases it once it has encoded the frame */
+    v->u32BlkId[0] = block;
     v->u64PTS = pts;
     v->u64SeqNum = sequence;
     v->u32FrameSize = (AX_U32)size;
     int r = ax_wait("thermal SendFrame", THERMAL_CHANNEL, [&] {
         return ((fn4)sym("AX_VENC_SendFrame"))(THERMAL_CHANNEL, (uintptr_t)&input, 1000, 0);
     });
+    /* The encoder takes its own reference to a frame it accepts, as it does for
+     * VIN frames: return ours either way, or the pool runs dry. (XFRobot's
+     * pipeline releases each thermal block after the next stage's SendFrame.) */
+    AX_FUNCTION(AX_POOL_ReleaseBlock)(block);
     if (r) {
-        AX_FUNCTION(AX_POOL_ReleaseBlock)(block);
+        t->failed++;
         if (!t->failures++) printf("thermal: SendFrame=%08x\n", (unsigned)r);
         return false;
     }
@@ -668,6 +680,7 @@ static bool thermal_encode(struct thermal_worker *t, const uint8_t *frame, uint6
         return ((fn4)sym("AX_VENC_GetStream"))(THERMAL_CHANNEL, (uintptr_t)&stream, 1000, 0);
     });
     if (r) {
+        t->failed++;
         if (!t->failures++) printf("thermal: GetStream=%08x\n", (unsigned)r);
         return false;
     }
@@ -693,6 +706,9 @@ static bool thermal_encode(struct thermal_worker *t, const uint8_t *frame, uint6
     if (ok) {
         t->failures = 0;
         t->encoded++;
+    } else {
+        t->failed++;
+        t->failures++;
     }
     return ok;
 }
@@ -717,7 +733,7 @@ static void *thermal_run(void *opaque)
         pthread_mutex_lock(&t->lock);
         t->writing = 0;
         t->ready = t->encoding = -1;
-        t->reader_done = false;
+        t->reader_done = t->reader_stop = false;
         pthread_mutex_unlock(&t->lock);
         pthread_t reader;
         if (pthread_create(&reader, NULL, thermal_read, t)) {
@@ -752,9 +768,9 @@ static void *thermal_run(void *opaque)
                 pthread_mutex_lock(&t->lock);
                 const unsigned received = t->received, skipped = t->skipped;
                 pthread_mutex_unlock(&t->lock);
-                printf("thermal: received=%u skipped=%u encoded=%u fps=%.1f core_s=%u\n",
-                       received, skipped, t->encoded, (t->encoded - reported_encoded) / 5.0,
-                       t->seconds);
+                printf("thermal: received=%u skipped=%u encoded=%u failed=%u fps=%.1f core_s=%u\n",
+                       received, skipped, t->encoded, t->failed,
+                       (t->encoded - reported_encoded) / 5.0, t->seconds);
                 reported_encoded = t->encoded;
                 report_at += 5000;
             }
@@ -763,6 +779,10 @@ static void *thermal_run(void *opaque)
                 break;
             }
         }
+        /* The reader ends at its next transfer (at most a second away). */
+        pthread_mutex_lock(&t->lock);
+        t->reader_stop = true;
+        pthread_mutex_unlock(&t->lock);
         pthread_join(reader, NULL);
         thermal_close(t);
         t->failures = 0;

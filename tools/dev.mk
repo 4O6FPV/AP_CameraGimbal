@@ -159,6 +159,7 @@ z1mini-test: z1mini-test-headers
 	python3 tests/test_z1mini_4k.py
 	python3 tests/test_z1mini_4k.py --orientation inverted
 	python3 tests/test_z1mini_restart.py
+	python3 tests/test_z1mini_card.py
 	python3 tests/test_z1mini_service.py
 	python3 tests/test_z1mini_service.py --native
 
@@ -185,6 +186,7 @@ z2mini-test: z1mini-test-headers z2mini-thermal-dump-test
 	python3 tests/test_z1mini_4k.py --model z2mini
 	python3 tests/test_z1mini_4k.py --model z2mini --orientation inverted
 	python3 tests/test_z1mini_restart.py --model z2mini
+	python3 tests/test_z1mini_card.py
 
 .PHONY: z1mini-overlay-test
 z1mini-overlay-test:

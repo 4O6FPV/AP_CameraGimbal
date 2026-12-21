@@ -15,7 +15,7 @@
 /* Results for the next calls of a mocked function, then success. */
 static std::vector<int> stream_results, send_results;
 static unsigned send_calls, stream_calls, release_stream_calls;
-static unsigned pool_gets, pool_releases;
+static unsigned pool_gets, pool_releases, pool_outstanding;
 static AX_VIDEO_FRAME_INFO_S sent;
 static uint8_t pool_memory[THERMAL_WIDTH * THERMAL_HEIGHT * 3 / 2];
 static uint8_t encoded[] = {0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88, 0x84};
@@ -55,15 +55,24 @@ static int release_stream(uintptr_t channel, uintptr_t, uintptr_t, uintptr_t)
     release_stream_calls++;
     return 0;
 }
+/* Like the SDK's pool: THERMAL_BLOCKS blocks, each out until released. */
 static AX_BLK pool_get(AX_POOL pool, AX_U64 size, const AX_S8 *partition)
 {
     assert(pool == 3 && size == sizeof(pool_memory) && !partition);
     pool_gets++;
-    return pool_empty ? AX_INVALID_BLOCKID : 7;
+    if (pool_empty || pool_outstanding == THERMAL_BLOCKS) return AX_INVALID_BLOCKID;
+    pool_outstanding++;
+    return 7;
 }
 static AX_VOID *pool_address(AX_BLK block) { assert(block == 7); return pool_memory; }
 static AX_U64 pool_physical(AX_BLK block) { assert(block == 7); return 0x1234560000ULL; }
-static AX_S32 pool_release(AX_BLK block) { assert(block == 7); pool_releases++; return 0; }
+static AX_S32 pool_release(AX_BLK block)
+{
+    assert(block == 7 && pool_outstanding);
+    pool_outstanding--;
+    pool_releases++;
+    return 0;
+}
 
 /* The cached luma read */
 static uint8_t luma_frame[1920 * 1080];
@@ -211,7 +220,8 @@ static void test_thermal_encode()
     stream_results = {QUEUE_EMPTY};
     assert(thermal_encode(&t, frame, 123456, 1, nv12.data(), scratch.data()));
     assert(send_calls == 1 && stream_calls == 2 && release_stream_calls == 1);
-    assert(pool_gets == 1 && pool_releases == 0);  /* the encoder owns the sent block */
+    /* The encoder holds its own reference: the sender returns its block. */
+    assert(pool_gets == 1 && pool_releases == 1);
     const AX_VIDEO_FRAME_S &v = sent.stVFrame;
     assert(v.u32Width == THERMAL_WIDTH && v.u32Height == THERMAL_HEIGHT);
     assert(v.enImgFormat == AX_YUV420_SEMIPLANAR && v.enCompressMode == AX_COMPRESS_MODE_NONE);
@@ -233,15 +243,19 @@ static void test_thermal_encode()
     /* A refused frame returns its block and is not fatal. */
     send_results = {NOT_PERMITTED};
     assert(!thermal_encode(&t, frame, 123500, 2, nv12.data(), scratch.data()));
-    assert(pool_releases == 1 && t.failures == 1 && !stopped);
+    assert(pool_releases == 2 && t.failures == 1 && t.failed == 1 && !stopped);
     /* No free block: skipped, nothing sent. */
     pool_empty = true;
     const unsigned sends = send_calls;
     assert(!thermal_encode(&t, frame, 123600, 3, nv12.data(), scratch.data()));
-    assert(send_calls == sends && t.failures == 2 && !stopped);
+    assert(send_calls == sends && pool_releases == 2 && t.failures == 2 && t.failed == 2 && !stopped);
     pool_empty = false;
     assert(thermal_encode(&t, frame, 123700, 4, nv12.data(), scratch.data()));
-    assert(t.failures == 0 && t.encoded == 2 && !stopped);
+    assert(pool_releases == 3 && t.failures == 0 && t.failed == 2 && t.encoded == 2 && !stopped);
+    /* A steady stream never runs the pool dry: every frame's block comes back. */
+    for (unsigned i = 0; i < 3 * THERMAL_BLOCKS; i++)
+        assert(thermal_encode(&t, frame, 124000 + i, 5 + i, nv12.data(), scratch.data()));
+    assert(pool_outstanding == 0 && t.encoded == 2 + 3 * THERMAL_BLOCKS && t.failures == 0);
     fclose(t.out);
 }
 
