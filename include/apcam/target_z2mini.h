@@ -25,10 +25,6 @@
  * it at start-up), and are not repeated to Mission Planner every ~38 s. */
 #define APCAM_MAVLINK_BUILD_VERSION 1
 #define APCAM_MAVLINK_QUIET_REPEATS 1
-/* XFRobot ships no IMX415 tuning file (its .pro files are AI noise-reduction
- * models), and the sensor driver's exposure defaults took some 30 seconds to
- * settle from an overexposed, grainy start. */
-#define APCAM_AE_FAST_CONVERGENCE 1
 #define APCAM_HAVE_ZOOM 0
 #define APCAM_NUM_RECORDING_CHANNELS 1
 #define APCAM_VENDOR_PROTOCOL APCAM_PROTOCOL_XFROBOT

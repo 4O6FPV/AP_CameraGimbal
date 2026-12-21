@@ -32,10 +32,12 @@ Install, check and recover the camera with the numbered steps in
 - Exposure: XFRobot ships no IMX415 tuning file (its `.pro` files in
   `/opt/etc` are AI noise-reduction models), so auto-exposure runs on the
   sensor driver's defaults. In one recording they took about 30 seconds to
-  settle from an overexposed, grainy start. The capture helper sets AXERA's
-  convergence speed from its AX620A IPC demo, and the camera log shows
-  exposure (`ae:` lines) each second for 20 seconds after start, then each
-  minute. Not yet verified on hardware.
+  settle from an overexposed, grainy start. Setting AXERA's convergence speed
+  (from its AX620A IPC demo) with `AX_ISP_IQ_SetAeParam` broke video on the
+  camera: the call ran for about 7 seconds, and the capture helper ended
+  without an error message within a second of its return, at each of four
+  starts. Why is not known; this SDK's AE parameter layout may differ from
+  the camera's library. The driver's speed stays.
 - The **Photos** page takes photos and starts and stops recording through
   camera-app's local control channel, as on the C11 and C13. Its MAVLink
   answers wait for a flight controller's heartbeat (`system_id = 0`), and a

@@ -362,99 +362,6 @@ static bool photo_channel(unsigned channel, unsigned width, unsigned height)
     return true;
 }
 #endif
-#if APCAM_AE_FAST_CONVERGENCE
-/* AXERA's auto-exposure convergence for the AX620A, from its IPC demo
- * (app/IPCDemo/source/camera/Camera.cpp, CCamera::UpdateAeForHotbalance).
- * Without a sensor tuning file the IMX415 driver's own speed applies, which
- * took some 30 seconds to settle from an overexposed start. */
-#define AE_KNEES 7U
-static const AX_U32 ae_fast_luma[AE_KNEES] = {10240, 20480, 30720, 51200, 153600, 209920, 262144};
-static const AX_U32 ae_fast_over_step[AE_KNEES] = {51, 51, 154, 307, 410, 614, 819};
-static const AX_U32 ae_fast_over_down[AE_KNEES] = {0, 0, 0, 102, 102, 307, 410};
-static const AX_U32 ae_fast_under_step[AE_KNEES] = {32, 32, 32, 102, 410, 410, 410};
-static const AX_U32 ae_fast_under_down[AE_KNEES] = {0, 0, 0, 102, 102, 307, 307};
-static const AX_U32 ae_slow_luma[AE_KNEES] = {5120, 10240, 15360, 20480, 25600, 30720, 262144};
-static const AX_U32 ae_slow_step[AE_KNEES] = {20, 20, 20, 20, 20, 31, 154};
-static const AX_U32 ae_none[AE_KNEES] = {};
-
-static void ae_knees(AX_U32 *count, AX_U32 *luma, AX_U32 *step, AX_U32 *down, AX_U32 *skip,
-                     const AX_U32 *luma_list, const AX_U32 *step_list, const AX_U32 *down_list)
-{
-    *count = AE_KNEES;
-    for (unsigned i = 0; i < AE_KNEES; i++) {
-        luma[i] = luma_list[i];
-        step[i] = step_list[i];
-        down[i] = down_list[i];
-        skip[i] = 0;
-    }
-}
-
-/* One knee list, for the log: its step factors' range and its longest skip. */
-static void ae_describe(char *text, size_t size, const char *name, AX_U32 count, const AX_U32 *step,
-                        const AX_U32 *skip)
-{
-    AX_U32 low = UINT32_MAX, high = 0, skipped = 0;
-    if (count > AX_ISP_AE_SPEED_KNEE_MAX_NUM) count = AX_ISP_AE_SPEED_KNEE_MAX_NUM;
-    for (AX_U32 i = 0; i < count; i++) {
-        if (step[i] < low) low = step[i];
-        if (step[i] > high) high = step[i];
-        if (skip[i] > skipped) skipped = skip[i];
-    }
-    if (!count) low = 0;
-    snprintf(text, size, "%s steps %.3f-%.3f skip %u", name, low / 1024.0, high / 1024.0, skipped);
-}
-
-/* false while AE cannot be read yet: try again. */
-static bool ae_speed(void)
-{
-    typedef AX_S32 (*ae_param_fn)(AX_U8, AX_ISP_IQ_AE_PARAM_T *);
-    ae_param_fn get = (ae_param_fn)dlsym(RTLD_DEFAULT, "AX_ISP_IQ_GetAeParam");
-    ae_param_fn set = (ae_param_fn)dlsym(RTLD_DEFAULT, "AX_ISP_IQ_SetAeParam");
-    if (!get || !set) {
-        printf("ae: no AE parameter calls; the sensor driver's speed stays\n");
-        return true;
-    }
-    static AX_ISP_IQ_AE_PARAM_T p;
-    memset(&p, 0, sizeof(p));
-    if (get(0, &p)) return false;
-    AX_ISP_IQ_AE_STATE_MACHINE_T *state = &p.tAeAlgAuto.tTimeSmoothParam.tStateMachineParam;
-    AX_ISP_IQ_AE_CONVERGE_SPEED_T *speed = &p.tAeAlgAuto.tTimeSmoothParam.tConvergeSpeedParam;
-    char lists[4][64];
-    ae_describe(lists[0], sizeof(lists[0]), "fast-over", speed->nFastOverKneeCnt,
-                speed->nFastOverStepFactorList, speed->nFastOverSkipList);
-    ae_describe(lists[1], sizeof(lists[1]), "fast-under", speed->nFastUnderKneeCnt,
-                speed->nFastUnderStepFactorList, speed->nFastUnderSkipList);
-    ae_describe(lists[2], sizeof(lists[2]), "slow-over", speed->nSlowOverKneeCnt,
-                speed->nSlowOverStepFactorList, speed->nSlowOverSkipList);
-    ae_describe(lists[3], sizeof(lists[3]), "slow-under", speed->nSlowUnderKneeCnt,
-                speed->nSlowUnderStepFactorList, speed->nSlowUnderSkipList);
-    printf("ae: driver defaults: setpoint %.1f, %s, %s, %s, %s\n", p.tAeAlgAuto.nSetPoint / 1024.0,
-           lists[0], lists[1], lists[2], lists[3]);
-    state->nToFastLumaThOver = 3072;
-    state->nToFastLumaThUnder = 614;
-    state->nToSlowLumaThOver = 1024;
-    state->nToSlowLumaThUnder = 307;
-    state->nToSlowFrameTh = 5;
-    state->nToConvergedFrameTh = 5;
-    ae_knees(&speed->nFastOverKneeCnt, speed->nFastOverLumaDiffList, speed->nFastOverStepFactorList,
-             speed->nFastOverSpeedDownFactorList, speed->nFastOverSkipList,
-             ae_fast_luma, ae_fast_over_step, ae_fast_over_down);
-    ae_knees(&speed->nFastUnderKneeCnt, speed->nFastUnderLumaDiffList, speed->nFastUnderStepFactorList,
-             speed->nFastUnderSpeedDownFactorList, speed->nFastUnderSkipList,
-             ae_fast_luma, ae_fast_under_step, ae_fast_under_down);
-    ae_knees(&speed->nSlowOverKneeCnt, speed->nSlowOverLumaDiffList, speed->nSlowOverStepFactorList,
-             speed->nSlowOverSpeedDownFactorList, speed->nSlowOverSkipList,
-             ae_slow_luma, ae_slow_step, ae_none);
-    ae_knees(&speed->nSlowUnderKneeCnt, speed->nSlowUnderLumaDiffList, speed->nSlowUnderStepFactorList,
-             speed->nSlowUnderSpeedDownFactorList, speed->nSlowUnderSkipList,
-             ae_slow_luma, ae_slow_step, ae_none);
-    const AX_S32 r = set(0, &p);
-    if (r) printf("ae: AX_ISP_IQ_SetAeParam=%08x; the sensor driver's speed stays\n", (unsigned)r);
-    else printf("ae: convergence speed set to AXERA's AX620A IPC values\n");
-    return true;
-}
-#endif
-
 /* SDK queries run independently of video encoding and gimbal control. */
 static void *exposure_poll(void *opaque)
 {
@@ -463,21 +370,7 @@ static void *exposure_poll(void *opaque)
     typedef AX_S32 (*param_fn)(AX_U8, AX_ISP_IQ_AE_PARAM_T *);
     status_fn query=(status_fn)dlsym(RTLD_DEFAULT,"AX_ISP_IQ_GetAeStatus");
     param_fn param=(param_fn)dlsym(RTLD_DEFAULT,"AX_ISP_IQ_GetAeParam");
-#if APCAM_AE_FAST_CONVERGENCE
-    /* Once AE answers, within its first five seconds; then the camera log gets
-     * exposure each second while it settles, and each minute after. */
-    unsigned ae_tries = 0;
-    bool ae_done = false;
-    const uint64_t started = mono_ms();
-    uint64_t next_report = started;
-#endif
     while (!stopped) {
-#if APCAM_AE_FAST_CONVERGENCE
-        if (!ae_done && !(ae_done = ae_speed()) && ++ae_tries == 25) {
-            printf("ae: AE parameters unreadable; the sensor driver's speed stays\n");
-            ae_done = true;
-        }
-#endif
         struct ca_exposure s=ca_exposure_empty(0,mono_ms()*1000);
         AX_ISP_IQ_AE_STATUS_T status= {};
         s.result=query ? query(0,&status) : -ENOTSUP;
@@ -496,15 +389,6 @@ static void *exposure_poll(void *opaque)
         int r=param ? param(0,&p) : -ENOTSUP;
         if (!r) { s.mode=p.nEnable ? CA_AE_AUTO : CA_AE_MANUAL; s.valid|=CA_AE_MODE; }
         if (!s.result) s.result=r;
-#if APCAM_AE_FAST_CONVERGENCE
-        const uint64_t now = mono_ms();
-        if ((s.valid & CA_AE_LUMA) && now >= next_report) {
-            printf("ae: %us luma %.1f target %.1f shutter %u us gain %.2f x %.2f x %.2f\n",
-                   (unsigned)((now - started) / 1000), s.luma, s.target, (unsigned)s.shutter_us,
-                   s.analog_gain, s.digital_gain, s.isp_gain);
-            next_report = now + (now - started < 20000 ? 1000 : 60000);
-        }
-#endif
         /* No vendor convergence/boundary flag in this SDK; do not invent one. */
         struct ca_z1_native_header h={CA_Z1_NATIVE_AE_MAGIC,sizeof(s),s.time_us,0,0};
         pthread_mutex_lock(&output_lock);

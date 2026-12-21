@@ -237,12 +237,6 @@
 #ifndef APCAM_GIMBAL_PITCH_MAX_INVERTED
 #define APCAM_GIMBAL_PITCH_MAX_INVERTED APCAM_GIMBAL_PITCH_MAX
 #endif
-/* 1: the native AX helper sets AXERA's auto-exposure convergence speed (from
- * its AX620A IPC demo) and logs exposure while it settles, for sensors run
- * without a tuning file, whose driver defaults settle slowly. */
-#ifndef APCAM_AE_FAST_CONVERGENCE
-#define APCAM_AE_FAST_CONVERGENCE 0
-#endif
 /* 1: CAMERA_INFORMATION and GIMBAL_DEVICE_INFORMATION report this build's
  * release tag (vMAJOR.MINOR.PATCH) as their firmware version, not 1. */
 #ifndef APCAM_MAVLINK_BUILD_VERSION

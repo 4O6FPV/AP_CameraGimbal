@@ -1,6 +1,6 @@
 /* Exercise the native helper without AX hardware: waits that a clock change
- * ends early, the cached tracking read, the Z2-Mini thermal encoder, the 4K
- * stream at half the sensor's frame rate, and AXERA's exposure speed. */
+ * ends early, the cached tracking read, the Z2-Mini thermal encoder, and the
+ * 4K stream at half the sensor's frame rate. */
 static char test_soc_path[64] = "/nonexistent";
 #define CA_Z1_SOC_TEMPERATURE_PATH test_soc_path
 #define main capture_main
@@ -167,32 +167,10 @@ static int start_receiving(uintptr_t channel, uintptr_t recv, uintptr_t, uintptr
     return 0;
 }
 
-/* Auto-exposure parameters: what the driver gives, and what was set. */
-static AX_ISP_IQ_AE_PARAM_T ae_param, ae_written;
-static unsigned ae_gets, ae_sets;
-static bool ae_unready;
-static AX_S32 ae_get(AX_U8 pipe, AX_ISP_IQ_AE_PARAM_T *param)
-{
-    assert(pipe == 0);
-    ae_gets++;
-    if (ae_unready) return -1;
-    *param = ae_param;
-    return 0;
-}
-static AX_S32 ae_set(AX_U8 pipe, AX_ISP_IQ_AE_PARAM_T *param)
-{
-    assert(pipe == 0);
-    ae_sets++;
-    ae_written = *param;
-    return 0;
-}
-
 void *test_dlsym(void *handle, const char *name) noexcept
 {
     (void)handle;
     if (!quality_calls && strstr(name, "JpegParam")) return NULL;
-    if (!strcmp(name, "AX_ISP_IQ_GetAeParam")) return reinterpret_cast<void *>(ae_get);
-    if (!strcmp(name, "AX_ISP_IQ_SetAeParam")) return reinterpret_cast<void *>(ae_set);
     static const struct { const char *name; void *function; } functions[] = {
         {"AX_VENC_CreateChn", reinterpret_cast<void *>(create_channel)},
         {"AX_VENC_GetJpegParam", reinterpret_cast<void *>(get_jpeg)},
@@ -653,46 +631,6 @@ static void test_photo_channels()
     quality_calls = true;
 }
 
-/* AXERA's convergence speed replaces the driver's; every other AE setting stays. */
-static void test_ae_speed()
-{
-    ae_param = {};
-    ae_param.nEnable = 1;
-    ae_param.tAeAlgAuto.nSetPoint = 50 << 10;
-    ae_param.tAeAlgAuto.nMaxShutter = 33333;
-    auto &speed = ae_param.tAeAlgAuto.tTimeSmoothParam.tConvergeSpeedParam;
-    speed.nFastOverKneeCnt = speed.nSlowUnderKneeCnt = 2;
-    speed.nFastOverStepFactorList[0] = speed.nFastOverStepFactorList[1] = 10;
-    speed.nFastOverSkipList[0] = speed.nFastOverSkipList[1] = 8;
-    speed.nFastOverStepFactorList[9] = 77; /* past the knees AXERA sets */
-    /* Not readable yet: tried again later. */
-    ae_unready = true;
-    assert(!ae_speed() && ae_gets == 1 && ae_sets == 0);
-    ae_unready = false;
-    assert(ae_speed() && ae_gets == 2 && ae_sets == 1);
-    const auto &state = ae_written.tAeAlgAuto.tTimeSmoothParam.tStateMachineParam;
-    const auto &set = ae_written.tAeAlgAuto.tTimeSmoothParam.tConvergeSpeedParam;
-    assert(state.nToFastLumaThOver == 3072 && state.nToFastLumaThUnder == 614 &&
-           state.nToSlowLumaThOver == 1024 && state.nToSlowLumaThUnder == 307 &&
-           state.nToSlowFrameTh == 5 && state.nToConvergedFrameTh == 5);
-    const AX_U32 fast_over[] = {51, 51, 154, 307, 410, 614, 819};
-    const AX_U32 fast_under[] = {32, 32, 32, 102, 410, 410, 410};
-    const AX_U32 slow[] = {20, 20, 20, 20, 20, 31, 154};
-    assert(set.nFastOverKneeCnt == 7 && set.nFastUnderKneeCnt == 7 &&
-           set.nSlowOverKneeCnt == 7 && set.nSlowUnderKneeCnt == 7);
-    for (unsigned i = 0; i < 7; i++) {
-        assert(set.nFastOverStepFactorList[i] == fast_over[i] && set.nFastOverSkipList[i] == 0);
-        assert(set.nFastUnderStepFactorList[i] == fast_under[i] && set.nFastUnderSkipList[i] == 0);
-        assert(set.nSlowOverStepFactorList[i] == slow[i] && set.nSlowUnderStepFactorList[i] == slow[i]);
-        assert(set.nSlowOverSpeedDownFactorList[i] == 0 && set.nSlowUnderSkipList[i] == 0);
-    }
-    assert(set.nFastOverLumaDiffList[6] == 262144 && set.nSlowOverLumaDiffList[0] == 5120);
-    assert(set.nFastOverSpeedDownFactorList[6] == 410 && set.nFastUnderSpeedDownFactorList[6] == 307);
-    assert(set.nFastOverStepFactorList[9] == 77);
-    assert(ae_written.nEnable == 1 && ae_written.tAeAlgAuto.nSetPoint == 50 << 10 &&
-           ae_written.tAeAlgAuto.nMaxShutter == 33333);
-}
-
 int main(void)
 {
     setbuf(stdout, NULL);
@@ -707,8 +645,7 @@ int main(void)
     test_photo_4k();
     test_photo_thermal();
     test_photo_channels();
-    test_ae_speed();
     puts("PASS Z2-Mini capture: clock-change waits, cached tracking read, thermal frames, encoder and frame spacing, "
-         "4K at 15 fps, 4K and thermal photos, AXERA exposure speed");
+         "4K at 15 fps, 4K and thermal photos");
     return 0;
 }
