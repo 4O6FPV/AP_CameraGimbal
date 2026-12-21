@@ -383,6 +383,12 @@ def main():
             attitude = request('/live/attitude.json')
             assert 'pitch_deg' in json.loads(attitude), attitude
             assert json.loads(attitude)['yaw_rate_dps'] is None
+            # The web UI asks camera-app over local MAVLink TCP: not logged.
+            app_log.flush()
+            assert 'connected from 127.0.0.1' not in (root/'app.log').read_text()
+            # These cameras take no photos: no capture button that always fails.
+            sensors = request('/sensors')
+            assert 'action=/sensors/capture' not in sensors and 'takes no photos yet' in sensors, sensors
             live = request('/live')
             token = re.search(r'data-csrf="([a-f0-9]+)"', live)[1]
             connection = http.client.HTTPConnection('127.0.0.1', webport, timeout=5)

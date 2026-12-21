@@ -521,6 +521,7 @@ enum string_id {
     S_SENSORS_RECORD_STOPPED,
     S_SENSORS_BROWSE_REC,
     S_SENSORS_SCOPE_NOTE,
+    S_SENSORS_VIDEO_ONLY,
     S_SENSORS_RECENT,
     S_SENSORS_NO_PHOTOS,
     S_SENSORS_BROWSE,
@@ -1356,6 +1357,7 @@ static constexpr Translations translations = [] {
     result[S_STATUS_UPGRADE_VERIFY_C11] = {" The launcher verifies the application bundle and restarts the web service.", " 启动器会校验应用程序包并重新启动网页服务。", " ランチャーがアプリケーションバンドルを検証し、Web サービスを再起動します。"};
     result[S_SENSORS_BROWSE_REC] = {"Browse recordings", "浏览录像", "録画を閲覧"};
     result[S_SENSORS_SCOPE_NOTE] = {"The ArduPilot camera app's <strong>Photo capture scope</strong> parameter controls which lenses are saved. New packages default to All lenses.", "ArduPilot 相机应用的<strong>拍照范围</strong>参数决定保存哪些镜头的图像。新版升级包默认为“全部镜头”。", "ArduPilot カメラアプリの<strong>静止画の撮影範囲</strong>パラメータで、どのレンズの画像を保存するかが決まります。新しいパッケージの既定値は「すべてのレンズ」です。"};
+    result[S_SENSORS_VIDEO_ONLY] = {"This camera app takes no photos yet; it records video. <strong>Automatic recording</strong> on <strong>Parameters</strong> records from start-up, and a MAVLink or XFRobot record command starts and stops recording.", "此相机应用暂不支持拍照，仅能录像。在<strong>参数</strong>页面开启<strong>自动录像</strong>即可在启动后录像，也可通过 MAVLink 或 XFRobot 录像指令开始和停止录像。", "このカメラアプリはまだ静止画を撮影できず、動画のみ録画します。<strong>パラメータ</strong>の<strong>自動録画</strong>で起動時から録画し、MAVLink または XFRobot の録画コマンドで録画を開始・停止できます。"};
     result[S_SENSORS_RECENT] = {"Recent photos", "最近的照片", "最近の写真"};
     result[S_SENSORS_NO_PHOTOS] = {"No JPEG photos were found beneath <code>%s</code>.", "在 <code>%s</code> 下未找到 JPEG 照片。", "<code>%s</code> 配下に JPEG 写真が見つかりませんでした。"};
     result[S_SENSORS_BROWSE] = {"Browse all captures", "浏览全部拍摄文件", "撮影ファイルをすべて表示"};

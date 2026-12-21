@@ -82,6 +82,9 @@
 struct mavlink_client {
     int fd;
     struct ca_mavlink_parser parser;
+    /* A client on this machine, such as the web UI asking for the gimbal
+     * attitude twice a second: its connections are not logged. */
+    bool local;
 };
 
 enum route_kind { ROUTE_TCP, ROUTE_UDP, ROUTE_UART, ROUTE_MCU, ROUTE_PROXY };
@@ -3388,7 +3391,8 @@ static void close_client(struct ca_mavlink_server *server, unsigned slot)
     close(server->clients[slot].fd);
     server->clients[slot].fd = -1;
     ca_mavlink_parser_init(&server->clients[slot].parser);
-    ca_log("MAVLink TCP client %u disconnected", slot + 1U);
+    if (!server->clients[slot].local)
+        ca_log("MAVLink TCP client %u disconnected", slot + 1U);
 }
 
 static int accept_clients(struct ca_mavlink_server *server)
@@ -3415,6 +3419,7 @@ static int accept_clients(struct ca_mavlink_server *server)
             continue;
         }
         server->clients[slot].fd = fd;
+        server->clients[slot].local = (ntohl(address.sin_addr.s_addr) >> 24) == 127U;
         set_send_buffer(fd);
         ca_mavlink_parser_init(&server->clients[slot].parser);
         ca_poll_event event = {
@@ -3427,8 +3432,9 @@ static int accept_clients(struct ca_mavlink_server *server)
         }
         char host[INET_ADDRSTRLEN] = "?";
         (void)inet_ntop(AF_INET, &address.sin_addr, host, sizeof(host));
-        ca_log("MAVLink TCP client %u connected from %s:%u", slot + 1U,
-               host, ntohs(address.sin_port));
+        if (!server->clients[slot].local)
+            ca_log("MAVLink TCP client %u connected from %s:%u", slot + 1U,
+                   host, ntohs(address.sin_port));
         struct route route = {.kind = ROUTE_TCP, .client = slot};
         send_heartbeat(server, &route, server->camera_component_id, 30U);
 #if APCAM_GIMBAL_OPTIONAL

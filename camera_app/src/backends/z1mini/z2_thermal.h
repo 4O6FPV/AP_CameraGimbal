@@ -35,7 +35,6 @@
 #define CA_Z2_THERMAL_FRAME_BYTES (CA_Z2_THERMAL_ROW_BYTES * (CA_Z2_THERMAL_HEIGHT + 1U))
 /* Status row words (little-endian 16-bit), as observed on the bench. */
 #define CA_Z2_THERMAL_STATUS_CENTRE 20U
-#define CA_Z2_THERMAL_STATUS_SECONDS 107U
 
 struct ca_z2_thermal_interface {
     int number;

@@ -72,7 +72,8 @@
  * Inverting the mount adds a 180-degree rotation to the normal correction. */
 #define APCAM_SENSOR_MIRROR_FLIP_UPRIGHT 3
 #define APCAM_SENSOR_MIRROR_FLIP_INVERTED 0
-/* The core's 4:3 picture scaled 2.5 times; the helper logs the core's rate. */
+/* The core's 4:3 picture scaled 2.5 times. The core sends 50 frames a second;
+ * the helper keeps every second one. */
 #define APCAM_THERMAL_FRAME_RATE 25
 #define APCAM_THERMAL_STREAM_WIDTH 640
 #define APCAM_THERMAL_STREAM_HEIGHT 480

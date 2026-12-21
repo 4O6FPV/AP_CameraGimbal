@@ -5489,7 +5489,12 @@ static char *render_sensors_page(const char *message, bool message_is_error,
 #if WEB_HAVE_THERMAL
     webroot.render(page, "sensors-values.html", {T(S_SENSORS_LIVE), T(S_SENSORS_LIDAR), T(S_LOADING), T(S_ENABLE), T(S_SENSORS_MIN), T(S_LOADING), T(S_SENSORS_MAX), T(S_LOADING), T(S_SENSORS_CPU), T(S_LOADING), T(S_SENSORS_UPDATING), T(S_SENSORS_LASER_NOTICE)});
 #endif
+#if APCAM_HAVE_PHOTO
     webroot.render(page, "sensors-capture.html", {T(S_SENSORS_SHUTTER), T(S_SENSORS_SHUTTER_TEXT), csrf_token, T(S_SENSORS_CAPTURE)});
+#else
+    /* No photos to take: say so, rather than offer a button that always fails. */
+    page.appendf("<section class=card><h2>%s</h2><p>%s</p>", T(S_SENSORS_SHUTTER), T(S_SENSORS_VIDEO_ONLY));
+#endif
 #if APCAM_TARGET == APCAM_TARGET_C11
     page.appendf("<form method=post><input type=hidden name=csrf value=\"%s\">"
                  "<button formaction=/sensors/record/start>%s</button> "
@@ -5498,7 +5503,7 @@ static char *render_sensors_page(const char *message, bool message_is_error,
                  csrf_token, T(S_SENSORS_RECORD_START), T(S_SENSORS_RECORD_STOP),
                  MEDIA_ROOT, T(S_SENSORS_BROWSE_REC));
 #endif
-#if APCAM_HAVE_THERMAL_VIDEO
+#if APCAM_HAVE_THERMAL_VIDEO && APCAM_HAVE_PHOTO
     page.appendf("<p class=muted>%s</p>", T(S_SENSORS_SCOPE_NOTE));
 #endif
     page.appendf("</section></div><section class=card><h2>%s</h2>", T(S_SENSORS_RECENT));

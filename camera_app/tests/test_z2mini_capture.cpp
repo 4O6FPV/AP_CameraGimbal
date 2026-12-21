@@ -178,7 +178,7 @@ static void make_frame(uint8_t *frame)
     uint8_t *status = frame + CA_Z2_THERMAL_HEIGHT * CA_Z2_THERMAL_ROW_BYTES;
     status[0] = 0xaa;
     status[1] = 0x55;
-    status[2 * CA_Z2_THERMAL_STATUS_SECONDS] = 42;
+    status[2 * CA_Z2_THERMAL_STATUS_CENTRE] = 42;
 }
 
 static void test_frames_and_pictures()
@@ -187,7 +187,7 @@ static void test_frames_and_pictures()
     make_frame(frame);
     assert(ca_z2_thermal_frame_valid(frame, sizeof(frame)));
     assert(!ca_z2_thermal_frame_valid(frame, sizeof(frame) - 512));
-    assert(ca_z2_thermal_status_word(frame, CA_Z2_THERMAL_STATUS_SECONDS) == 42);
+    assert(ca_z2_thermal_status_word(frame, CA_Z2_THERMAL_STATUS_CENTRE) == 42);
     assert(ca_z2_thermal_raw(frame, 10, 5) == 8010 && ca_z2_thermal_pixel(frame, 10, 5) == 10);
     frame[CA_Z2_THERMAL_HEIGHT * CA_Z2_THERMAL_ROW_BYTES] = 0;
     assert(!ca_z2_thermal_frame_valid(frame, sizeof(frame)));
@@ -259,6 +259,40 @@ static void test_thermal_encode()
     fclose(t.out);
 }
 
+/* Kept frames per second for a core at rate_hz, read with up to jitter_us of
+ * timing noise, and the shortest and longest spacing between them. */
+static unsigned kept_per_second(double rate_hz, unsigned jitter_us, uint64_t *shortest, uint64_t *longest)
+{
+    uint64_t kept_us = 0, last = 0;
+    unsigned kept = 0;
+    *shortest = UINT64_MAX;
+    *longest = 0;
+    for (unsigned i = 0; i < 10 * rate_hz; i++) {
+        const uint64_t now = 1000000 + (uint64_t)(i * 1e6 / rate_hz) + (i % 3) * jitter_us / 2;
+        if (!thermal_keep(&kept_us, now)) continue;
+        if (kept++) {
+            *shortest = now - last < *shortest ? now - last : *shortest;
+            *longest = now - last > *longest ? now - last : *longest;
+        }
+        last = now;
+    }
+    return (kept + 5) / 10;
+}
+
+static void test_thermal_spacing()
+{
+    uint64_t shortest, longest;
+    /* The Z2-Mini's 50 Hz core: every second frame, 40 ms apart, also with read jitter. */
+    for (unsigned jitter : {0U, 4000U}) {
+        assert(kept_per_second(50, jitter, &shortest, &longest) == 25);
+        assert(shortest >= 36000 && longest <= 44000);
+    }
+    /* Slower cores keep every frame; a 60 Hz one is halved. */
+    assert(kept_per_second(25, 0, &shortest, &longest) == 25);
+    assert(kept_per_second(30, 2000, &shortest, &longest) == 30);
+    assert(kept_per_second(60, 0, &shortest, &longest) == 30);
+}
+
 int main(void)
 {
     setbuf(stdout, NULL);
@@ -266,6 +300,7 @@ int main(void)
     test_luma();
     test_frames_and_pictures();
     test_thermal_encode();
-    puts("PASS Z2-Mini capture: clock-change waits, cached tracking read, thermal frames and encoder");
+    test_thermal_spacing();
+    puts("PASS Z2-Mini capture: clock-change waits, cached tracking read, thermal frames, encoder and frame spacing");
     return 0;
 }

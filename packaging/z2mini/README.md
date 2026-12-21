@@ -14,11 +14,13 @@ Install, check and recover the camera with the numbered steps in
   video, 1080p or 4K recording and thermal video pass the Z1-Mini software
   tests for this target.
 - On one Z2-Mini (XFRobot's standard `z2mini.gcu` build), installation, live
-  video, gimbal control, inverted mounting and a power cycle work. Recording,
-  a flight controller link and the thermal video are not yet verified there.
+  video, gimbal control, inverted mounting, a power cycle, thermal video and
+  1080p recording to a microSD card without a partition table work. 4K
+  recording and a flight controller link are not yet verified there.
 - Thermal video is `/video2` (and the Live page's second stream): the capture
   helper reads the core over USB, scales the core's own 8-bit picture (white
-  hot) to 640x480 and encodes it at the core's rate, expected 25 fps. There are
+  hot) to 640x480 and encodes every second of the core's 50 frames a second,
+  an even 25 fps. There are
   no palettes, raw data or temperatures: the core reports no calibration, and
   XFRobot's software has none either. The frame layout is described in
   `camera_app/src/backends/z1mini/z2_thermal.h`.

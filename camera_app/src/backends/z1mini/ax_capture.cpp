@@ -491,6 +491,11 @@ failed:
  * being filled. */
 #define THERMAL_BLOCKS 6U
 #define THERMAL_BUFFERS 3
+/* The Z2-Mini's core sends 50 frames a second. Encoding the newest frame each
+ * time kept about 33 of them, unevenly 20 or 40 ms apart. Frames kept at least
+ * 30 ms apart give an even 25 fps from a 50 Hz core, and every frame of a core
+ * at 33 Hz or less. */
+#define THERMAL_MIN_SPACING_US 30000U
 
 struct thermal_worker {
     FILE *out;
@@ -506,8 +511,8 @@ struct thermal_worker {
     int writing, ready, encoding;
     uint64_t ready_us;
     bool reader_done, reader_stop;
-    unsigned received, skipped, encoded, failures, failed;
-    unsigned seconds;
+    uint64_t kept_us;
+    unsigned received, kept, skipped, encoded, failures, failed;
 };
 static struct thermal_worker thermal;
 
@@ -516,6 +521,14 @@ static uint64_t mono_us(void)
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1000000ULL + t.tv_nsec / 1000;
+}
+
+/* Whether a frame read at now_us is passed on (see THERMAL_MIN_SPACING_US). */
+static bool thermal_keep(uint64_t *kept_us, uint64_t now_us)
+{
+    if (*kept_us && now_us - *kept_us < THERMAL_MIN_SPACING_US) return false;
+    *kept_us = now_us;
+    return true;
 }
 
 /* Find and claim the core. Quiet while it stays missing. */
@@ -609,16 +622,22 @@ static void *thermal_read(void *opaque)
         }
         pthread_mutex_lock(&t->lock);
         const bool valid = ca_z2_thermal_frame_valid(t->buffers[t->writing], (size_t)n);
+        const uint64_t now = mono_us();
         if (!valid || first) {
             t->skipped++;
             if (valid) first = false;  /* the first frame after opening can be corrupt */
         } else {
             t->received++;
-            t->ready = t->writing;
-            t->ready_us = mono_us();
-            for (int i = 0; i < THERMAL_BUFFERS; i++)
-                if (i != t->ready && i != t->encoding) { t->writing = i; break; }
-            pthread_cond_signal(&t->changed);
+            /* A frame too soon after the last kept one is dropped: the next
+             * frame is read into the same buffer. */
+            if (thermal_keep(&t->kept_us, now)) {
+                t->kept++;
+                t->ready = t->writing;
+                t->ready_us = now;
+                for (int i = 0; i < THERMAL_BUFFERS; i++)
+                    if (i != t->ready && i != t->encoding) { t->writing = i; break; }
+                pthread_cond_signal(&t->changed);
+            }
         }
         pthread_mutex_unlock(&t->lock);
     }
@@ -733,6 +752,7 @@ static void *thermal_run(void *opaque)
         pthread_mutex_lock(&t->lock);
         t->writing = 0;
         t->ready = t->encoding = -1;
+        t->kept_us = 0;
         t->reader_done = t->reader_stop = false;
         pthread_mutex_unlock(&t->lock);
         pthread_t reader;
@@ -759,18 +779,17 @@ static void *thermal_run(void *opaque)
             const uint64_t pts = t->ready_us;
             pthread_mutex_unlock(&t->lock);
             const uint8_t *frame = t->buffers[t->encoding];
-            t->seconds = ca_z2_thermal_status_word(frame, CA_Z2_THERMAL_STATUS_SECONDS);
             thermal_encode(t, frame, pts, ++sequence, nv12, scratch);
             pthread_mutex_lock(&t->lock);
             t->encoding = -1;
             pthread_mutex_unlock(&t->lock);
             if (mono_ms() >= report_at) {
                 pthread_mutex_lock(&t->lock);
-                const unsigned received = t->received, skipped = t->skipped;
+                const unsigned received = t->received, kept = t->kept, skipped = t->skipped;
                 pthread_mutex_unlock(&t->lock);
-                printf("thermal: received=%u skipped=%u encoded=%u failed=%u fps=%.1f core_s=%u\n",
-                       received, skipped, t->encoded, t->failed,
-                       (t->encoded - reported_encoded) / 5.0, t->seconds);
+                printf("thermal: received=%u kept=%u skipped=%u encoded=%u failed=%u fps=%.1f\n",
+                       received, kept, skipped, t->encoded, t->failed,
+                       (t->encoded - reported_encoded) / 5.0);
                 reported_encoded = t->encoded;
                 report_at += 5000;
             }

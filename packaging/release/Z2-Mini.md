@@ -6,9 +6,9 @@ Firmware: **{filename}**. Source revision: `{revision}`.
 This is the Z1-Mini application built for the Z2-Mini: **1080p live video**
 and separate **1080p or 4K recording** from the RGB camera, and **thermal
 video** on `/video2` (black and white, no temperatures). The overlay keeps
-XFRobot's kernel, root filesystem, AX libraries and calibration. Recording, a
-flight controller link and the thermal video are not yet verified on Z2-Mini
-hardware: complete the checks in step 4 before flying.
+XFRobot's kernel, root filesystem, AX libraries and calibration. Thermal video
+and 1080p recording are verified on Z2-Mini hardware; 4K recording and a flight
+controller link are not yet: complete the checks in step 4 before flying.
 
 ## Before you start
 
