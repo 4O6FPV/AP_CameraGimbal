@@ -93,22 +93,25 @@ After two minutes open `http://192.168.144.108/` and log in as
    way the camera looks straight down.
 4. With a microSD card in, recordings at 1080p and at 4K, 15 fps (**Parameters**), play,
    **Capture photo** on **Photos** saves a 4K JPEG and a thermal JPEG, and
-   **Start recording** and **Stop recording** there record a video. After
-   a photo, **Live** keeps playing and the gimbal keeps moving.
-   After a power cycle, **Live** is no longer washed out within a few
-   seconds, and `/tmp/camera-app.log` shows `ae: convergence speed set`.
-5. Inverted mounting (**Parameters**, then restart the camera app) gives
+   **Start recording** there turns red, reads **Stop recording** and counts
+   the time, which **Live** shows too, on the picture. After a photo,
+   **Live** keeps playing and the gimbal keeps moving.
+5. On **Live**, with **Enable manual gimbal control** ticked, the **Zoom**
+   slider zooms the RGB picture up to 8x and back, as does a ground
+   station's zoom (`MAV_CMD_SET_CAMERA_ZOOM`); a 4K photo taken while zoomed
+   shows the whole picture.
+6. Inverted mounting (**Parameters**, then restart the camera app) gives
    upright video and correct pan and tilt.
-6. A flight controller moves the gimbal, connected by Ethernet (MAVLink on
+7. A flight controller moves the gimbal, connected by Ethernet (MAVLink on
    port 16001, as in `camera_app/README.md`) or by UART2 (MAVLink 2 at 115200:
    `SERIALx_PROTOCOL` 2, `SERIALx_BAUD` 115), with `MNT1_TYPE` 6 and
    `CAM1_TYPE` 6.
-7. The pod has no fan inside: 4K recording needs airflow, as in flight, from
+8. The pod has no fan inside: 4K recording needs airflow, as in flight, from
    a fan on the bench, or XFRobot's cooling kit (sold separately, with its own
    10-26.4 V supply). With airflow, after 15 minutes of 4K recording the SoC
    temperature on **Status** stays below 75 °C. Video stops at 80 °C and
    restarts by itself below 65 °C, while gimbal control and MAVLink carry on.
-8. After a power cycle the camera answers at the same address with the same
+9. After a power cycle the camera answers at the same address with the same
    settings.
 
 ## Updates

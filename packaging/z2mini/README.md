@@ -29,28 +29,41 @@ Install, check and recover the camera with the numbered steps in
   XFRobot's protocol. The capture helper encodes them with the SoC's hardware
   JPEG encoder only when one is asked for. On one Z2-Mini a capture from
   Mission Planner, through the flight controller, saved both JPEGs.
-- Exposure: the camera has no IMX415 tuning file. The AXERA configuration
-  on it names `/opt/etc/imx415_sdr_3840x2160.bin`, which is not there, and
-  the `.pro` files in `/opt/etc` are AI noise-reduction models. So
-  auto-exposure runs on the sensor driver's own parameters, and in one
-  recording took about 35 seconds to settle from an overexposed, grainy
-  start. The capture helper sets the faster convergence of AXERA's AX620A
-  IPC demo (the AE state machine and its four knee lists) with
-  `AX_ISP_IQ_SetAeParam`.
-- The camera's ISP libraries are a 2023 build, newer than the public AX620A
-  headers (V0.31). Writing that speed at the headers' offset (build 0080ef)
-  stopped the capture helper within a second, at each of four starts, and
-  the values read there fit a block that lies further on. So the helper
-  reads the AE parameter block into a 64 KiB buffer, twice, with different
-  fill bytes: the block's size is how far the library wrote, and the two
-  reads must agree. It changes only the speed block at the block's end (its
-  place in the headers) when exactly one well-formed block is there and
-  none other within 32 bytes (`camera_app/src/backends/z1mini/ae_speed.h`);
-  otherwise the driver's speed stays. If a helper stops within 3 s of
-  setting it, the later helpers of that boot leave it. The helper saves the
-  library's AE blocks to `/tmp/z2mini-ae.log`, and logs the live picture's
-  brightness each second for its first minute (`luma:` lines in
-  `/tmp/camera-app.log`).
+- Digital zoom to 8x on the live 1080p stream (`/video1` and the Live page),
+  from the Live page's **Zoom** slider (with manual control enabled), MAVLink
+  (`MAV_CMD_SET_CAMERA_ZOOM`: range, step and continuous; the `CAM_ZOOM`
+  camera parameter) or a ground station's zoom buttons. The capture helper
+  scales the middle of each 4K frame to 1080p with the AX620A's IVPS engine
+  (`AX_IVPS_CropResize`), so up to 2x it loses no detail; at 8x it is 480 x
+  270 sensor pixels. 1080p recordings record what Live shows; 4K recordings
+  and photos always keep the whole picture (their EXIF says zoom 1). The
+  stream's field of view in MAVLink and in the video telemetry follows the
+  zoom. If the engine fails, zoom turns off and the live stream goes on with
+  the whole picture; if the helper ends while zoomed, zoom stays off until
+  camera-app restarts. Not yet tried on a camera.
+- The record button on the Photos and Live pages is red while the camera
+  records, whoever started it (the page, MAVLink, XFRobot's protocol or
+  automatic recording), with the recording's time, and the Live page shows a
+  REC badge on the picture.
+- The picture starts washed out and grainy and takes about 35 seconds to
+  settle after the capture helper starts. The camera has no IMX415 tuning
+  file (the AXERA configuration on it names
+  `/opt/etc/imx415_sdr_3840x2160.bin`, which is not there, and the `.pro`
+  files in `/opt/etc` are AI noise-reduction models), and its ISP libraries
+  are a 2023 build, newer than the public AX620A headers (V0.31). The camera's
+  own trace showed that auto-exposure is not the cause: shutter and gain
+  settle within a second and stay, while the picture's mean brightness falls
+  from about 210 to about 120 over the next half minute. So a stage after AE
+  adapts slowly. Earlier builds set a faster AE convergence: writing it at the
+  headers' offset (0080ef) stopped the capture helper, and the guarded write
+  of 314ad7 never applied (two reads of the AE block differ in bytes the
+  library does not write). That write is gone. The helper now records the
+  first minute, read only, in `/tmp/z2mini-isp.log`: the ISP library's
+  version and AE block, the AE and AWB status each second, and at 2 s and
+  45 s the parameter blocks of the stages after AE that could brighten the
+  picture (BLC, RLTM, dehaze, gamma, NPU, YC processing, white balance), with
+  what changed between. The live picture's brightness is logged each second
+  for the first minute (`luma:` lines in `/tmp/camera-app.log`).
 - The **Photos** page takes photos and starts and stops recording through
   camera-app's local control channel, as on the C11 and C13. Its MAVLink
   answers wait for a flight controller's heartbeat (`system_id = 0`), and a

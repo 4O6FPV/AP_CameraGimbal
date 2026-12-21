@@ -407,8 +407,14 @@ void ca_backend_close(struct ca_backend *b)
     free(b);
 }
 
+/* Digital zoom is the media's (the capture helper's) on cameras that have it. */
 int ca_backend_set_zoom(struct ca_backend *backend, float ratio)
-{ (void)backend; (void)ratio; errno = ENOTSUP; return -1; }
+{
+#if APCAM_HAVE_ZOOM
+    if (backend && backend->config.zoom_set) return backend->config.zoom_set(backend->config.zoom_opaque, ratio);
+#endif
+    (void)backend; (void)ratio; errno = ENOTSUP; return -1;
+}
 int ca_backend_set_zoom_rate(struct ca_backend *backend, float rate)
 { (void)backend; (void)rate; errno = ENOTSUP; return -1; }
 

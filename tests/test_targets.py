@@ -80,10 +80,10 @@ with tempfile.TemporaryDirectory(prefix='apcam-target-test-') as temp:
                     recovered = transform(target, channel, inverted, converted, rates=rates, inverse=True)
                     assert list(vector) == recovered
 z1, z2 = TARGETS['z1mini'], TARGETS['z2mini']
-# The Z2-Mini takes photos, from its native capture helper, and tilts over
-# XFRobot's own range.
+# The Z2-Mini takes photos, from its native capture helper, zooms its live
+# stream digitally, and tilts over XFRobot's own range.
 z2_only = {'name', 'product_name', 'model_name', 'target_id', 'gimbal_yaw_min', 'gimbal_yaw_max',
-           'have_photo', 'gimbal_pitch_min', 'gimbal_pitch_max'}
+           'have_photo', 'have_zoom', 'gimbal_pitch_min', 'gimbal_pitch_max'}
 # The Z2-Mini adds its thermal core: video only, as lens 2 on /video2.
 z2_thermal = {'num_lenses', 'stream2_lens_mask', 'thermal_frame_rate', 'thermal_stream_width',
               'thermal_stream_height'}
@@ -91,11 +91,11 @@ z2_thermal = {'num_lenses', 'stream2_lens_mask', 'thermal_frame_rate', 'thermal_
 # records 4K at half the frame rate and bit rate, to run cooler.
 # Mounted upside down, it mirrors that range; ArduPilot is told its version,
 # and Mission Planner's repeated requests are not echoed through the autopilot.
-# Video stops at XFRobot's 80 C, and its auto exposure is set to settle faster.
+# Video stops at XFRobot's 80 C, and the capture helper traces the ISP's first minute.
 z2_added = {'have_thermal_palette', 'have_thermal_video', 'stream2_thermal', 'have_xfrobot_uart2',
             'recording_4k_frame_rate', 'recording_4k_bitrate_kbps', 'gimbal_pitch_min_inverted',
             'gimbal_pitch_max_inverted', 'mavlink_build_version', 'mavlink_quiet_repeats',
-            'soc_stop_mc', 'soc_start_max_mc', 'soc_resume_mc', 'ae_fast_convergence'} | {
+            'soc_stop_mc', 'soc_start_max_mc', 'soc_resume_mc', 'isp_startup_trace'} | {
     'lens2_' + key for key in ('fov_h', 'height', 'name', 'optical_zoom_max', 'type', 'width')}
 assert set(z1) <= set(z2) and set(z2) - set(z1) == z2_added, set(z2) ^ set(z1)
 assert {key for key in z1 if z1[key] != z2[key]} == z2_only | z2_thermal, {key for key in z1 if z1[key] != z2[key]}
@@ -107,10 +107,12 @@ assert (z2['lens2_width'], z2['lens2_height'], z2['thermal_stream_width'], z2['t
         z2['thermal_frame_rate']) == (256, 192, 640, 480, 25)
 assert (z2['frame_rate'], z2['recording_4k_frame_rate'], z2['recording_4k_bitrate_kbps']) == (30, 15, 12000)
 assert (z1['have_photo'], z2['have_photo']) == (0, 1)
+# Digital zoom to 8x, without a zoom lens.
+assert (z1['have_zoom'], z2['have_zoom'], z2['zoom_max'], z2['have_optical_zoom']) == (0, 1, 8.0, 0)
 assert (z2['gimbal_pitch_min'], z2['gimbal_pitch_max'], z2['gimbal_pitch_min_inverted'],
         z2['gimbal_pitch_max_inverted']) == (-110, 100, -100, 110)
 assert (z2['mavlink_build_version'], z2['mavlink_quiet_repeats']) == (1, 1)
-assert (z2['soc_stop_mc'], z2['soc_start_max_mc'], z2['soc_resume_mc'], z2['ae_fast_convergence']) == \
+assert (z2['soc_stop_mc'], z2['soc_start_max_mc'], z2['soc_resume_mc'], z2['isp_startup_trace']) == \
     (80000, 75000, 65000, 1)
 print('PASS target compiler exports, profile defaults, orthogonal mappings and known calibration vectors')
 

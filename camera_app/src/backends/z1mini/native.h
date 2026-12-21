@@ -83,6 +83,54 @@ static inline const char *ca_z1_photo_failure(int error)
  * (0 while none runs), and a request waiting to be sent, sequence << 2 | lenses
  * (0 for none). */
 struct ca_z1_photo_control { atomic_uint supported, request; };
+/* Digital zoom (APCAM_HAVE_ZOOM). The parent asks for a zoom in tenths
+ * (CA_Z1_ZOOM_NONE, 10, for the whole picture) with a ca_z1_zoom_request, which
+ * has CA_Z1_NATIVE_ZOOM_KIND in place of an overlay request's version byte.
+ * Only the live 1080p stream, stream 0, is zoomed: the helper scales the middle
+ * of each 4K frame to it. The 4K stream and photos keep the whole picture.
+ * A helper that can zoom says so before any frames: a zoom header with no data,
+ * pts CA_Z1_NATIVE_ZOOM_READY and its largest zoom in key (0 for none). Then,
+ * before the first stream 0 frame at another zoom, and to answer each request,
+ * a zoom header: stream the zoom of the frames that follow, pts the sequence of
+ * the request it answers (0 for none), and key 0, or an error number when zoom
+ * failed and is off for the rest of the helper's life (stream is then 10). */
+struct ca_z1_zoom_request {
+    uint32_t sequence;
+    uint8_t tenths;
+    uint8_t kind;
+    uint8_t reserved[2];
+};
+APC_STATIC_ASSERT(sizeof(struct ca_z1_zoom_request) == sizeof(struct ca_z1_overlay_request),
+                  "zoom request ABI");
+#define CA_Z1_NATIVE_ZOOM_KIND 0x5bU
+#define CA_Z1_NATIVE_ZOOM_MAGIC UINT32_C(0x314d4f5a)
+#define CA_Z1_NATIVE_ZOOM_READY (UINT64_MAX - 1U)
+#define CA_Z1_ZOOM_NONE 10U
+/* Between the backend and the receiver, in tenths: the running helper's largest
+ * zoom (0 while none runs, or after zoom failed), the zoom wanted, and the zoom
+ * of the live frames now arriving. */
+struct ca_z1_zoom_control { atomic_uint supported, desired, applied; };
+/* The middle of a width x height picture shown at tenths / 10 magnification:
+ * a whole number of 16 pixels across from a multiple of 16, and an even number
+ * of rows from an even row, as the IVPS engine takes NV12 crops; the aspect
+ * ratio is kept to within a row. A magnification of 1 is the whole picture. */
+struct ca_z1_crop { unsigned x, y, width, height; };
+static inline struct ca_z1_crop ca_z1_zoom_crop(unsigned width, unsigned height, unsigned tenths)
+{
+    struct ca_z1_crop crop = {0, 0, width & ~15U, height & ~1U};
+    if (tenths <= CA_Z1_ZOOM_NONE || width < 32U || height < 4U) return crop;
+    unsigned w = (unsigned)(((uint64_t)width * 10U + tenths * 8U) / (tenths * 16U)) * 16U;
+    if (w < 16U) w = 16U;
+    if (w > crop.width) w = crop.width;
+    unsigned h = (unsigned)(((uint64_t)w * height + width) / (2U * (uint64_t)width)) * 2U;
+    if (h < 2U) h = 2U;
+    if (h > crop.height) h = crop.height;
+    crop.x = ((width - w) / 2U) & ~15U;
+    crop.y = ((height - h) / 2U) & ~1U;
+    crop.width = w;
+    crop.height = h;
+    return crop;
+}
 /* A reply: the JPEG and its frame's PTS, or no data and an error number. */
 typedef void (*ca_z1_native_photo_fn)(void *, uint32_t sequence, unsigned lens, const uint8_t *jpeg,
                                       size_t size, uint64_t pts_or_error);
@@ -95,5 +143,6 @@ int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
                          struct ca_z1_overlay_control *overlay, bool inverted,
                          ca_z1_native_tracking_fn tracking=nullptr,
                          struct ca_z1_photo_control *photo=nullptr,
-                         ca_z1_native_photo_fn photo_reply=nullptr);
+                         ca_z1_native_photo_fn photo_reply=nullptr,
+                         struct ca_z1_zoom_control *zoom=nullptr);
 #endif

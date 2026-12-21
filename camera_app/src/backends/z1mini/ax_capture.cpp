@@ -14,12 +14,12 @@
 #include "ax_vin_api.h"
 #include "ax_isp_3a_api.h"
 #include "ax_sys_api.h"
+#if APCAM_HAVE_ZOOM
+#include "ax_ivps_api.h"
+#endif
 #include <errno.h>
 #include "native.h"
-#if APCAM_AE_FAST_CONVERGENCE
-#include "ae_speed.h"
-#include <stddef.h>
-#endif
+
 #if APCAM_TARGET == APCAM_TARGET_Z2_MINI
 #include "z2_thermal.h"
 #include <linux/usbdevice_fs.h>
@@ -379,216 +379,192 @@ static union {
     uint8_t bytes[AE_BLOCK_CAPACITY];
 } ae_status_block;
 
-#if APCAM_AE_FAST_CONVERGENCE
-static_assert(sizeof(AX_ISP_IQ_AE_PARAM_T) == z2_ae::HEADER_BLOCK, "the public AE parameter block");
-static_assert(offsetof(AX_ISP_IQ_AE_PARAM_T, tAeAlgAuto.tTimeSmoothParam) == z2_ae::HEADER_SPEED,
-              "the public speed block's place");
-static_assert(sizeof(AX_ISP_IQ_AE_TIME_SMOOTH_PARAM_T) == sizeof(z2_ae::Speed), "the speed block");
-#ifndef Z2_AE_LOG_PATH
-#define Z2_AE_LOG_PATH "/tmp/z2mini-ae.log"
+#if APCAM_ISP_STARTUP_TRACE
+/* The first minute of the picture, for the washed-out start, in
+ * ISP_TRACE_PATH (/tmp starts empty each boot). Read only: nothing is set.
+ * Exposure and gain settle within a second; the picture still darkens for half
+ * a minute after, so a stage after AE adapts. Recorded: the ISP library's
+ * version and AE blocks once AE answers; the AE and AWB status once a second
+ * for a minute; and at ISP_EARLY_MS and ISP_LATE_MS the parameters of the
+ * stages after AE that could brighten the picture, with what changed between. */
+#ifndef ISP_TRACE_PATH
+#define ISP_TRACE_PATH "/tmp/z2mini-isp.log"
 #endif
-/* "trying" while a helper sets the speed, "ok" once it has run 3 s after,
- * "unchanged" if the library refused it. /tmp starts empty each boot. */
-#ifndef Z2_AE_STATE_PATH
-#define Z2_AE_STATE_PATH "/tmp/z2mini-ae.state"
-#endif
-#define AE_SURVIVED_MS 3000U
-/* Two reads into buffers filled with different bytes, and the block written. */
-static uint8_t ae_first[AE_BLOCK_CAPACITY] __attribute__((aligned(8)));
-static uint8_t ae_second[AE_BLOCK_CAPACITY] __attribute__((aligned(8)));
-static uint8_t ae_changed[AE_BLOCK_CAPACITY] __attribute__((aligned(8)));
-static uint64_t ae_set_ms, ae_trace_start_ms, ae_trace_next_ms;
-/* Reads that disagree are taken again, this many times in all. */
-#define AE_READ_ATTEMPTS 5U
-static unsigned ae_disagreements;
-/* Where the speed was set, and what, for the check 3 s later. */
-static long ae_offset = -1;
-static z2_ae::Speed ae_written;
-typedef AX_S32 (*ae_query_fn)(AX_U8, void *);
+#define ISP_EARLY_MS 2000U
+#define ISP_LATE_MS 45000U
+#define ISP_TRACE_MS 60000U
+/* Room for any of these blocks of any library version: the public headers'
+ * largest, the RLTM parameters, is about 72 KB. A block reaching the end is
+ * not used. */
+#define ISP_BLOCK_CAPACITY (1024U * 1024U)
+#define ISP_DUMP_BYTES 4096U
+#define ISP_CHANGES_SHOWN 24U
+static uint8_t isp_first[ISP_BLOCK_CAPACITY] __attribute__((aligned(8)));
+static uint8_t isp_second[ISP_BLOCK_CAPACITY] __attribute__((aligned(8)));
+typedef AX_S32 (*isp_query_fn)(AX_U8, void *);
+/* The early snapshot of each block: its bytes, and which of them the library
+ * wrote (both reads agree). */
+struct isp_block {
+    const char *query;
+    uint8_t *bytes, *written;
+    size_t size;
+};
+static struct isp_block isp_blocks[] = {
+    {"AX_ISP_IQ_GetBlcParam", NULL, NULL, 0},    {"AX_ISP_IQ_GetRltmParam", NULL, NULL, 0},
+    {"AX_ISP_IQ_GetDehazeParam", NULL, NULL, 0}, {"AX_ISP_IQ_GetGammaParam", NULL, NULL, 0},
+    {"AX_ISP_IQ_GetNpuParam", NULL, NULL, 0},    {"AX_ISP_IQ_GetYcprocParam", NULL, NULL, 0},
+    {"AX_ISP_IQ_GetWbGainParam", NULL, NULL, 0}, {"AX_ISP_IQ_GetAwbParam", NULL, NULL, 0},
+};
+static uint64_t isp_start_ms, isp_next_ms;
+static unsigned isp_snapshots;
 
-/* One query twice, into buffers filled with 0xa5 and with 0x5a: its block
- * ends where neither buffer still holds its fill. */
-static int ae_read_twice(ae_query_fn query, size_t *size)
+/* A query twice, into buffers filled with 0xa5 and with 0x5a: the block ends
+ * where neither still holds its fill. 0 if the query fails or is missing, or
+ * the block reaches the end of the buffers. */
+static size_t isp_read(const char *name, int *result)
 {
-    memset(ae_first, 0xa5, sizeof(ae_first));
-    memset(ae_second, 0x5a, sizeof(ae_second));
-    int r = query(0, ae_first);
-    if (!r) r = query(0, ae_second);
-    *size = r ? 0 : z2_ae::written(ae_first, ae_second, AE_BLOCK_CAPACITY, 0xa5, 0x5a);
-    return r;
+    const auto query = reinterpret_cast<isp_query_fn>(dlsym(RTLD_DEFAULT, name));
+    *result = -ENOTSUP;
+    if (!query) return 0;
+    memset(isp_first, 0xa5, sizeof(isp_first));
+    memset(isp_second, 0x5a, sizeof(isp_second));
+    *result = query(0, isp_first);
+    if (!*result) *result = query(0, isp_second);
+    if (*result) return 0;
+    size_t size = ISP_BLOCK_CAPACITY;
+    while (size && isp_first[size - 1] == 0xa5 && isp_second[size - 1] == 0x5a) size--;
+    return size < ISP_BLOCK_CAPACITY ? size : 0;
 }
-static void ae_dump(FILE *f, const char *title, const uint8_t *block, size_t size)
+/* Bytes as little-endian words, a row of 32 per line; '..' for bytes the
+ * library left unwritten. */
+static void isp_dump(FILE *f, const uint8_t *bytes, const uint8_t *written, size_t from, size_t to)
 {
-    fprintf(f, "%s: %zu bytes, offset: little-endian words\n", title, size);
-    for (size_t offset = 0; offset < size; offset += 32) {
-        fprintf(f, "%05zx:", offset);
-        for (size_t at = offset; at < offset + 32 && at < size; at += 4) {
-            uint32_t word = 0;
-            memcpy(&word, block + at, size - at < 4 ? size - at : 4);
-            fprintf(f, " %08x", (unsigned)word);
+    for (size_t row = from & ~(size_t)31; row < to; row += 32) {
+        fprintf(f, "  %05zx:", row);
+        for (size_t at = row; at < row + 32 && at < to; at += 4) {
+            fputc(' ', f);
+            for (size_t i = at + 4; i-- > at;)
+                if (i >= to) fputs("  ", f);
+                else if (written && !written[i]) fputs("..", f);
+                else fprintf(f, "%02x", bytes[i]);
         }
         fputc('\n', f);
     }
 }
-static const char *ae_state(char *text, size_t size)
+static uint32_t isp_hash(const uint8_t *bytes, const uint8_t *written, size_t size)
 {
-    *text = 0;
-    FILE *f = fopen(Z2_AE_STATE_PATH, "r");
-    if (f) {
-        if (!fgets(text, (int)size, f)) *text = 0;
-        fclose(f);
-    }
-    text[strcspn(text, "\r\n")] = 0;
-    return text;
+    uint32_t hash = 2166136261U;
+    for (size_t i = 0; i < size; i++)
+        if (!written || written[i]) hash = (hash ^ bytes[i]) * 16777619U;
+    return hash;
 }
-static void ae_set_state(const char *state)
+/* Each block: early, kept with what was written; late, compared with it. */
+static void isp_snapshot(FILE *f, bool early, double seconds)
 {
-    FILE *f = fopen(Z2_AE_STATE_PATH, "w");
-    if (f) {
-        fprintf(f, "%s\n", state);
-        fclose(f);
-    }
-}
-/* Once AE answers: saves the camera's AE blocks to Z2_AE_LOG_PATH, then sets
- * AXERA's convergence speed if exactly one place in the parameter block can
- * hold it (ae_speed.h), changing nothing else. If a helper earlier in this
- * boot set it and stopped within 3 s, the sensor driver's speed stays. False
- * until the AE parameters can be read. */
-static bool ae_speed(void)
-{
-    const auto get = reinterpret_cast<ae_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_IQ_GetAeParam"));
-    const auto set = reinterpret_cast<ae_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_IQ_SetAeParam"));
-    const auto status = reinterpret_cast<ae_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_IQ_GetAeStatus"));
-    const auto version = reinterpret_cast<ae_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_GetVersion"));
-    if (!get || !set) {
-        puts("ae: no AE parameter calls; the sensor driver's speed stays");
-        return true;
-    }
-    size_t size = 0;
-    if (ae_read_twice(get, &size)) return false;
-    FILE *log = fopen(Z2_AE_LOG_PATH, "w");
-    if (log) {
-        fprintf(log, "Z2-Mini AE blocks as the camera's ISP library returns them\n");
-        size_t other = 0;
-        if (version && !ae_read_twice(version, &other)) {
-            fprintf(log, "AX_ISP_GetVersion text:");
-            size_t run = 0;
-            for (size_t at = 0; at <= other; at++) {
-                if (at < other && ae_first[at] >= 0x20 && ae_first[at] < 0x7f) {
-                    run++;
-                    continue;
-                }
-                if (run >= 4) fprintf(log, " \"%.*s\"", (int)run, reinterpret_cast<const char *>(ae_first) + at - run);
-                run = 0;
+    for (auto &b : isp_blocks) {
+        int result;
+        const size_t size = isp_read(b.query, &result);
+        if (!size) {
+            fprintf(f, "%5.1fs %s: unread (%08x)\n", seconds, b.query, (unsigned)result);
+            continue;
+        }
+        size_t unwritten = 0;
+        for (size_t i = 0; i < size; i++) unwritten += isp_first[i] != isp_second[i];
+        fprintf(f, "%5.1fs %s: %zu bytes (%zu unwritten), hash %08x\n", seconds, b.query, size, unwritten,
+                (unsigned)isp_hash(isp_first, NULL, size));
+        if (early) {
+            free(b.bytes);
+            free(b.written);
+            b.bytes = (uint8_t *)malloc(size);
+            b.written = (uint8_t *)malloc(size);
+            b.size = b.bytes && b.written ? size : 0;
+            for (size_t i = 0; i < b.size; i++) {
+                b.bytes[i] = isp_first[i];
+                b.written[i] = isp_first[i] == isp_second[i];
             }
-            fputc('\n', log);
-            ae_dump(log, "AX_ISP_GetVersion", ae_first, other);
+            isp_dump(f, b.bytes, b.written, 0, b.size < ISP_DUMP_BYTES ? b.size : ISP_DUMP_BYTES);
+            continue;
         }
-        if (status && !ae_read_twice(status, &other)) ae_dump(log, "AX_ISP_IQ_GetAeStatus", ae_first, other);
-    }
-    /* The parameter block last, so that the read buffers hold it. */
-    if (ae_read_twice(get, &size)) {
-        if (log) fclose(log);
-        return false;
-    }
-    const char *why = "";
-    long offset = -1;
-    if (!size || size > AE_BLOCK_CAPACITY - 4096U) {
-        why = "the parameter block is not the size expected";
-    } else if (memcmp(ae_first, ae_second, size)) {
-        /* An exposure update between the reads, or bytes the library does
-         * not write: read again a few times before giving up. */
-        why = "two reads of the parameter block differ";
-        if (++ae_disagreements < AE_READ_ATTEMPTS) {
-            if (log) fclose(log);
-            return false;
+        if (!b.size) continue;
+        if (b.size != size) fprintf(f, "  the early block had %zu bytes\n", b.size);
+        /* Runs of written bytes that differ from the early block. */
+        size_t changed = 0, shown = 0;
+        const size_t common = b.size < size ? b.size : size;
+        for (size_t i = 0; i < common;) {
+            const bool differs = b.written[i] && isp_first[i] == isp_second[i] && isp_first[i] != b.bytes[i];
+            if (!differs) { i++; continue; }
+            size_t end = i;
+            while (end < common && (end - i) < 64 && b.written[end] && isp_first[end] == isp_second[end] &&
+                   isp_first[end] != b.bytes[end])
+                end++;
+            changed += end - i;
+            if (shown++ < ISP_CHANGES_SHOWN) {
+                fprintf(f, "  changed %05zx-%05zx, was:\n", i, end - 1);
+                isp_dump(f, b.bytes, NULL, i, end);
+                fputs("  now:\n", f);
+                isp_dump(f, isp_first, NULL, i, end);
+            }
+            i = end;
         }
-    } else {
-        offset = z2_ae::locate(ae_first, size, &why);
+        fprintf(f, "  %zu bytes changed since %.1fs\n", changed, ISP_EARLY_MS / 1000.0);
     }
-    if (log) {
-        fprintf(log, "public header: AX_ISP_IQ_AE_PARAM_T %zu bytes, speed block at byte %zu\n",
-                z2_ae::HEADER_BLOCK, z2_ae::HEADER_SPEED);
-        ae_dump(log, "AX_ISP_IQ_GetAeParam", ae_first, size);
-        if (size && size <= AE_BLOCK_CAPACITY && memcmp(ae_first, ae_second, size))
-            ae_dump(log, "AX_ISP_IQ_GetAeParam, second read", ae_second, size);
-        if (offset < 0) fprintf(log, "speed block: not found: %s\n", why);
-        else fprintf(log, "speed block: at byte %ld\n", offset);
-        fclose(log);
-    }
-    printf("ae: parameter block %zu bytes (public header %zu)\n", size, z2_ae::HEADER_BLOCK);
-    if (offset < 0) {
-        printf("ae: the sensor driver's exposure speed stays: %s; see %s\n", why, Z2_AE_LOG_PATH);
-        return true;
-    }
-    const z2_ae::Speed defaults = z2_ae::speed_at(ae_first, (size_t)offset);
-    char text[512];
-    z2_ae::describe(defaults, text, sizeof(text));
-    printf("ae: speed block at byte %ld (public header %zu); the camera's values: %s\n", offset,
-           z2_ae::HEADER_SPEED, text);
-    char state[32];
-    if (!strcmp(ae_state(state, sizeof(state)), "trying")) {
-        puts("ae: the sensor driver's exposure speed stays: the last capture helper stopped within 3 s of setting it");
-        return true;
-    }
-    z2_ae::Speed speed = defaults;
-    z2_ae::axera(speed);
-    /* Past the block, zeros rather than the fill byte. */
-    memset(ae_changed, 0, sizeof(ae_changed));
-    memcpy(ae_changed, ae_first, size);
-    memcpy(ae_changed + offset, &speed, sizeof(speed));
-    ae_set_state("trying");
-    puts("ae: setting AXERA's AX620A IPC convergence speed");
-    fflush(stdout);
-    const int r = set(0, ae_changed);
-    if (r) {
-        printf("ae: AX_ISP_IQ_SetAeParam=%08x; the sensor driver's speed stays\n", (unsigned)r);
-        ae_set_state("unchanged");
-        return true;
-    }
-    ae_set_ms = mono_ms();
-    ae_offset = offset;
-    ae_written = speed;
-    size_t again = 0;
-    if (!ae_read_twice(get, &again) && again == size && !memcmp(ae_first, ae_changed, size))
-        puts("ae: convergence speed set; the camera reads it back unchanged");
-    else
-        printf("ae: convergence speed set, but the camera reads back a different block (%zu bytes)\n", again);
-    return true;
 }
-/* After ae_speed: "ok" once the helper has run 3 s since setting the speed,
- * with a check that the camera still holds it, and the raw status block once a
- * second for a minute, in Z2_AE_LOG_PATH. */
-static void ae_watch(void)
+/* Status words, for the per-second lines. */
+static void isp_status(FILE *f, const char *name, const char *label, size_t bytes)
 {
-    static const auto status = reinterpret_cast<ae_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_IQ_GetAeStatus"));
-    static const auto get = reinterpret_cast<ae_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_IQ_GetAeParam"));
-    const uint64_t now = mono_ms();
-    if (ae_set_ms && now - ae_set_ms >= AE_SURVIVED_MS) {
-        ae_set_state("ok");
-        ae_set_ms = 0;
-        size_t size = 0;
-        const bool held = get && ae_offset >= 0 && !ae_read_twice(get, &size) &&
-                          size >= (size_t)ae_offset + sizeof(ae_written) &&
-                          !memcmp(ae_first + ae_offset, &ae_written, sizeof(ae_written));
-        printf("ae: capture still running 3 s after setting the convergence speed; the camera %s\n",
-               held ? "still holds it" : "no longer holds it");
-    }
-    if (!ae_trace_start_ms) ae_trace_start_ms = ae_trace_next_ms = now;
-    if (!status || now < ae_trace_next_ms || now - ae_trace_start_ms > 60000U) return;
-    ae_trace_next_ms = now + 1000U;
-    memset(ae_second, 0, 256);
-    if (status(0, ae_second)) return;
-    FILE *log = fopen(Z2_AE_LOG_PATH, "a");
-    if (!log) return;
-    fprintf(log, "status %4.1fs:", (now - ae_trace_start_ms) / 1000.0);
-    for (size_t at = 0; at < 160; at += 4) {
+    const auto query = reinterpret_cast<isp_query_fn>(dlsym(RTLD_DEFAULT, name));
+    memset(isp_second, 0, 4096);
+    if (!query || query(0, isp_second)) return;
+    fprintf(f, " %s", label);
+    for (size_t at = 0; at < bytes; at += 4) {
         uint32_t word;
-        memcpy(&word, ae_second + at, sizeof(word));
-        fprintf(log, " %08x", (unsigned)word);
+        memcpy(&word, isp_second + at, sizeof(word));
+        fprintf(f, " %08x", (unsigned)word);
     }
-    fputc('\n', log);
-    fclose(log);
+}
+/* Called from exposure_poll, five times a second. */
+static void isp_trace(void)
+{
+    const uint64_t now = mono_ms();
+    FILE *f;
+    if (!isp_start_ms) {
+        isp_start_ms = isp_next_ms = now;
+        f = fopen(ISP_TRACE_PATH, "w");
+        if (!f) return;
+        fprintf(f, "Z2-Mini ISP start-up trace: read only; times from the capture helper's start\n");
+        int result;
+        const size_t version = isp_read("AX_ISP_GetVersion", &result);
+        fprintf(f, "AX_ISP_GetVersion text:");
+        for (size_t at = 0, run = 0; at <= version; at++) {
+            if (at < version && isp_first[at] >= 0x20 && isp_first[at] < 0x7f) {
+                run++;
+                continue;
+            }
+            if (run >= 4) fprintf(f, " \"%.*s\"", (int)run, reinterpret_cast<const char *>(isp_first) + at - run);
+            run = 0;
+        }
+        fputc('\n', f);
+        const size_t ae = isp_read("AX_ISP_IQ_GetAeParam", &result);
+        fprintf(f, "AX_ISP_IQ_GetAeParam: %zu bytes (%08x)\n", ae, (unsigned)result);
+        isp_dump(f, isp_first, NULL, 0, ae < ISP_DUMP_BYTES ? ae : ISP_DUMP_BYTES);
+        fclose(f);
+    }
+    const uint64_t elapsed = now - isp_start_ms;
+    if (elapsed > ISP_TRACE_MS + 1000U) return;
+    const bool snapshot = (isp_snapshots == 0 && elapsed >= ISP_EARLY_MS) ||
+                          (isp_snapshots == 1 && elapsed >= ISP_LATE_MS);
+    if (!snapshot && now < isp_next_ms) return;
+    f = fopen(ISP_TRACE_PATH, "a");
+    if (!f) return;
+    if (snapshot) isp_snapshot(f, isp_snapshots++ == 0, elapsed / 1000.0);
+    if (now >= isp_next_ms && elapsed <= ISP_TRACE_MS) {
+        isp_next_ms = now + 1000U;
+        fprintf(f, "%5.1fs", elapsed / 1000.0);
+        isp_status(f, "AX_ISP_IQ_GetAeStatus", "ae", 112);
+        isp_status(f, "AX_ISP_IQ_GetAwbStatus", "awb", 64);
+        fputc('\n', f);
+    }
+    fclose(f);
 }
 #endif
 
@@ -600,18 +576,9 @@ static void *exposure_poll(void *opaque)
     typedef AX_S32 (*param_fn)(AX_U8, AX_ISP_IQ_AE_PARAM_T *);
     status_fn query=(status_fn)dlsym(RTLD_DEFAULT,"AX_ISP_IQ_GetAeStatus");
     param_fn param=(param_fn)dlsym(RTLD_DEFAULT,"AX_ISP_IQ_GetAeParam");
-#if APCAM_AE_FAST_CONVERGENCE
-    /* AE usually answers at once; give up after five seconds. */
-    unsigned ae_tries = 0;
-    bool ae_done = false;
-#endif
     while (!stopped) {
-#if APCAM_AE_FAST_CONVERGENCE
-        if (!ae_done && !(ae_done = ae_speed()) && ++ae_tries == 25) {
-            puts("ae: AE parameters unreadable for 5 s; the sensor driver's speed stays");
-            ae_done = true;
-        }
-        if (ae_done) ae_watch();
+#if APCAM_ISP_STARTUP_TRACE
+        isp_trace();
 #endif
         struct ca_exposure s=ca_exposure_empty(0,mono_ms()*1000);
         AX_ISP_IQ_AE_STATUS_T &status=ae_status_block.status;
@@ -702,6 +669,286 @@ static void overlay_control(unsigned channel, AX_VIDEO_FRAME_S *frame, FILE *out
     pthread_mutex_unlock(&output_lock);
 }
 
+#if APCAM_HAVE_ZOOM
+/* Digital zoom (see native.h). The live 1080p stream shows the middle of the
+ * 4K picture, scaled by the IVPS engine: the 4K worker crops every 4K frame,
+ * before the cross is drawn on it, into a block of the zoom pool and leaves it
+ * in a one-frame mailbox, replacing a frame not yet taken. The live worker
+ * encodes the newest one in place of its own 1080p frame, with the cross drawn
+ * on it and the tracking samples taken from it. The 4K stream and photos keep
+ * the whole picture. When the engine fails, zoom is off for the rest of the
+ * helper's life: the live stream goes back to its own frames, and camera-app
+ * is told. */
+#define ZOOM_WIDTH 1920U
+#define ZOOM_HEIGHT 1080U
+#define ZOOM_FRAME_BYTES (ZOOM_WIDTH * ZOOM_HEIGHT * 3U / 2U)
+#define ZOOM_BLOCK_BYTES ((ZOOM_FRAME_BYTES + 4095U) & ~4095U)
+/* One in the mailbox, one being filled, one at the live encoder, one spare. */
+#define ZOOM_BLOCKS 4U
+#define ZOOM_MAX_TENTHS ((unsigned)(APCAM_ZOOM_MAX * 10.0f + 0.5f))
+static_assert(ZOOM_MAX_TENTHS > CA_Z1_ZOOM_NONE && ZOOM_MAX_TENTHS <= 255U, "zoom range");
+/* The live worker waits this long for the next zoomed frame; that many waits
+ * in a row in vain turn zoom off, as do that many failed crops in a row. */
+#define ZOOM_WAIT_MS 100U
+#define ZOOM_MISSES 20U
+#define ZOOM_FAILURES 3U
+/* Crops that take longer than this on average, over a second, would hold up
+ * the 4K stream and the live one: zoom turns off. */
+#define ZOOM_SLOW_US 25000U
+typedef AX_S32 (*zoom_crop_fn)(const AX_VIDEO_FRAME_S *, AX_VIDEO_FRAME_S *, const AX_IVPS_ASPECT_RATIO_S *);
+typedef AX_S32 (*zoom_call_fn)(AX_VOID);
+static zoom_crop_fn zoom_crop_resize;
+static zoom_call_fn zoom_init, zoom_deinit;
+struct zoom_frame {
+    AX_BLK block;
+    unsigned tenths;
+    AX_VIDEO_FRAME_INFO_S info;
+};
+static pthread_mutex_t zoom_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t zoom_arrived; /* on the monotonic clock, from zoom_open */
+static struct zoom_frame zoom_mailbox;
+static bool zoom_full;
+/* The zoom asked for, the sequence of the latest request, and why zoom failed. */
+static atomic_uint zoom_want{CA_Z1_ZOOM_NONE}, zoom_sequence{0};
+static atomic_int zoom_error{0};
+/* The 4K worker's own, with the time its crops took since its last report. */
+static AX_POOL zoom_pool = AX_INVALID_POOLID;
+static bool zoom_ivps, zoom_ready;
+static unsigned zoom_failures, zoom_shortages, zoom_crops;
+static uint64_t zoom_crop_us;
+/* The live worker's own: what it last told camera-app, and its vain waits. */
+static unsigned zoom_told = CA_Z1_ZOOM_NONE, zoom_misses;
+static uint32_t zoom_told_sequence;
+static int zoom_told_error;
+
+/* The IVPS library's crop and scale call; false if the camera lacks it. */
+static bool zoom_open(void)
+{
+    pthread_condattr_t monotonic;
+    pthread_condattr_init(&monotonic);
+    pthread_condattr_setclock(&monotonic, CLOCK_MONOTONIC); /* see ax_wait */
+    pthread_cond_init(&zoom_arrived, &monotonic);
+    pthread_condattr_destroy(&monotonic);
+    void *library = dlopen("libax_ivps.so", RTLD_LAZY | RTLD_GLOBAL);
+    zoom_crop_resize = reinterpret_cast<zoom_crop_fn>(dlsym(RTLD_DEFAULT, "AX_IVPS_CropResize"));
+    zoom_init = reinterpret_cast<zoom_call_fn>(dlsym(RTLD_DEFAULT, "AX_IVPS_Init"));
+    zoom_deinit = reinterpret_cast<zoom_call_fn>(dlsym(RTLD_DEFAULT, "AX_IVPS_Deinit"));
+    if (zoom_crop_resize && zoom_init && zoom_deinit) return true;
+    printf("zoom: off: %s\n", library ? "the IVPS library lacks AX_IVPS_CropResize" : dlerror());
+    zoom_crop_resize = NULL;
+    return false;
+}
+
+/* Zoom is off from now on, for this reason; the live worker is woken. */
+static void zoom_fail(int error)
+{
+    int none = 0;
+    if (!zoom_error.compare_exchange_strong(none, error)) return;
+    atomic_store(&zoom_want, CA_Z1_ZOOM_NONE);
+    printf("zoom: off: %s\n", strerror(error));
+    pthread_mutex_lock(&zoom_lock);
+    pthread_cond_broadcast(&zoom_arrived);
+    pthread_mutex_unlock(&zoom_lock);
+}
+
+/* A request from camera-app (the live worker, between frames). */
+static void zoom_ask(const struct ca_z1_zoom_request *request)
+{
+    if (!request->sequence || request->tenths < CA_Z1_ZOOM_NONE || request->tenths > ZOOM_MAX_TENTHS ||
+        request->reserved[0] || request->reserved[1])
+        return;
+    if (!zoom_crop_resize && request->tenths != CA_Z1_ZOOM_NONE) zoom_fail(ENOTSUP);
+    atomic_store(&zoom_want, atomic_load(&zoom_error) ? CA_Z1_ZOOM_NONE : request->tenths);
+    atomic_store(&zoom_sequence, request->sequence);
+}
+
+/* The 4K worker: IVPS and the zoom pool, the first time a zoom is wanted.
+ * 0, or an error number. */
+static int zoom_prepare(void)
+{
+    if (zoom_ready) return 0;
+    const int initialised = zoom_init();
+    printf("zoom: AX_IVPS_Init=%08x\n", (unsigned)initialised);
+    if (initialised) return EIO;
+    zoom_ivps = true;
+    AX_POOL_CONFIG_T pool = {};
+    APC_STATIC_ASSERT(sizeof(pool) == sizeof(cfg_raw_pool), "pool descriptor ABI");
+    memcpy(&pool, cfg_raw_pool, sizeof(pool));
+    pool.BlkSize = ZOOM_BLOCK_BYTES;
+    pool.BlkCnt = ZOOM_BLOCKS;
+    pool.CacheMode = POOL_CACHE_MODE_NONCACHE;
+    zoom_pool = AX_FUNCTION(AX_POOL_CreatePool)(&pool);
+    printf("zoom: AX_POOL_CreatePool=%08x\n", (unsigned)zoom_pool);
+    if (zoom_pool == AX_INVALID_POOLID) return ENOMEM;
+    zoom_ready = true;
+    return 0;
+}
+
+/* A zoomed frame as the live encoder takes it: built afresh, as the thermal
+ * frames are, never copied from a VIN frame and its SDK-private fields. */
+static void zoom_describe(AX_VIDEO_FRAME_S *d, AX_BLK block, AX_U64 address, void *pixels,
+                          const AX_VIDEO_FRAME_S *source)
+{
+    *d = AX_VIDEO_FRAME_S{};
+    d->u32Width = ZOOM_WIDTH;
+    d->u32Height = ZOOM_HEIGHT;
+    d->enImgFormat = AX_YUV420_SEMIPLANAR;
+    d->enCompressMode = AX_COMPRESS_MODE_NONE;
+    d->u32PicStride[0] = d->u32PicStride[1] = ZOOM_WIDTH;
+    d->u64PhyAddr[0] = address;
+    d->u64PhyAddr[1] = address + (AX_U64)ZOOM_WIDTH * ZOOM_HEIGHT;
+    d->u64VirAddr[0] = (AX_U64)(uintptr_t)pixels;
+    d->u64VirAddr[1] = pixels ? d->u64VirAddr[0] + (AX_U64)ZOOM_WIDTH * ZOOM_HEIGHT : 0U;
+    d->u32BlkId[0] = block;
+    d->u64PTS = source->u64PTS;
+    d->u64SeqNum = source->u64SeqNum;
+    d->u32FrameSize = ZOOM_FRAME_BYTES;
+}
+
+/* The 4K worker: this frame's middle at the zoom wanted, into the mailbox. */
+static void zoom_produce(const AX_VIDEO_FRAME_S *v)
+{
+    const unsigned tenths = atomic_load(&zoom_want);
+    if (tenths <= CA_Z1_ZOOM_NONE || atomic_load(&zoom_error) || !zoom_crop_resize) return;
+    if (v->enImgFormat != AX_YUV420_SEMIPLANAR || v->enCompressMode != AX_COMPRESS_MODE_NONE ||
+        v->u32LeftPadding || v->u32PicStride[0] < v->u32Width) {
+        zoom_fail(ENOTSUP);
+        return;
+    }
+    const int prepared = zoom_prepare();
+    if (prepared) {
+        zoom_fail(prepared);
+        return;
+    }
+    const AX_BLK block = AX_FUNCTION(AX_POOL_GetBlock)(zoom_pool, ZOOM_BLOCK_BYTES, NULL);
+    if (block == AX_INVALID_BLOCKID) {
+        /* All out: no zoomed frame this time; the live worker waits for the next. */
+        if (!zoom_shortages++) puts("zoom: no free frame buffer");
+        return;
+    }
+    const AX_U64 address = AX_FUNCTION(AX_POOL_Handle2PhysAddr)(block);
+    void *pixels = AX_FUNCTION(AX_POOL_GetBlockVirAddr)(block);
+    if (!address) {
+        AX_FUNCTION(AX_POOL_ReleaseBlock)(block);
+        zoom_fail(EIO);
+        return;
+    }
+    const struct ca_z1_crop crop = ca_z1_zoom_crop(v->u32Width, v->u32Height, tenths);
+    AX_VIDEO_FRAME_S source = *v;
+    source.s16OffsetLeft = (AX_S16)crop.x;
+    source.s16OffsetTop = (AX_S16)crop.y;
+    source.s16OffsetRight = (AX_S16)(crop.x + crop.width);
+    source.s16OffsetBottom = (AX_S16)(crop.y + crop.height);
+    struct zoom_frame z = {};
+    z.block = block;
+    z.tenths = tenths;
+    zoom_describe(&z.info.stVFrame, block, address, pixels, v);
+    /* Zero is AX_IVPS_ASPECT_RATIO_STRETCH, with room for a longer structure
+     * than the public header's. */
+    static const uint64_t stretch[32] = {};
+    struct timespec began, ended;
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    const int r = zoom_crop_resize(&source, &z.info.stVFrame, reinterpret_cast<const AX_IVPS_ASPECT_RATIO_S *>(stretch));
+    clock_gettime(CLOCK_MONOTONIC, &ended);
+    zoom_crop_us += (uint64_t)((ended.tv_sec - began.tv_sec) * 1000000LL + (ended.tv_nsec - began.tv_nsec) / 1000);
+    zoom_crops++;
+    if (r) {
+        AX_FUNCTION(AX_POOL_ReleaseBlock)(block);
+        printf("zoom: AX_IVPS_CropResize=%08x crop=%ux%u+%u+%u\n", (unsigned)r, crop.width, crop.height,
+               crop.x, crop.y);
+        if (++zoom_failures >= ZOOM_FAILURES) zoom_fail(EIO);
+        return;
+    }
+    zoom_failures = 0;
+    /* As the encoder must see it, whatever the call left in it. */
+    zoom_describe(&z.info.stVFrame, block, address, pixels, v);
+    pthread_mutex_lock(&zoom_lock);
+    const AX_BLK older = zoom_full ? zoom_mailbox.block : AX_INVALID_BLOCKID;
+    zoom_mailbox = z;
+    zoom_full = true;
+    pthread_cond_broadcast(&zoom_arrived);
+    pthread_mutex_unlock(&zoom_lock);
+    if (older != AX_INVALID_BLOCKID) AX_FUNCTION(AX_POOL_ReleaseBlock)(older);
+}
+
+/* The 4K worker, once a second: how long its crops took on average, for its
+ * report; zoom turns off if they would hold the streams up. */
+static void zoom_report(char *text, size_t size)
+{
+    *text = 0;
+    if (!zoom_crops) return;
+    const uint64_t average = zoom_crop_us / zoom_crops;
+    snprintf(text, size, " crop_ms=%.1f", average / 1000.0);
+    if (zoom_crops >= 10U && average > ZOOM_SLOW_US) {
+        printf("zoom: each crop takes %.1f ms, too long for %u fps\n", average / 1000.0, (unsigned)APCAM_FRAME_RATE);
+        zoom_fail(ETIME);
+    }
+    zoom_crops = 0;
+    zoom_crop_us = 0;
+}
+
+/* The live worker: the newest zoomed frame, waiting up to ZOOM_WAIT_MS for one. */
+static bool zoom_take(struct zoom_frame *z)
+{
+    struct timespec until;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_nsec += (long)ZOOM_WAIT_MS * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&zoom_lock);
+    while (!zoom_full && !stopped && !atomic_load(&zoom_error) &&
+           pthread_cond_timedwait(&zoom_arrived, &zoom_lock, &until) != ETIMEDOUT) {
+    }
+    const bool taken = zoom_full;
+    if (taken) {
+        *z = zoom_mailbox;
+        zoom_full = false;
+    }
+    pthread_mutex_unlock(&zoom_lock);
+    return taken;
+}
+
+/* A zoomed frame no longer wanted goes back to the pool. */
+static void zoom_discard(void)
+{
+    pthread_mutex_lock(&zoom_lock);
+    const AX_BLK older = zoom_full ? zoom_mailbox.block : AX_INVALID_BLOCKID;
+    zoom_full = false;
+    pthread_mutex_unlock(&zoom_lock);
+    if (older != AX_INVALID_BLOCKID) AX_FUNCTION(AX_POOL_ReleaseBlock)(older);
+}
+
+/* The live worker, holding output_lock, before a frame of zoom tenths: tell
+ * camera-app of another zoom, of a failure, or answer its latest request once
+ * the frames have the zoom it asked for. False if the write failed. */
+static bool zoom_tell(FILE *out, unsigned tenths)
+{
+    const uint32_t sequence = atomic_load(&zoom_sequence);
+    const int error = atomic_load(&zoom_error);
+    const bool answer = sequence != zoom_told_sequence && (error || tenths == atomic_load(&zoom_want));
+    if (tenths == zoom_told && error == zoom_told_error && !answer) return true;
+    const struct ca_z1_native_header header = {CA_Z1_NATIVE_ZOOM_MAGIC, 0, answer ? sequence : 0U,
+                                               (uint32_t)error, tenths};
+    if (fwrite(&header, 1, sizeof(header), out) != sizeof(header)) return false;
+    zoom_told = tenths;
+    zoom_told_error = error;
+    if (answer) zoom_told_sequence = sequence;
+    return true;
+}
+
+/* At the end: a frame left in the mailbox, and IVPS. */
+static void zoom_close(void)
+{
+    zoom_discard();
+    if (zoom_ivps) {
+        printf("zoom: AX_IVPS_Deinit=%08x\n", (unsigned)zoom_deinit());
+        zoom_ivps = false;
+    }
+}
+#endif
+
 static void read_overlay_request(void)
 {
     ssize_t bytes=recv(3,overlay_request_bytes+overlay_request_length,
@@ -715,6 +962,15 @@ static void read_overlay_request(void)
         struct ca_z1_photo_request photo;
         memcpy(&photo,overlay_request_bytes,sizeof(photo));
         photo_ask(&photo);
+        return;
+    }
+#endif
+#if APCAM_HAVE_ZOOM
+    /* So has a zoom request. */
+    if (overlay_request_bytes[offsetof(struct ca_z1_zoom_request,kind)]==CA_Z1_NATIVE_ZOOM_KIND) {
+        struct ca_z1_zoom_request zoom;
+        memcpy(&zoom,overlay_request_bytes,sizeof(zoom));
+        zoom_ask(&zoom);
         return;
     }
 #endif
@@ -785,7 +1041,7 @@ static bool uhd_keep(bool *have, uint64_t *kept_pts, uint64_t pts)
     return true;
 }
 
-#if APCAM_AE_FAST_CONVERGENCE
+#if APCAM_ISP_STARTUP_TRACE
 /* The mean of n samples and their 10th and 90th percentiles. */
 static void luma_stats(const uint8_t *luma, size_t n, double *mean, unsigned *p10, unsigned *p90)
 {
@@ -845,7 +1101,7 @@ static void publish_tracking_luma(AX_VIDEO_FRAME_S *v,FILE *out)
     for(unsigned y=0;y<180;y++) for(unsigned x=0;x<320;x++)
         luma[y*320+x]=pixels[(uint64_t(y)*v->u32Height/180)*v->u32PicStride[0]+uint64_t(x)*v->u32Width/320];
     (void)unmap(pixels,size);
-#if APCAM_AE_FAST_CONVERGENCE
+#if APCAM_ISP_STARTUP_TRACE
     report_luma(luma,sizeof(luma));
 #endif
     const ca_z1_native_header header={CA_Z1_NATIVE_LUMA_MAGIC,sizeof(luma),mono_ms(),0,0};
@@ -888,6 +1144,11 @@ static void *encode(void *opaque) {
             call("AX_VIN_ReleaseYuvFrame", 0, vin, (uintptr_t)&f, 0);
             goto failed;
         }
+#if APCAM_HAVE_ZOOM
+        /* The live stream's zoomed frame: every 4K frame's middle, before the
+         * photo, the 4K stream's frame skipping and the cross. */
+        if (c == 1 && framed) zoom_produce(v);
+#endif
 #if APCAM_HAVE_PHOTO
         /* A photo takes the next 4K frame, kept for video or not, before the
          * cross is drawn on it. */
@@ -901,18 +1162,54 @@ static void *encode(void *opaque) {
                 goto failed;
             continue;
         }
+        /* What the encoder is given: this frame, or on the live stream when
+         * zoomed, the 4K worker's newest crop of the same scene. */
+        AX_VIDEO_FRAME_INFO_S *input = &f.info.tFrameInfo;
+        AX_VIDEO_FRAME_S *picture = v;
+        unsigned tenths = CA_Z1_ZOOM_NONE;
+#if APCAM_HAVE_ZOOM
+        struct zoom_frame zoomed = {};
+        bool have_zoomed = false;
+        if (c == 0 && framed) {
+            if (atomic_load(&zoom_want) > CA_Z1_ZOOM_NONE && !atomic_load(&zoom_error)) {
+                have_zoomed = zoom_take(&zoomed);
+                if (have_zoomed) {
+                    zoom_misses = 0;
+                    input = &zoomed.info;
+                    picture = &zoomed.info.stVFrame;
+                    tenths = zoomed.tenths;
+                } else if (++zoom_misses >= ZOOM_MISSES) {
+                    zoom_fail(ETIMEDOUT);  /* and this frame goes out whole */
+                } else {
+                    /* No frame of the whole picture between zoomed ones: this
+                     * frame goes out not at all, and the next a frame later. */
+                    worker->skipped++;
+                    if (call("AX_VIN_ReleaseYuvFrame", 0, vin, (uintptr_t)&f, 0))
+                        goto failed;
+                    continue;
+                }
+            } else {
+                zoom_misses = 0;
+                zoom_discard();
+            }
+        }
+#endif
         if (framed) {
-            if(c==0 && worker->frames%2==0) publish_tracking_luma(v,worker->out);
+            if(c==0 && worker->frames%2==0) publish_tracking_luma(picture,worker->out);
             if (c==0) read_overlay_request();
 #if APCAM_HAVE_PHOTO
             if (c==0) photo_expire();
 #endif
-            overlay_frame(c,v,worker->out,&cross);
+            overlay_frame(c,picture,worker->out,&cross);
         }
         r = ax_wait("SendFrame", c, [&] {
-            return ((fn4)sym("AX_VENC_SendFrame"))(c, (uintptr_t)&f.info.tFrameInfo, 1000, 0);
+            return ((fn4)sym("AX_VENC_SendFrame"))(c, (uintptr_t)input, 1000, 0);
         });
         int released = call("AX_VIN_ReleaseYuvFrame", 0, vin, (uintptr_t)&f, 0);
+#if APCAM_HAVE_ZOOM
+        /* The encoder takes its own reference to the block, as to a VIN frame. */
+        if (have_zoomed) AX_FUNCTION(AX_POOL_ReleaseBlock)(zoomed.block);
+#endif
         if (r || released) {
             printf("SendFrame=%08x\n", r);
             goto failed;
@@ -932,6 +1229,9 @@ static void *encode(void *opaque) {
         int good = stream.stPack.pu8Addr && n && n < CA_Z1_NATIVE_MAX_FRAME;
         if (framed)
             pthread_mutex_lock(&output_lock);
+#if APCAM_HAVE_ZOOM
+        if (good && framed && c == 0) good = zoom_tell(worker->out, tenths);
+#endif
         if (good && framed) {
             bool key = false;
             const uint8_t *data = stream.stPack.pu8Addr;
@@ -952,11 +1252,17 @@ static void *encode(void *opaque) {
             goto failed;
         worker->frames++;
         worker->bytes += n;
-        /* About once a second on each stream. */
-        if (worker->frames % (APCAM_FRAME_RATE / divisor) == 0)
-            printf("stream=%u frames=%u skipped=%u bytes=%zu temp=%d pts_span_us=%llu\n", c,
+        /* About once a second on each stream, with the live stream's zoom. */
+        if (worker->frames % (APCAM_FRAME_RATE / divisor) == 0) {
+            char zoom[24] = "";
+            if (tenths != CA_Z1_ZOOM_NONE) snprintf(zoom, sizeof(zoom), " zoom=%u.%u", tenths / 10U, tenths % 10U);
+#if APCAM_HAVE_ZOOM
+            if (c == 1 && framed) zoom_report(zoom, sizeof(zoom));
+#endif
+            printf("stream=%u frames=%u skipped=%u bytes=%zu temp=%d pts_span_us=%llu%s\n", c,
                    worker->frames, worker->skipped, worker->bytes, temp(),
-                   (unsigned long long)(pts - first_pts));
+                   (unsigned long long)(pts - first_pts), zoom);
+        }
     }
     ca_overlay_free(cross.bits);
     return NULL;
@@ -1599,6 +1905,15 @@ int main(int argc, char **argv) {
         printf("photo: lenses=%u quality=%u\n", photo_lenses, PHOTO_QUALITY);
     }
 #endif
+#if APCAM_HAVE_ZOOM
+    /* Also before any frame: the zoom this helper can give the live stream. */
+    if (framed) {
+        const unsigned zoom = zoom_open() ? ZOOM_MAX_TENTHS : 0U;
+        struct ca_z1_native_header zooms = {CA_Z1_NATIVE_ZOOM_MAGIC, 0, CA_Z1_NATIVE_ZOOM_READY, zoom, 0};
+        if (fwrite(&zooms, 1, sizeof(zooms), out[0]) != sizeof(zooms)) goto cleanup;
+        if (zoom) printf("zoom: up to %u.%ux on the live stream\n", zoom / 10U, zoom % 10U);
+    }
+#endif
 #ifdef CA_Z2_THERMAL_VIDEO
     if (thermal_encoder && !pthread_create(&thermal_thread, NULL, thermal_run, &thermal))
         thermal_started = true;
@@ -1631,6 +1946,9 @@ int main(int argc, char **argv) {
 cleanup:
     stopped = 1;
     if (exposure_started) pthread_join(exposure_thread,NULL);
+#if APCAM_HAVE_ZOOM
+    zoom_close();
+#endif
 #ifdef CA_Z2_THERMAL_VIDEO
     if (thermal_started) pthread_join(thermal_thread, NULL);
 #endif

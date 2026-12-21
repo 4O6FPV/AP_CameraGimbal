@@ -191,6 +191,7 @@ z2mini-test: z1mini-test-headers z2mini-thermal-dump-test
 	python3 tests/test_z2mini_uart2.py
 	python3 tests/test_z2mini_fan.py
 	python3 tests/test_z2mini_photo.py
+	python3 tests/test_z2mini_zoom.py
 	python3 tests/test_z2mini_mavlink_info.py
 
 .PHONY: z1mini-overlay-test

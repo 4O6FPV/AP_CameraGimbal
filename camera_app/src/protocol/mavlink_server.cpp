@@ -1065,6 +1065,11 @@ static uint32_t recording_time_ms(const struct ca_mavlink_server *server)
     return (uint32_t)(monotonic_ms() - server->recording_started_ms);
 }
 
+uint32_t ca_mavlink_server_recording_ms(const struct ca_mavlink_server *server)
+{
+    return server ? recording_time_ms(server) : 0U;
+}
+
 static void pack_capture_status(struct ca_mavlink_server *server,
                                 mavlink_message_t *message)
 {
@@ -1963,8 +1968,10 @@ static uint8_t set_zoom(struct ca_mavlink_server *server, float type,
     if (zoom_type == 0U && isfinite(value)) {
         if (value == 0.0f) return MAV_RESULT_ACCEPTED;
         server->zoom_rate = 0.0f;
-        // Accumulate C11 steps from the request so sub-step increments at high zoom accumulate.
-        float base = APCAM_TARGET == APCAM_TARGET_C11 ? selected_zoom_command(server) : selected_zoom(server);
+        // Accumulate C11 steps from the request so sub-step increments at high zoom accumulate;
+        // the Z2-Mini's, because its zoom applies a frame or two after the request.
+        float base = APCAM_TARGET == APCAM_TARGET_C11 || APCAM_TARGET == APCAM_TARGET_Z2_MINI
+                         ? selected_zoom_command(server) : selected_zoom(server);
         float zoom = base + (value < 0.0f ? -0.1f : 0.1f);
         if (zoom < 1.0f) zoom = 1.0f;
         if (zoom > selected_zoom_max(server)) zoom = selected_zoom_max(server);

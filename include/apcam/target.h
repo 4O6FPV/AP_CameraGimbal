@@ -261,10 +261,10 @@
 #ifndef APCAM_SOC_RESUME_MC
 #define APCAM_SOC_RESUME_MC 60000
 #endif
-/* 1: the native AX capture helper sets AXERA's faster AE convergence, where it
- * can find it in the camera's own AE parameters (z1mini/ae_speed.h), and logs
- * the live picture's brightness while it settles. */
-#ifndef APCAM_AE_FAST_CONVERGENCE
-#define APCAM_AE_FAST_CONVERGENCE 0
+/* 1: the native AX capture helper records the first minute of the picture's
+ * brightness and of the ISP stages after AE (read only), for a picture that
+ * settles slowly after start-up. */
+#ifndef APCAM_ISP_STARTUP_TRACE
+#define APCAM_ISP_STARTUP_TRACE 0
 #endif
 #endif

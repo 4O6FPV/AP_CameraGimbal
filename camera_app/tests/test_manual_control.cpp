@@ -59,6 +59,11 @@ int ca_media_set_recording(ca_media *, bool on)
     recording = on;
     return 0;
 }
+static bool files_open;
+static uint32_t recorded_ms;
+bool ca_media_recording(const ca_media *) { return recording; }
+bool ca_media_recording_files_open(const ca_media *) { return recording || files_open; }
+uint32_t ca_mavlink_server_recording_ms(const ca_mavlink_server *) { return recording ? recorded_ms : 0; }
 
 static struct apcam_manual_packet exchange(struct ca_manual_control *c, int fd,
                                            struct apcam_manual_packet p)
@@ -86,10 +91,29 @@ int main(void)
     assert(exchange(&c, fd, p).result == 0 && saved_scope == CA_PHOTO_SCOPE_ALL);
     settings.photo_scope = CA_PHOTO_SCOPE_THERMAL;
     assert(exchange(&c, fd, p).result == 0 && saved_scope == CA_PHOTO_SCOPE_THERMAL);
+    p.action = APCAM_GET_RECORDING_STATUS;
+    p.value = 7;
+    struct apcam_manual_packet state = exchange(&c, fd, p);
+    assert(state.result == 0 && state.recording.flags == 0 && state.recording.elapsed_ms == 0 &&
+           state.value == 0 && !state.recording.reserved[0] && !state.recording.reserved[1]);
     p.action = APCAM_RECORD_START;
     assert(exchange(&c, fd, p).result == 0 && recording);
+    // The recording's age, as the ground station is told it, needing no lease.
+    recorded_ms = 61234;
+    p.action = APCAM_GET_RECORDING_STATUS;
+    state = exchange(&c, fd, p);
+    assert(state.result == 0 && state.recording.flags == APCAM_RECORDING_ACTIVE &&
+           state.recording.elapsed_ms == 61234 && state.magic == APCAM_MANUAL_MAGIC &&
+           state.action == APCAM_GET_RECORDING_STATUS);
     p.action = APCAM_RECORD_STOP;
     assert(exchange(&c, fd, p).result == 0 && !recording);
+    // Stopped, but its files still closing.
+    files_open = true;
+    p.action = APCAM_GET_RECORDING_STATUS;
+    state = exchange(&c, fd, p);
+    assert(state.result == 0 && state.recording.flags == APCAM_RECORDING_SAVING && !state.recording.elapsed_ms);
+    files_open = false;
+    assert(exchange(&c, fd, p).recording.flags == 0);
     p.action = APCAM_MANUAL_ACQUIRE;
     survey_mode = true;
     assert(exchange(&c, fd, p).result == -EBUSY && !c.active && suspends == 0);
@@ -148,6 +172,6 @@ int main(void)
     assert(exchange(&c, fd, p).result == -EACCES && !c.active);
     ca_manual_control_close(&c);
     close(fd);
-    puts("Manual control: ownership, renewal, bounded motion, expiry, release and restart passed");
+    puts("Manual control: recording state, ownership, renewal, bounded motion, expiry, release and restart passed");
     return 0;
 }

@@ -31,9 +31,14 @@
 #define APCAM_SOC_STOP_MC 80000
 #define APCAM_SOC_START_MAX_MC 75000
 #define APCAM_SOC_RESUME_MC 65000
-/* Without an IMX415 tuning file the sensor driver's AE settles slowly. */
-#define APCAM_AE_FAST_CONVERGENCE 1
-#define APCAM_HAVE_ZOOM 0
+/* The picture starts washed out and takes half a minute to settle, while
+ * exposure settles within a second: the capture helper records the first
+ * minute of the ISP stages after AE, read only, in /tmp/z2mini-isp.log. */
+#define APCAM_ISP_STARTUP_TRACE 1
+/* Digital zoom to 8x on the live 1080p stream: the middle of the 4K picture,
+ * scaled by the IVPS engine. Up to 2x it loses no detail. 4K recordings and
+ * photos keep the whole picture. */
+#define APCAM_HAVE_ZOOM 1
 #define APCAM_NUM_RECORDING_CHANNELS 1
 #define APCAM_VENDOR_PROTOCOL APCAM_PROTOCOL_XFROBOT
 #define APCAM_HAVE_THERMAL 0

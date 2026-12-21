@@ -38,6 +38,9 @@ int ca_mavlink_server_handle(struct ca_mavlink_server *server);
 void ca_mavlink_server_suspend_gimbal(struct ca_mavlink_server *server);
 /* true while a survey holds the gimbal; external pointing is ignored then */
 bool ca_mavlink_server_survey_owns_gimbal(const struct ca_mavlink_server *server);
+/* Milliseconds since the current recording started, as CAMERA_CAPTURE_STATUS
+ * reports it; 0 when not recording or without a server. */
+uint32_t ca_mavlink_server_recording_ms(const struct ca_mavlink_server *server);
 void ca_mavlink_server_feed_mcu(struct ca_mavlink_server *server,
                                 const uint8_t *data, size_t length);
 void ca_mavlink_server_periodic(struct ca_mavlink_server *server);

@@ -13,6 +13,7 @@
 #include "camera_app/metadata.h"
 #include "camera_app/still.h"
 #include "camera_app/video_metadata.h"
+#include "camera_app/video_fov.h"
 #include "camera_app/log.h"
 #include <errno.h>
 #include <limits.h>
@@ -69,6 +70,10 @@ struct APC_Media_Z1Mini_State {
     uint32_t photo_sequence;
     unsigned photo_waiting;
     struct z1_photo photos[2];
+    /* Digital zoom of the live stream, in tenths (see native.h). Off for good
+     * once a helper has ended unexpectedly while zoomed. */
+    struct ca_z1_zoom_control zoom;
+    atomic_bool zoom_off;
     atomic_bool stop, ready, recording;
     pthread_t thread;
     bool started, wait_key, have_pts, have_thermal_pts, native;
@@ -123,6 +128,7 @@ public:
     const char * recording_path() const override;
     int set_zoom(float zoom) override;
     float zoom() const override;
+    float lens_zoom_command(enum ca_media_lens lens) const override;
     float hfov(bool thermal) const override;
     unsigned frame_rate(bool thermal) const override;
     int set_lens(enum ca_media_lens lens) override;
@@ -154,6 +160,12 @@ static uint64_t monotonic_us(void)
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
+/* The live stream's horizontal field of view at a zoom in tenths: digital
+ * zoom narrows the view as a longer lens would. */
+static float live_hfov(unsigned tenths)
+{
+    return tenths <= CA_Z1_ZOOM_NONE ? Z1_HFOV_DEG : ca_lens1_hfov(tenths / 10.0f);
+}
 static void consume_native(void *opaque, const uint8_t *data, size_t n, uint64_t pts, bool key, unsigned stream)
 {
     struct APC_Media_Z1Mini_State *m = (struct APC_Media_Z1Mini_State*)(opaque);
@@ -164,7 +176,8 @@ static void consume_native(void *opaque, const uint8_t *data, size_t n, uint64_t
         pts += m->thermal_pts_offset;
         if (pts <= m->last_pts[2]) pts = m->last_pts[2] + 1;
         m->last_pts[2] = pts;
-        const ca_optics thermal = ca_optics_sample(CA_CAL_THERMAL, APCAM_LENS2_FOV_H, 0);
+        ca_optics thermal = ca_optics_sample(CA_CAL_THERMAL, APCAM_LENS2_FOV_H, 0);
+        thermal.pose.zoom = 1.0f;  /* never zoomed */
         (void)ca_rtsp_push_video_timed(m->rtsp, m->sub, data, n, key, &thermal, pts);
         (void)ca_live_video_server_publish(m->live, 1, data, n, pts, key, &thermal);
         return;
@@ -175,8 +188,12 @@ static void consume_native(void *opaque, const uint8_t *data, size_t n, uint64_t
     pts += m->pts_offset;
     if (pts <= m->last_pts[stream]) pts = m->last_pts[stream] + 1;
     m->last_pts[stream] = pts;
-    // one pose and field of view for every copy of this frame
-    const ca_optics optics = ca_optics_sample(CA_CAL_WIDE, Z1_HFOV_DEG, 0);
+    // one pose and field of view for every copy of this frame: the live
+    // stream's at the zoom of the frames now arriving (the helper says so before
+    // the first of them), the 4K stream's always the whole picture
+    const unsigned tenths = stream == 0 ? atomic_load(&m->zoom.applied) : CA_Z1_ZOOM_NONE;
+    ca_optics optics = ca_optics_sample(CA_CAL_WIDE, live_hfov(tenths), 0);
+    optics.pose.zoom = tenths / 10.0f;
     /* The live RGB stream; on the Z1-Mini /video2 repeats it. */
     if (stream == 0) for (unsigned i = 0; i < (APCAM_HAVE_THERMAL_VIDEO ? 1U : 2U); i++) {
         (void)ca_rtsp_push_video_timed(m->rtsp, i ? m->sub : 0, data, n, key, &optics, pts);
@@ -279,9 +296,18 @@ static void *receiver(void *opaque)
                 [](void *opaque,const ca_tracking_frame &frame) {
                     auto *m=static_cast<APC_Media_Z1Mini_State *>(opaque);
                     pthread_mutex_lock(&m->lock); m->tracking=frame; pthread_mutex_unlock(&m->lock);
-                }, &m->photo, consume_photo);
+                }, &m->photo, consume_photo, &m->zoom);
             abandon_photo(m);
             ca_log("Z1 native AX capture stopped result=%d", result);
+            /* A new helper starts with the whole picture. One that ended while
+             * zoomed, not stopped and not too hot, may have ended because of
+             * zoom: rather than risk that again, zoom stays off. */
+            const bool zoomed = atomic_load(&m->zoom.applied) != CA_Z1_ZOOM_NONE;
+            atomic_store(&m->zoom.desired, CA_Z1_ZOOM_NONE);
+            atomic_store(&m->zoom.applied, CA_Z1_ZOOM_NONE);
+            if (zoomed && !atomic_load(&m->stop) && soc_millidegrees() < Z1_NATIVE_HOT_MC &&
+                !atomic_exchange(&m->zoom_off, true))
+                ca_log("Z1 zoom is off until camera-app restarts: the capture helper ended while zoomed");
             if (monotonic_us() - started >= 60000000ULL) restarts = 0;
             int soc = soc_millidegrees();
             if (soc >= Z1_NATIVE_HOT_MC && !atomic_load(&m->stop) && atomic_load(&m->ready)) {
@@ -348,6 +374,8 @@ int APC_Media_Z1Mini::init(const struct ca_media_config *c)
     m->owner = this;
     m->config = *c;
     m->native = native;
+    atomic_store(&m->zoom.desired, CA_Z1_ZOOM_NONE);
+    atomic_store(&m->zoom.applied, CA_Z1_ZOOM_NONE);
     pthread_mutex_init(&m->lock, NULL);
     pthread_mutex_init(&m->photo_lock, NULL);
     pthread_mutex_init(&m->photo_reply_lock, NULL);
@@ -436,19 +464,43 @@ const char * APC_Media_Z1Mini::recording_path() const
 {
     const auto *m = _state; return m ? m->path : ""; }
 static int unsupported(void) { errno = ENOTSUP; return -1; }
+/* Digital zoom, applied by the helper from its next frames: zoom() is what
+ * the live stream has now, lens_zoom_command() what was last asked for. */
 int APC_Media_Z1Mini::set_zoom(float z)
 {
-    auto *m = _state; (void)m; return z == 1 ? 0 : unsupported(); }
+    auto *m = _state;
+    if (!m) { errno = EINVAL; return -1; }
+    if (!isfinite(z) || z < 1.0f || z > APCAM_ZOOM_MAX + 0.001f) { errno = EINVAL; return -1; }
+    const unsigned tenths = (unsigned)lroundf(z * 10.0f);
+    if (tenths == CA_Z1_ZOOM_NONE) {
+        atomic_store(&m->zoom.desired, tenths);
+        return 0;
+    }
+#if APCAM_HAVE_ZOOM
+    if (!atomic_load(&m->zoom_off) && tenths <= atomic_load(&m->zoom.supported)) {
+        atomic_store(&m->zoom.desired, tenths);
+        return 0;
+    }
+#endif
+    return unsupported();
+}
 float APC_Media_Z1Mini::zoom() const
 {
-    const auto *m = _state; (void)m; return 1; }
+    const auto *m = _state; return m ? atomic_load(&m->zoom.applied) / 10.0f : 1.0f; }
+float APC_Media_Z1Mini::lens_zoom_command(enum ca_media_lens lens) const
+{
+    const auto *m = _state;
+    if (lens != CA_MEDIA_LENS_WIDE) return NAN;
+    return m ? atomic_load(&m->zoom.desired) / 10.0f : 1.0f;
+}
 float APC_Media_Z1Mini::hfov(bool thermal) const
 {
-    const auto *m = _state; (void)m;
+    const auto *m = _state;
+    const float live = live_hfov(m ? atomic_load(&m->zoom.applied) : CA_Z1_ZOOM_NONE);
 #if APCAM_HAVE_THERMAL_VIDEO
-    return thermal ? APCAM_LENS2_FOV_H : Z1_HFOV_DEG; }
+    return thermal ? APCAM_LENS2_FOV_H : live; }
 #else
-    return thermal ? NAN : Z1_HFOV_DEG; }
+    return thermal ? NAN : live; }
 #endif
 int APC_Media_Z1Mini::set_lens(enum ca_media_lens l)
 {
@@ -528,8 +580,9 @@ int APC_Media_Z1Mini::capture_photo(enum ca_photo_scope s)
         if (!(lenses & (1U << slot))) continue;
         const char *name = slot ? "thermal" : "4K";
         if (photos[slot].jpeg) {
-            const struct ca_metadata calibrated =
+            struct ca_metadata calibrated =
                 ca_optics_from_pose(slot ? CA_CAL_THERMAL : CA_CAL_WIDE, 0, pose).pose;
+            calibrated.zoom = 1.0f;  /* a photo is the whole picture, zoomed or not */
             char path[PATH_MAX];
             if (ca_still_write_jpeg(m->config.capture_root, slot ? 'I' : 'C', photos[slot].jpeg,
                                     photos[slot].size, &captured_at, path, sizeof(path), &calibrated) == 0) {

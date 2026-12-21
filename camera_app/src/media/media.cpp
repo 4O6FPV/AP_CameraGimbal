@@ -604,7 +604,8 @@ float APC_Media::hfov(bool thermal) const
 { return _backend ? _backend->hfov(thermal) : NAN; }
 float APC_Media::lens_zoom_command(enum ca_media_lens lens) const
 {
-    if (_backend && (_camera.has_independent_lens_zoom() || APCAM_TARGET == APCAM_TARGET_C11))
+    if (_backend && (_camera.has_independent_lens_zoom() || APCAM_TARGET == APCAM_TARGET_C11 ||
+                     APCAM_TARGET == APCAM_TARGET_Z2_MINI))
         return _backend->lens_zoom_command(lens);
     return lens_zoom(lens);
 }

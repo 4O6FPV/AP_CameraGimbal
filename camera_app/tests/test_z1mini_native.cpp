@@ -73,6 +73,39 @@ int main(int argc, char **argv)
             pause();
             return 0;
         }
+        if (!strncmp(mode,"zoom",4)) {
+            /* Zoom: offered before any frame, asked for, answered before the
+             * frames that have it; a failure turns it off. */
+            const bool fail=!strcmp(mode,"zoom-fail"), bad=!strcmp(mode,"zoom-bad");
+            struct ca_z1_native_header ready={CA_Z1_NATIVE_ZOOM_MAGIC,0,CA_Z1_NATIVE_ZOOM_READY,80,0};
+            if (write(3,&ready,sizeof(ready))!=sizeof(ready)) return 1;
+            struct ca_z1_zoom_request request;
+            if (read_request(3,(struct ca_z1_overlay_request *)&request) || !request.sequence ||
+                request.kind!=CA_Z1_NATIVE_ZOOM_KIND || request.tenths!=25 || request.reserved[0] ||
+                request.reserved[1]) return 1;
+            struct ca_z1_native_header frame_header={CA_Z1_NATIVE_MAGIC,5,1234567,1,0};
+            if (!fail && !bad) {
+                /* Frames still of the whole picture: told, not yet the answer. */
+                struct ca_z1_native_header whole={CA_Z1_NATIVE_ZOOM_MAGIC,0,0,0,10};
+                if (write(3,&whole,sizeof(whole))!=sizeof(whole)) return 1;
+            }
+            struct ca_z1_native_header said={CA_Z1_NATIVE_ZOOM_MAGIC,0,request.sequence,fail ? (uint32_t)EIO : 0U,
+                                             fail ? 10U : bad ? 300U : 25U};
+            if (write(3,&said,sizeof(said))!=sizeof(said)) return 1;
+            if (fail) {
+                /* Off: nothing more is asked of this helper. */
+                usleep(50000);
+                uint8_t byte;
+                if (recv(3,&byte,1,MSG_DONTWAIT)>0) return 1;
+            }
+            for (unsigned i=0;i<2;i++) {
+                frame_header.stream=i;
+                if (write(3,&frame_header,sizeof(frame_header))!=sizeof(frame_header) ||
+                    write(3,"\0\0\0\1\x65",5)!=5) return 1;
+            }
+            pause();
+            return 0;
+        }
         if (!strcmp(mode,"overlay") || !strcmp(mode,"retry")) {
             struct ca_z1_native_header hello={CA_Z1_NATIVE_OVERLAY_MAGIC,0,CA_Z1_NATIVE_OVERLAY_READY,0,0};
             if (write(3,&hello,sizeof(hello))!=sizeof(hello)) return 1;
@@ -153,7 +186,8 @@ int main(int argc, char **argv)
         }
         return 0;
     }
-    const char *modes[] = {"valid", "oversized", "truncated", "stream", "ae-size", "overlay", "retry", "legacy", "inverted", "luma-size", "thermal"};
+    const char *modes[] = {"valid", "oversized", "truncated", "stream", "ae-size", "overlay", "retry", "legacy", "inverted", "luma-size", "thermal",
+                           "zoom", "zoom-fail", "zoom-bad"};
     for (unsigned i = 0; i < sizeof(modes)/sizeof(modes[0]); i++) {
         setenv("Z1_NATIVE_TEST_MODE", modes[i], 1);
         atomic_store(&stopped, false);
@@ -161,16 +195,27 @@ int main(int argc, char **argv)
         thermal_mode = i == 10;
         stop_after = i==6 ? 195 : 2;
         struct ca_z1_overlay_control overlay={.desired=1,.applied=-EINPROGRESS};
+        const bool zoom_test=i>=11, zoom_bad=i==13;
+        struct ca_z1_zoom_control zoom={};
+        atomic_store(&zoom.desired, 25U);
+        atomic_store(&zoom.applied, 0U);
+        atomic_store(&zoom.supported, 7U);
         bool valid=i==0 || i==5 || i==7 || i==8;
         bool overlay_test=i>=5 && i<=7;
-        int result = ca_z1_native_receive(argv[0], &stopped, frame, exposure, NULL, overlay_test ? &overlay : NULL, i==8, tracking);
+        int result = ca_z1_native_receive(argv[0], &stopped, frame, exposure, NULL, overlay_test ? &overlay : NULL, i==8, tracking,
+                                          NULL, NULL, zoom_test ? &zoom : NULL);
         if (overlay_test) assert(atomic_load(&overlay.applied)==(i==7 ? -ENOTSUP : 1));
-        assert(result == (valid || i==6 || thermal_mode ? 0 : -1));
+        assert(result == (valid || i==6 || thermal_mode || (zoom_test && !zoom_bad) ? 0 : -1));
         assert(exposure_count == (valid ? 1U : 0U));
         assert(luma_count == (valid ? 1U : 0U));
-        assert(count == (valid || thermal_mode ? 2U : i==6 ? 195U : 0U));
+        assert(count == (valid || thermal_mode || (zoom_test && !zoom_bad) ? 2U : i==6 ? 195U : 0U));
+        if (i == 11) assert(atomic_load(&zoom.applied) == 25U && atomic_load(&zoom.desired) == 25U);
+        if (i == 12) assert(atomic_load(&zoom.applied) == 10U && atomic_load(&zoom.desired) == 10U);
+        /* None offered once the helper has gone. */
+        if (zoom_test) assert(atomic_load(&zoom.supported) == 0U);
         assert(waitpid(-1, NULL, WNOHANG) == -1); /* no leaked helper children */
     }
-    puts("Z1 native IPC: two fragmented streams, thermal stream 2, malformed size/stream, truncated header and child cleanup passed");
+    puts("Z1 native IPC: two fragmented streams, thermal stream 2, zoom requests and answers, malformed size/stream, "
+         "truncated header and child cleanup passed");
     return 0;
 }

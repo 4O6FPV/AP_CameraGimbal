@@ -291,10 +291,11 @@ def main():
             command(mav.MAV_CMD_REQUEST_CAMERA_INFORMATION)
             info = receive('CAMERA_INFORMATION')
             assert bytes(info.model_name).rstrip(b'\0') == f'XFRobot {product}'.encode(), info
-            # The Z2-Mini also takes photos, in either mode.
+            # The Z2-Mini also takes photos, in either mode, and zooms digitally.
             photo_flags = (mav.CAMERA_CAP_FLAGS_CAPTURE_IMAGE | mav.CAMERA_CAP_FLAGS_HAS_MODES |
                            mav.CAMERA_CAP_FLAGS_CAN_CAPTURE_IMAGE_IN_VIDEO_MODE |
-                           mav.CAMERA_CAP_FLAGS_CAN_CAPTURE_VIDEO_IN_IMAGE_MODE) if model == 'z2mini' else 0
+                           mav.CAMERA_CAP_FLAGS_CAN_CAPTURE_VIDEO_IN_IMAGE_MODE |
+                           mav.CAMERA_CAP_FLAGS_HAS_BASIC_ZOOM) if model == 'z2mini' else 0
             assert info.flags == (mav.CAMERA_CAP_FLAGS_CAPTURE_VIDEO | mav.CAMERA_CAP_FLAGS_HAS_VIDEO_STREAM |
                                   photo_flags), info.flags
             receive('COMMAND_ACK')

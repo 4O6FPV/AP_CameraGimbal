@@ -294,8 +294,10 @@ with tempfile.TemporaryDirectory(prefix='z2mini-photo-') as directory:
                 assert time.monotonic() < end, (root/'web.log').read_text()
                 time.sleep(.05)
         assert status == 200, sensors
-        for action in ('/sensors/capture', '/sensors/record/start', '/sensors/record/stop'):
+        # One record button: Start while not recording (red Stop while recording).
+        for action in ('/sensors/capture', '/sensors/record/start'):
             assert action in sensors, (action, sensors)
+        assert '/sensors/record/stop' not in sensors, sensors
         csrf = re.search(r'name=csrf value="([0-9a-f]+)"', sensors)[1]
         status, body = page('/sensors/capture', {'csrf': csrf})
         assert status == 200 and 'Photo captured and saved' in body, (status, body, (root/'app.log').read_text()[-2000:])
@@ -307,6 +309,7 @@ with tempfile.TemporaryDirectory(prefix='z2mini-photo-') as directory:
 
         status, body = page('/sensors/record/start', {'csrf': csrf})
         assert status == 200 and 'Recording started' in body, (status, body)
+        assert 'class="record-toggle danger" formaction=/sensors/record/stop' in body, body
         time.sleep(1.5)
         status, body = page('/sensors/record/stop', {'csrf': csrf})
         assert status == 200 and 'Recording stopped' in body, (status, body)

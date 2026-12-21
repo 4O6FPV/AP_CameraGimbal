@@ -33,13 +33,19 @@ static int receive_exact(int fd, void *data, size_t size, const atomic_bool *sto
 int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
                          ca_z1_native_frame_fn publish, ca_z1_native_exposure_fn exposure, void *opaque,
                          struct ca_z1_overlay_control *overlay, bool inverted, ca_z1_native_tracking_fn tracking,
-                         struct ca_z1_photo_control *photo, ca_z1_native_photo_fn photo_reply)
+                         struct ca_z1_photo_control *photo, ca_z1_native_photo_fn photo_reply,
+                         struct ca_z1_zoom_control *zoom)
 {
     /* Until this helper says which lenses it can photograph; a request meant
      * for the last one is not sent to it. */
     if (photo) {
         atomic_store(&photo->supported, 0U);
         atomic_store(&photo->request, 0U);
+    }
+    /* Likewise until it says how far it can zoom; it starts with the whole picture. */
+    if (zoom) {
+        atomic_store(&zoom->supported, 0U);
+        atomic_store(&zoom->applied, CA_Z1_ZOOM_NONE);
     }
     int sockets[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets)) return -1;
@@ -82,6 +88,13 @@ int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
     bool pending_photo=false;
     struct ca_z1_photo_request photo_request= {};
     size_t photo_request_offset=0;
+    /* One zoom request at a time, always the latest zoom wanted: answered
+     * once the live frames have it (see native.h). */
+    bool pending_zoom=false, awaiting_zoom=false;
+    struct ca_z1_zoom_request zoom_request= {};
+    size_t zoom_request_offset=0;
+    uint32_t zoom_sequence=0;
+    unsigned zoom_sent=CA_Z1_ZOOM_NONE, zoom_wait_frames=0;
     while (!atomic_load(stop)) {
         /* A live helper can lose an acknowledgement while still producing
          * video. Retry after three seconds of frames rather than leaving the
@@ -90,7 +103,7 @@ int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
             awaiting_overlay=false;
             overlay_wait_frames=0;
         }
-        if (overlay && overlay_supported && !awaiting_overlay && !pending_overlay && !pending_photo &&
+        if (overlay && overlay_supported && !awaiting_overlay && !pending_overlay && !pending_photo && !pending_zoom &&
             atomic_load(&overlay->applied)==-EINPROGRESS) {
             if (++next_overlay_sequence==0) ++next_overlay_sequence;
             overlay_request=(struct ca_z1_overlay_request){
@@ -118,7 +131,7 @@ int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
                 pending_overlay=false;
             }
         }
-        if (photo && !pending_photo && !pending_overlay && atomic_load(&photo->supported)) {
+        if (photo && !pending_photo && !pending_overlay && !pending_zoom && atomic_load(&photo->supported)) {
             const unsigned asked=atomic_exchange(&photo->request,0U);
             if (asked) {
                 photo_request=(struct ca_z1_photo_request){
@@ -146,8 +159,75 @@ int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
                         photo_reply(opaque,photo_request.sequence,lens,NULL,0,(uint64_t)error);
             }
         }
+        /* As for the overlay, an answer lost is not waited for forever. */
+        if (awaiting_zoom && zoom_wait_frames >= 180) {
+            awaiting_zoom=false;
+            zoom_wait_frames=0;
+            zoom_sent=atomic_load(&zoom->applied);
+        }
+        if (zoom && !pending_zoom && !awaiting_zoom && !pending_overlay && !pending_photo &&
+            atomic_load(&zoom->supported)) {
+            const unsigned wanted=atomic_load(&zoom->desired);
+            if (wanted!=zoom_sent && wanted>=CA_Z1_ZOOM_NONE && wanted<=atomic_load(&zoom->supported)) {
+                if (++zoom_sequence==0) ++zoom_sequence;
+                zoom_request=(struct ca_z1_zoom_request){
+                    .sequence=zoom_sequence,
+                    .tenths=(uint8_t)wanted,
+                    .kind=CA_Z1_NATIVE_ZOOM_KIND,
+                    .reserved={0,0},
+                };
+                zoom_request_offset=0;
+                pending_zoom=true;
+                zoom_sent=wanted;
+            }
+        }
+        if (pending_zoom) {
+            ssize_t sent=send(sockets[0],(const uint8_t *)&zoom_request+zoom_request_offset,
+                              sizeof(zoom_request)-zoom_request_offset,
+                              MSG_NOSIGNAL|MSG_DONTWAIT);
+            if (sent>0) {
+                zoom_request_offset+=(size_t)sent;
+                if (zoom_request_offset==sizeof(zoom_request)) {
+                    pending_zoom=false;
+                    awaiting_zoom=true;
+                    zoom_wait_frames=0;
+                }
+            } else if (sent<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) {
+                pending_zoom=false;
+                zoom_sent=atomic_load(&zoom->applied);
+            }
+        }
         struct ca_z1_native_header header;
         if (receive_exact(sockets[0], &header, sizeof(header), stop)) break;
+        if (header.magic==CA_Z1_NATIVE_ZOOM_MAGIC) {
+            if (header.size) break;
+            if (header.pts==CA_Z1_NATIVE_ZOOM_READY) {
+                if (header.stream || (header.key && (header.key<=CA_Z1_ZOOM_NONE || header.key>255))) break;
+                if (zoom) atomic_store(&zoom->supported,header.key);
+                if (header.key) ca_log("Z1 native capture helper zooms up to %u.%ux", header.key/10, header.key%10);
+                continue;
+            }
+            if (header.stream<CA_Z1_ZOOM_NONE || header.stream>255 || header.key>4095) {
+                ca_log("Z1 native capture helper sent an invalid zoom header");
+                break;
+            }
+            if (zoom) {
+                atomic_store(&zoom->applied,header.stream);
+                if (header.key) {
+                    if (atomic_load(&zoom->supported))
+                        ca_log("Z1 zoom failed: %s; the live stream shows the whole picture",
+                               strerror((int)header.key));
+                    atomic_store(&zoom->supported,0U);
+                    atomic_store(&zoom->desired,CA_Z1_ZOOM_NONE);
+                    zoom_sent=CA_Z1_ZOOM_NONE;
+                }
+            }
+            if (awaiting_zoom && header.pts==zoom_sequence) {
+                awaiting_zoom=false;
+                zoom_wait_frames=0;
+            }
+            continue;
+        }
         if (header.magic==CA_Z1_NATIVE_PHOTO_MAGIC) {
             if (header.pts==CA_Z1_NATIVE_PHOTO_READY && !header.size && !header.stream) {
                 if (header.key&~CA_Z1_PHOTO_LENSES) break;
@@ -238,9 +318,11 @@ int ca_z1_native_receive(const char *helper, const atomic_bool *stop,
         if (receive_exact(sockets[0], frame, header.size, stop)) break;
         publish(opaque, frame, header.size, header.pts, header.key != 0, header.stream);
         if (awaiting_overlay && overlay_wait_frames < 180) overlay_wait_frames++;
+        if (awaiting_zoom && zoom_wait_frames < 180) zoom_wait_frames++;
     }
     if (atomic_load(stop)) result = 0;
     if (photo) atomic_store(&photo->supported, 0U);
+    if (zoom) atomic_store(&zoom->supported, 0U);
     free(frame);
     close(sockets[0]);
     kill(child, SIGTERM);

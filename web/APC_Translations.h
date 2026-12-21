@@ -519,6 +519,10 @@ enum string_id {
     S_SENSORS_RECORD_STOP,
     S_SENSORS_RECORD_STARTED,
     S_SENSORS_RECORD_STOPPED,
+    S_RECORD_REC,
+    S_RECORD_SAVING,
+    S_RECORD_UNKNOWN,
+    S_RECORD_FAILED,
     S_SENSORS_BROWSE_REC,
     S_SENSORS_SCOPE_NOTE,
     S_SENSORS_VIDEO_ONLY,
@@ -1354,6 +1358,10 @@ static constexpr Translations translations = [] {
     result[S_SENSORS_RECORD_STOP] = {"Stop recording", "停止录像", "録画停止"};
     result[S_SENSORS_RECORD_STARTED] = {"Recording started", "录像已开始", "録画を開始しました"};
     result[S_SENSORS_RECORD_STOPPED] = {"Recording stopped", "录像已停止", "録画を停止しました"};
+    result[S_RECORD_REC] = {"REC", "REC", "REC"};
+    result[S_RECORD_SAVING] = {"Saving the recording…", "正在保存录像…", "録画を保存しています…"};
+    result[S_RECORD_UNKNOWN] = {"Recording state unavailable", "无法获取录像状态", "録画状態を取得できません"};
+    result[S_RECORD_FAILED] = {"Recording control failed: ", "录像控制失败：", "録画の操作に失敗しました: "};
     result[S_STATUS_UPGRADE_VERIFY_C11] = {" The launcher verifies the application bundle and restarts the web service.", " 启动器会校验应用程序包并重新启动网页服务。", " ランチャーがアプリケーションバンドルを検証し、Web サービスを再起動します。"};
     result[S_SENSORS_BROWSE_REC] = {"Browse recordings", "浏览录像", "録画を閲覧"};
     result[S_SENSORS_SCOPE_NOTE] = {"The ArduPilot camera app's <strong>Photo capture scope</strong> parameter controls which lenses are saved. New packages default to All lenses.", "ArduPilot 相机应用的<strong>拍照范围</strong>参数决定保存哪些镜头的图像。新版升级包默认为“全部镜头”。", "ArduPilot カメラアプリの<strong>静止画の撮影範囲</strong>パラメータで、どのレンズの画像を保存するかが決まります。新しいパッケージの既定値は「すべてのレンズ」です。"};

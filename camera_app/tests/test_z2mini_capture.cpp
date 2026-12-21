@@ -3,9 +3,8 @@
  * 4K stream at half the sensor's frame rate. */
 static char test_soc_path[64] = "/nonexistent";
 #define CA_Z1_SOC_TEMPERATURE_PATH test_soc_path
-static char test_ae_log[128], test_ae_state[128];
-#define Z2_AE_LOG_PATH test_ae_log
-#define Z2_AE_STATE_PATH test_ae_state
+static char test_isp_log[128];
+#define ISP_TRACE_PATH test_isp_log
 #define main capture_main
 #define dlsym test_dlsym
 #include "../src/backends/z1mini/ax_capture.cpp"
@@ -13,8 +12,14 @@ static char test_ae_log[128], test_ae_state[128];
 #undef main
 #include <assert.h>
 #include <algorithm>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
+
+/* The workers run on threads of their own in the zoom tests. */
+static std::recursive_mutex mock_lock;
+#define MOCK std::lock_guard<std::recursive_mutex> mock_guard(mock_lock)
 
 #define QUEUE_EMPTY ((int)0x80070222U)    /* AX_VENC_GetStream after a clock change */
 #define VIN_TIMEOUT ((int)0x80110127U)
@@ -44,18 +49,22 @@ static int next_result(std::vector<int> &results)
 /* Encoder input per channel: 0 live 1080p, 1 4K, 2 thermal, 3 and 4 JPEG. */
 static unsigned channel_sends[ENCODER_CHANNELS], channel_releases[ENCODER_CHANNELS];
 static std::vector<uint64_t> channel_pts[ENCODER_CHANNELS];
+static std::vector<AX_BLK> channel_blocks[ENCODER_CHANNELS];
 static int send_frame(uintptr_t channel, uintptr_t frame, uintptr_t timeout, uintptr_t unused)
 {
+    MOCK;
     (void)unused;
     assert(channel < ENCODER_CHANNELS && timeout == 1000);
     send_calls++;
     memcpy(&sent, reinterpret_cast<const void *>(frame), sizeof(sent));
     channel_sends[channel]++;
     channel_pts[channel].push_back(sent.stVFrame.u64PTS);
+    channel_blocks[channel].push_back(sent.stVFrame.u32BlkId[0]);
     return next_result(send_results);
 }
 static int get_stream(uintptr_t channel, uintptr_t output, uintptr_t timeout, uintptr_t unused)
 {
+    MOCK;
     (void)unused;
     assert(channel < ENCODER_CHANNELS && timeout == 1000);
     stream_calls++;
@@ -70,6 +79,7 @@ static int get_stream(uintptr_t channel, uintptr_t output, uintptr_t timeout, ui
 }
 static int release_stream(uintptr_t channel, uintptr_t, uintptr_t, uintptr_t)
 {
+    MOCK;
     assert(channel < ENCODER_CHANNELS);
     release_stream_calls++;
     channel_releases[channel]++;
@@ -79,9 +89,13 @@ static int release_stream(uintptr_t channel, uintptr_t, uintptr_t, uintptr_t)
  * Frame numbers listed in vin_dropped never arrive. */
 static unsigned vin_frame[2], vin_gets[2], vin_releases[2];
 static std::vector<unsigned> vin_dropped;
+/* With both workers running, a sensor that takes its time over each frame. */
+static unsigned vin_pace_us;
 static uint64_t vin_pts(unsigned frame) { return 5000000 + frame * 1000000ULL / APCAM_FRAME_RATE; }
 static int get_yuv_frame(uintptr_t pipe, uintptr_t channel, uintptr_t output, uintptr_t timeout)
 {
+    if (vin_pace_us) usleep(vin_pace_us);
+    MOCK;
     assert(pipe == 0 && channel <= 1 && timeout == 1000);
     while (std::find(vin_dropped.begin(), vin_dropped.end(), vin_frame[channel]) != vin_dropped.end())
         vin_frame[channel]++;
@@ -90,53 +104,144 @@ static int get_yuv_frame(uintptr_t pipe, uintptr_t channel, uintptr_t output, ui
     v.u32Height = channel ? 1080 : 2160;
     v.u32PicStride[0] = v.u32Width;
     v.enImgFormat = AX_YUV420_SEMIPLANAR;
+    v.u64PhyAddr[0] = channel ? 0x2000000ULL : 0x3000000ULL;
+    v.u64SeqNum = vin_frame[channel];
     v.u64PTS = vin_pts(vin_frame[channel]++);
     vin_gets[channel]++;
     return 0;
 }
 static int release_yuv_frame(uintptr_t pipe, uintptr_t channel, uintptr_t, uintptr_t)
 {
+    MOCK;
     assert(pipe == 0 && channel <= 1);
     vin_releases[channel]++;
     return 0;
 }
-/* Like the SDK's pool: THERMAL_BLOCKS blocks, each out until released. */
+/* Like the SDK's pool: THERMAL_BLOCKS blocks, each out until released. The
+ * zoom pool's ZOOM_BLOCKS blocks are 101 to 104. */
+#define ZOOM_POOL 11U
+#define ZOOM_BLOCK 101U
+#define ZOOM_ADDRESS(block) (0x40000000ULL + ((block) - ZOOM_BLOCK) * (AX_U64)ZOOM_BLOCK_BYTES)
+static bool zoom_out[ZOOM_BLOCKS];
+static unsigned zoom_gets, zoom_releases, zoom_most_out;
+static bool zoom_pool_empty;
+static unsigned zoom_blocks_out()
+{
+    unsigned out = 0;
+    for (bool b : zoom_out) out += b;
+    return out;
+}
+static bool zoom_block(AX_BLK block) { return block >= ZOOM_BLOCK && block < ZOOM_BLOCK + ZOOM_BLOCKS; }
 static AX_BLK pool_get(AX_POOL pool, AX_U64 size, const AX_S8 *partition)
 {
+    MOCK;
+    if (pool == ZOOM_POOL) {
+        assert(size == ZOOM_BLOCK_BYTES && !partition);
+        zoom_gets++;
+        for (unsigned i = 0; i < ZOOM_BLOCKS && !zoom_pool_empty; i++)
+            if (!zoom_out[i]) {
+                zoom_out[i] = true;
+                zoom_most_out = std::max(zoom_most_out, zoom_blocks_out());
+                return ZOOM_BLOCK + i;
+            }
+        return AX_INVALID_BLOCKID;
+    }
     assert(pool == 3 && size == sizeof(pool_memory) && !partition);
     pool_gets++;
     if (pool_empty || pool_outstanding == THERMAL_BLOCKS) return AX_INVALID_BLOCKID;
     pool_outstanding++;
     return 7;
 }
-static AX_VOID *pool_address(AX_BLK block) { assert(block == 7); return pool_memory; }
-static AX_U64 pool_physical(AX_BLK block) { assert(block == 7); return 0x1234560000ULL; }
+static uint8_t zoom_memory[4096];
+static AX_VOID *pool_address(AX_BLK block)
+{
+    MOCK;
+    if (zoom_block(block)) return zoom_memory;
+    assert(block == 7);
+    return pool_memory;
+}
+static AX_U64 pool_physical(AX_BLK block)
+{
+    MOCK;
+    if (zoom_block(block)) return ZOOM_ADDRESS(block);
+    assert(block == 7);
+    return 0x1234560000ULL;
+}
 static AX_S32 pool_release(AX_BLK block)
 {
+    MOCK;
+    if (zoom_block(block)) {
+        assert(zoom_out[block - ZOOM_BLOCK]);
+        zoom_out[block - ZOOM_BLOCK] = false;
+        zoom_releases++;
+        return 0;
+    }
     assert(block == 7 && pool_outstanding);
     pool_outstanding--;
     pool_releases++;
     return 0;
 }
+static AX_POOL_CONFIG_T created_pool;
+static bool pool_create_fails;
+static AX_POOL pool_create(AX_POOL_CONFIG_T *config)
+{
+    MOCK;
+    created_pool = *config;
+    return pool_create_fails ? AX_INVALID_POOLID : ZOOM_POOL;
+}
+/* IVPS: the crops asked for, and the results the next calls give. */
+static unsigned ivps_inits, ivps_deinits, crops;
+static int ivps_init_result;
+static std::vector<int> crop_results;
+static AX_VIDEO_FRAME_S crop_source, crop_destination;
+static unsigned crop_sleep_us;
+static AX_S32 ivps_init(AX_VOID) { MOCK; ivps_inits++; return ivps_init_result; }
+static AX_S32 ivps_deinit(AX_VOID) { MOCK; ivps_deinits++; return 0; }
+static AX_S32 crop_resize(const AX_VIDEO_FRAME_S *source, AX_VIDEO_FRAME_S *destination,
+                          const AX_IVPS_ASPECT_RATIO_S *aspect)
+{
+    if (crop_sleep_us) usleep(crop_sleep_us);
+    MOCK;
+    /* Stretched: the whole crop fills the whole destination. */
+    assert(aspect && aspect->eMode == AX_IVPS_ASPECT_RATIO_STRETCH);
+    crops++;
+    crop_source = *source;
+    crop_destination = *destination;
+    /* What a call may leave in the frame, which the encoder must not see. */
+    destination->u64PrivateData = 0xdeadbeef;
+    destination->s16OffsetRight = 77;
+    return next_result(crop_results);
+}
 
 /* The cached luma read */
 static uint8_t luma_frame[1920 * 1080];
 static unsigned cached_maps, invalidations, uncached_maps, unmaps;
+static bool luma_address(AX_U64 address)
+{
+    return address == 0x2000000ULL ||
+           (address >= ZOOM_ADDRESS(ZOOM_BLOCK) && address < ZOOM_ADDRESS(ZOOM_BLOCK + ZOOM_BLOCKS) &&
+            (address - ZOOM_ADDRESS(ZOOM_BLOCK)) % ZOOM_BLOCK_BYTES == 0);
+}
+static unsigned zoomed_luma_reads;
 static void *map_cached(AX_U64 address, AX_U32 size)
 {
-    assert(address == 0x2000000ULL && size == sizeof(luma_frame));
+    MOCK;
+    assert(luma_address(address) && size == sizeof(luma_frame));
+    if (address != 0x2000000ULL) zoomed_luma_reads++;
     cached_maps++;
     return luma_frame;
 }
 static AX_S32 invalidate(AX_U64 address, AX_VOID *pixels, AX_U32 size)
 {
-    assert(address == 0x2000000ULL && pixels == luma_frame && size == sizeof(luma_frame));
+    MOCK;
+    assert(luma_address(address) && pixels == luma_frame && size == sizeof(luma_frame));
     invalidations++;
     return 0;
 }
-static void *map_uncached(AX_U64, AX_U32) { uncached_maps++; return luma_frame; }
+static void *map_uncached(AX_U64, AX_U32) { MOCK; uncached_maps++; return luma_frame; }
 static AX_S32 unmap(void *pixels, AX_U32 size)
 {
+    MOCK;
     assert(pixels == luma_frame && size == sizeof(luma_frame));
     unmaps++;
     return 0;
@@ -171,48 +276,45 @@ static int start_receiving(uintptr_t channel, uintptr_t recv, uintptr_t, uintptr
     return 0;
 }
 
-/* The camera's AE library: GetAeParam writes camera_ae, whatever its size;
- * SetAeParam reads as many bytes, and keeps them if ae_set_keeps. */
-static std::vector<uint8_t> camera_ae, camera_ae_set;
-static unsigned ae_gets, ae_sets;
-static int ae_get_result, ae_set_result;
-static bool ae_unstable, ae_set_keeps = true, ae_no_set;
-static uint8_t camera_status[112];
-static int get_ae_param(AX_U8 pipe, void *block)
+/* The camera's ISP library, for the start-up trace: each query writes its
+ * block field by field, leaving a padding byte unwritten, and can be missing
+ * or fail. */
+struct isp_mock { const char *name; std::vector<uint8_t> block; int result; bool missing; unsigned calls; };
+static std::vector<isp_mock> isp_mocks;
+static isp_mock *isp_find(const char *name)
 {
-    assert(pipe == 0);
-    ae_gets++;
-    if (ae_get_result) return ae_get_result;
-    memcpy(block, camera_ae.data(), camera_ae.size());
-    if (ae_unstable) static_cast<uint8_t *>(block)[100] = (uint8_t)ae_gets;
+    for (auto &m : isp_mocks)
+        if (!strcmp(m.name, name)) return &m;
+    return NULL;
+}
+template <unsigned N> static int isp_query(AX_U8 pipe, void *block)
+{
+    MOCK;
+    assert(pipe == 0 && N < isp_mocks.size());
+    isp_mock &m = isp_mocks[N];
+    m.calls++;
+    if (m.result) return m.result;
+    uint8_t *bytes = static_cast<uint8_t *>(block);
+    for (size_t i = 0; i < m.block.size(); i++)
+        if (i != 5) bytes[i] = m.block[i];  /* byte 5 is padding */
     return 0;
 }
-static int set_ae_param(AX_U8 pipe, void *block)
-{
-    assert(pipe == 0);
-    ae_sets++;
-    const uint8_t *bytes = static_cast<const uint8_t *>(block);
-    camera_ae_set.assign(bytes, bytes + camera_ae.size());
-    if (ae_set_result) return ae_set_result;
-    if (ae_set_keeps) camera_ae = camera_ae_set;
-    return 0;
-}
-static int get_ae_status(AX_U8 pipe, void *block)
-{
-    assert(pipe == 0);
-    memcpy(block, camera_status, sizeof(camera_status));
-    return 0;
-}
-static int get_isp_version(AX_U8 pipe, void *block)
-{
-    assert(pipe == 0);
-    uint8_t version[12 + 32 + 64] = {1, 0, 0, 0, 23, 0, 0, 0, 4, 0, 0, 0};
-    memcpy(version + 12, "Mar 31 2025 18:51:53", 20);
-    memcpy(version + 44, "AX620_ISP_V1.23.4", 17);
-    memcpy(block, version, sizeof(version));
-    return 0;
-}
+static const struct { const char *name; void *function; } isp_functions[] = {
+    {"AX_ISP_GetVersion", reinterpret_cast<void *>(isp_query<0>)},
+    {"AX_ISP_IQ_GetAeParam", reinterpret_cast<void *>(isp_query<1>)},
+    {"AX_ISP_IQ_GetAeStatus", reinterpret_cast<void *>(isp_query<2>)},
+    {"AX_ISP_IQ_GetAwbStatus", reinterpret_cast<void *>(isp_query<3>)},
+    {"AX_ISP_IQ_GetBlcParam", reinterpret_cast<void *>(isp_query<4>)},
+    {"AX_ISP_IQ_GetRltmParam", reinterpret_cast<void *>(isp_query<5>)},
+    {"AX_ISP_IQ_GetDehazeParam", reinterpret_cast<void *>(isp_query<6>)},
+    {"AX_ISP_IQ_GetGammaParam", reinterpret_cast<void *>(isp_query<7>)},
+    {"AX_ISP_IQ_GetNpuParam", reinterpret_cast<void *>(isp_query<8>)},
+    {"AX_ISP_IQ_GetYcprocParam", reinterpret_cast<void *>(isp_query<9>)},
+    {"AX_ISP_IQ_GetWbGainParam", reinterpret_cast<void *>(isp_query<10>)},
+    {"AX_ISP_IQ_GetAwbParam", reinterpret_cast<void *>(isp_query<11>)},
+};
 
+static bool no_ivps;
 void *test_dlsym(void *handle, const char *name) noexcept
 {
     (void)handle;
@@ -235,12 +337,17 @@ void *test_dlsym(void *handle, const char *name) noexcept
         {"AX_SYS_MinvalidateCache", reinterpret_cast<void *>(invalidate)},
         {"AX_SYS_Mmap", reinterpret_cast<void *>(map_uncached)},
         {"AX_SYS_Munmap", reinterpret_cast<void *>(unmap)},
-        {"AX_ISP_IQ_GetAeParam", reinterpret_cast<void *>(get_ae_param)},
-        {"AX_ISP_IQ_SetAeParam", reinterpret_cast<void *>(set_ae_param)},
-        {"AX_ISP_IQ_GetAeStatus", reinterpret_cast<void *>(get_ae_status)},
-        {"AX_ISP_GetVersion", reinterpret_cast<void *>(get_isp_version)},
+        {"AX_POOL_CreatePool", reinterpret_cast<void *>(pool_create)},
+        {"AX_IVPS_Init", reinterpret_cast<void *>(ivps_init)},
+        {"AX_IVPS_Deinit", reinterpret_cast<void *>(ivps_deinit)},
+        {"AX_IVPS_CropResize", reinterpret_cast<void *>(crop_resize)},
     };
-    if (ae_no_set && !strcmp(name, "AX_ISP_IQ_SetAeParam")) return NULL;
+    if (no_ivps && strstr(name, "AX_IVPS_")) return NULL;
+    for (size_t i = 0; i < sizeof(isp_functions) / sizeof(isp_functions[0]); i++)
+        if (!strcmp(name, isp_functions[i].name)) {
+            const isp_mock *m = isp_find(name);
+            return m && !m->missing ? isp_functions[i].function : NULL;
+        }
     for (const auto &f : functions)
         if (!strcmp(name, f.name)) return f.function;
     return NULL;
@@ -715,249 +822,61 @@ static std::string file_text(const char *path)
 }
 static bool has(const std::string &text, const char *part) { return text.find(part) != std::string::npos; }
 
-/* A slow speed block, as the IMX415 driver's might be. */
-static z2_ae::Speed slow_speed()
+/* The ISP start-up trace: read only, blocks found whatever their size, what
+ * changed between the early and late snapshots, and queries that fail. */
+static void test_isp_trace()
 {
-    z2_ae::Speed s = {};
-    s.to_fast_over = 4096;
-    s.to_fast_under = 1024;
-    s.to_slow_over = 2048;
-    s.to_slow_under = 512;
-    s.to_slow_frames = 10;
-    s.to_converged_frames = 10;
-    const uint32_t fast_luma[] = {20480, 51200, 153600, 262144}, fast_step[] = {10, 20, 40, 870};
-    const uint32_t slow_luma[] = {5120, 10240, 262144}, slow_step[] = {5, 5, 10};
-    for (unsigned l = 0; l < 4; l++) {
-        z2_ae::Knees &k = s.list[l];
-        const bool fast = l < 2;
-        k.count = fast ? 4 : 3;
-        for (unsigned i = 0; i < k.count; i++) {
-            k.luma[i] = fast ? fast_luma[i] : slow_luma[i];
-            k.step[i] = fast ? fast_step[i] : slow_step[i];
-            k.skip[i] = 2;
-        }
+    isp_mocks.clear();
+    const char *names[] = {"AX_ISP_GetVersion", "AX_ISP_IQ_GetAeParam", "AX_ISP_IQ_GetAeStatus",
+                           "AX_ISP_IQ_GetAwbStatus", "AX_ISP_IQ_GetBlcParam", "AX_ISP_IQ_GetRltmParam",
+                           "AX_ISP_IQ_GetDehazeParam", "AX_ISP_IQ_GetGammaParam", "AX_ISP_IQ_GetNpuParam",
+                           "AX_ISP_IQ_GetYcprocParam", "AX_ISP_IQ_GetWbGainParam", "AX_ISP_IQ_GetAwbParam"};
+    for (const char *name : names) isp_mocks.push_back({name, std::vector<uint8_t>(100, 0x11), 0, false, 0});
+    std::vector<uint8_t> &version = isp_find("AX_ISP_GetVersion")->block;
+    version.assign(108, 0);
+    memcpy(version.data() + 12, "Apr  4 2023 12:06:00", 20);
+    memcpy(version.data() + 44, "AX620_ISP_V1.0.0", 16);
+    /* Larger than any public header's block, and as large as RLTM's grows. */
+    isp_find("AX_ISP_IQ_GetRltmParam")->block.assign(80000, 0x22);
+    isp_find("AX_ISP_IQ_GetNpuParam")->result = NOT_PERMITTED;
+    isp_find("AX_ISP_IQ_GetGammaParam")->missing = true;
+    isp_start_ms = isp_next_ms = 0;
+    isp_snapshots = 0;
+    /* Start: the version and AE blocks. */
+    isp_trace();
+    std::string text = file_text(test_isp_log);
+    assert(has(text, "\"Apr  4 2023 12:06:00\" \"AX620_ISP_V1.0.0\"") && has(text, "AX_ISP_IQ_GetAeParam: 100 bytes"));
+    assert(!has(text, "GetRltmParam"));
+    /* The early snapshot, and the status lines. */
+    isp_start_ms -= ISP_EARLY_MS;
+    isp_trace();
+    text = file_text(test_isp_log);
+    assert(has(text, "AX_ISP_IQ_GetRltmParam: 80000 bytes (1 unwritten)") &&
+           has(text, "AX_ISP_IQ_GetBlcParam: 100 bytes (1 unwritten)"));
+    assert(has(text, "AX_ISP_IQ_GetNpuParam: unread (80070215)") && has(text, "AX_ISP_IQ_GetGammaParam: unread (ffffffa1)"));
+    assert(has(text, "  00000: 11111111 1111..11") && has(text, " ae 11111111") && has(text, " awb 11111111"));
+    /* RLTM adapts; the others keep their values. */
+    std::vector<uint8_t> &rltm = isp_find("AX_ISP_IQ_GetRltmParam")->block;
+    rltm[0x1234] = 0x99;
+    rltm[0x1235] = 0x98;
+    rltm[60000] = 0x01;
+    isp_start_ms -= ISP_LATE_MS - ISP_EARLY_MS;
+    isp_trace();
+    text = file_text(test_isp_log);
+    assert(has(text, "changed 01234-01235, was:") && has(text, "changed 0ea60-0ea60, was:"));
+    assert(has(text, "  3 bytes changed since 2.0s") && has(text, "  0 bytes changed since 2.0s"));
+    /* Read only: nothing is set, and after the minute nothing more is read. */
+    for (const auto &m : isp_mocks) assert(!strstr(m.name, "Set"));
+    const unsigned calls = isp_find("AX_ISP_IQ_GetAeStatus")->calls;
+    isp_start_ms -= ISP_TRACE_MS;
+    isp_trace();
+    assert(isp_find("AX_ISP_IQ_GetAeStatus")->calls == calls);
+    for (auto &b : isp_blocks) {
+        free(b.bytes);
+        free(b.written);
+        b = {b.query, NULL, NULL, 0};
     }
-    return s;
-}
-/* A camera AE parameter block: the public header's start (enabled, setpoint
- * 32.5, grid weights 1.0), `shift` more bytes before the speed block, and
- * `tail` bytes after it. */
-static std::vector<uint8_t> camera_block(size_t shift, size_t tail, const z2_ae::Speed &speed)
-{
-    std::vector<uint8_t> block(z2_ae::HEADER_SPEED + shift + sizeof(speed) + tail, 0);
-    block[0] = 1;
-    const uint32_t setpoint = 33280;
-    memcpy(&block[80], &setpoint, sizeof(setpoint));
-    for (size_t at = 170; at < 170 + 48 * 64 * 2; at += 2) block[at + 1] = 0x04;
-    memcpy(&block[6336 + 2], "default", 7);
-    memcpy(&block[z2_ae::HEADER_SPEED + shift], &speed, sizeof(speed));
-    return block;
-}
-static long located(const std::vector<uint8_t> &block, const char **why)
-{
-    return z2_ae::locate(block.data(), block.size(), why);
-}
-
-static void test_ae_locate()
-{
-    const char *why = "unset";
-    const z2_ae::Speed slow = slow_speed();
-    /* The public header's layout, and the 2023 library's if it adds 4 or 8
-     * bytes before the speed block. */
-    assert(located(camera_block(0, 0, slow), &why) == 8864 && !*why);
-    assert(located(camera_block(4, 0, slow), &why) == 8868 && !*why);
-    assert(located(camera_block(8, 0, slow), &why) == 8872 && !*why);
-    /* Four bytes of padding after it, as with 8-byte alignment. */
-    assert(located(camera_block(4, 4, slow), &why) == 8868 && !*why);
-    /* Members after the speed block: its end is something else. */
-    assert(located(camera_block(0, 8, slow), &why) < 0 && has(why, "not a speed block"));
-    assert(located(camera_block(0, 64, slow), &why) < 0 && has(why, "not a speed block"));
-    /* Out of range, or never moving the exposure. */
-    z2_ae::Speed bad = slow;
-    bad.list[z2_ae::SLOW_OVER].step[1] = 0x401;
-    assert(located(camera_block(4, 0, bad), &why) < 0);
-    bad = slow;
-    bad.to_converged_frames = 11;
-    assert(located(camera_block(4, 0, bad), &why) < 0);
-    bad = slow;
-    bad.list[z2_ae::FAST_UNDER].luma[2] = bad.list[z2_ae::FAST_UNDER].luma[1];
-    assert(located(camera_block(4, 0, bad), &why) < 0);
-    bad = slow;
-    bad.list[z2_ae::FAST_OVER].count = 17;
-    assert(located(camera_block(4, 0, bad), &why) < 0);
-    const z2_ae::Speed zero = {};
-    assert(located(camera_block(4, 0, zero), &why) < 0 && has(why, "not a speed block"));
-    /* A block that also reads as one 4 bytes earlier: both ends qualify. */
-    z2_ae::Speed sparse = {};
-    sparse.to_converged_frames = 2;
-    sparse.list[z2_ae::FAST_OVER].count = 2;
-    sparse.list[z2_ae::FAST_OVER].luma[0] = 100;
-    sparse.list[z2_ae::FAST_OVER].luma[1] = 200;
-    sparse.list[z2_ae::FAST_OVER].step[0] = 50;
-    sparse.list[z2_ae::FAST_OVER].step[1] = 60;
-    assert(z2_ae::well_formed(sparse));
-    assert(located(camera_block(4, 0, sparse), &why) < 0 && has(why, "both ends"));
-    /* ... or 8 bytes earlier: a neighbour. */
-    sparse = {};
-    sparse.to_slow_frames = 3;
-    sparse.list[z2_ae::FAST_OVER].count = 3;
-    for (unsigned i = 0; i < 3; i++) {
-        sparse.list[z2_ae::FAST_OVER].luma[i] = 100 * (i + 1);
-        sparse.list[z2_ae::FAST_OVER].step[i] = 50 + 10 * i;
-    }
-    assert(z2_ae::well_formed(sparse));
-    assert(located(camera_block(8, 0, sparse), &why) < 0 && has(why, "within 32 bytes"));
-    /* Far from the header's place, or a size that is not whole words. */
-    assert(located(camera_block(2048, 0, slow), &why) < 0 && has(why, "1024 bytes"));
-    std::vector<uint8_t> odd = camera_block(4, 0, slow);
-    odd.push_back(0);
-    assert(located(odd, &why) < 0 && has(why, "whole number"));
-    /* What a query wrote: either buffer's fill byte may be written. */
-    uint8_t a[16], b[16];
-    memset(a, 0xa5, sizeof(a));
-    memset(b, 0x5a, sizeof(b));
-    a[0] = b[0] = 1;
-    a[5] = b[5] = 0xa5;
-    assert(z2_ae::written(a, b, sizeof(a), 0xa5, 0x5a) == 6);
-    a[9] = b[9] = 0x5a;
-    assert(z2_ae::written(a, b, sizeof(a), 0xa5, 0x5a) == 10);
-    /* AXERA's values are themselves a well-formed speed block. */
-    z2_ae::Speed axera = slow;
-    z2_ae::axera(axera);
-    assert(z2_ae::well_formed(axera) && axera.list[z2_ae::FAST_OVER].count == 7 &&
-           axera.list[z2_ae::FAST_OVER].step[6] == 819 && axera.list[z2_ae::SLOW_UNDER].luma[0] == 5120 &&
-           axera.list[z2_ae::FAST_OVER].skip[0] == 0 && axera.list[z2_ae::FAST_OVER].luma[7] == 0);
-    char text[512];
-    z2_ae::describe(slow, text, sizeof(text));
-    assert(!strcmp(text, "state machine 4096/1024/2048/512/10/10; fast-over 4 knees, steps 0.010-0.850, skip 2; "
-                         "fast-under 4 knees, steps 0.010-0.850, skip 2; slow-over 3 knees, steps 0.005-0.010, "
-                         "skip 2; slow-under 3 knees, steps 0.005-0.010, skip 2"));
-}
-
-static void ae_reset(const std::vector<uint8_t> &block)
-{
-    ae_offset = -1;
-    ae_disagreements = 0;
-    camera_ae = block;
-    camera_ae_set.clear();
-    ae_gets = ae_sets = 0;
-    ae_get_result = ae_set_result = 0;
-    ae_unstable = ae_no_set = false;
-    ae_set_keeps = true;
-    ae_set_ms = 0;
-    unlink(test_ae_log);
-    unlink(test_ae_state);
-    for (size_t i = 0; i < sizeof(camera_status); i++) camera_status[i] = (uint8_t)i;
-}
-static void test_ae_speed()
-{
-    const z2_ae::Speed slow = slow_speed();
-    z2_ae::Speed fast = slow;
-    z2_ae::axera(fast);
-    /* The 2023 library, 4 bytes larger before the speed block: AXERA's speed
-     * goes there, and nothing else in the block changes. */
-    const std::vector<uint8_t> original = camera_block(4, 0, slow);
-    ae_reset(original);
-    bool done = false;
-    std::string out = printed([&] { done = ae_speed(); });
-    assert(done && ae_sets == 1 && camera_ae_set.size() == original.size());
-    assert(!memcmp(camera_ae_set.data(), original.data(), 8868));
-    assert(!memcmp(camera_ae_set.data() + 8868, &fast, sizeof(fast)));
-    assert(has(out, "ae: parameter block 9932 bytes (public header 9928)\n"));
-    assert(has(out, "ae: speed block at byte 8868 (public header 8864); the camera's values: state machine "
-                    "4096/1024/2048/512/10/10; fast-over 4 knees"));
-    assert(has(out, "ae: setting AXERA's AX620A IPC convergence speed\nae: convergence speed set; the camera reads "
-                    "it back unchanged\n"));
-    assert(file_text(test_ae_state) == "trying\n");
-    std::string log = file_text(test_ae_log);
-    assert(has(log, "AX_ISP_GetVersion text: \"Mar 31 2025 18:51:53\" \"AX620_ISP_V1.23.4\"\n"));
-    assert(has(log, "AX_ISP_IQ_GetAeStatus: 112 bytes, offset: little-endian words\n00000: 03020100 07060504"));
-    assert(has(log, "public header: AX_ISP_IQ_AE_PARAM_T 9928 bytes, speed block at byte 8864\n"
-                    "AX_ISP_IQ_GetAeParam: 9932 bytes, offset: little-endian words\n00000: 00000001 00000000"));
-    assert(has(log, "\n022a0: 00000000 00001000 00000400 00000800 00000200 0000000a 0000000a 00000004\n"));
-    assert(has(log, "speed block: at byte 8868\n") && !has(log, "second read"));
-    /* Three seconds on, the helper still runs: the next helper may set it too.
-     * The status block goes to the AE log once a second for a minute. */
-    ae_set_ms = mono_ms() - AE_SURVIVED_MS;
-    out = printed([] { ae_watch(); });
-    assert(has(out, "ae: capture still running 3 s after setting the convergence speed; the camera still holds it\n"));
-    assert(file_text(test_ae_state) == "ok\n" && has(file_text(test_ae_log), "status  0.0s: 03020100 07060504"));
-    out = printed([] { ae_watch(); });
-    assert(out.empty());
-    /* A library that has put its own values back by then. */
-    ae_set_ms = mono_ms() - AE_SURVIVED_MS;
-    camera_ae = original;
-    out = printed([] { ae_watch(); });
-    assert(has(out, "3 s after setting the convergence speed; the camera no longer holds it\n"));
-
-    /* A helper of this boot set it and stopped within 3 s: leave it. */
-    ae_reset(original);
-    FILE *state = fopen(test_ae_state, "w");
-    assert(state);
-    fputs("trying\n", state);
-    fclose(state);
-    out = printed([&] { done = ae_speed(); });
-    assert(done && !ae_sets && file_text(test_ae_state) == "trying\n");
-    assert(has(out, "ae: the sensor driver's exposure speed stays: the last capture helper stopped within 3 s of "
-                    "setting it\n"));
-    /* The public layout: the same, at the header's place. */
-    ae_reset(camera_block(0, 0, slow));
-    out = printed([&] { done = ae_speed(); });
-    assert(done && ae_sets == 1 && !memcmp(camera_ae_set.data() + 8864, &fast, sizeof(fast)));
-    /* No speed block at the end: nothing is set. */
-    ae_reset(camera_block(4, 0, z2_ae::Speed{}));
-    out = printed([&] { done = ae_speed(); });
-    assert(done && !ae_sets && !file_text(test_ae_state).size());
-    assert(has(out, "ae: the sensor driver's exposure speed stays: the end of the parameter block is not a speed "
-                    "block; see "));
-    assert(has(file_text(test_ae_log), "speed block: not found: the end of the parameter block is not a speed block"));
-    ae_reset(camera_block(0, 8, slow));
-    out = printed([&] { done = ae_speed(); });
-    assert(done && !ae_sets);
-    /* Reads that differ (a byte the library does not write, or a changing
-     * one) are not trusted. */
-    ae_reset(original);
-    ae_unstable = true;
-    for (unsigned attempt = 1; attempt < AE_READ_ATTEMPTS; attempt++) {
-        out = printed([&] { done = ae_speed(); });
-        assert(!done && out.empty());
-    }
-    out = printed([&] { done = ae_speed(); });
-    assert(done && !ae_sets && has(out, "two reads of the parameter block differ"));
-    assert(has(file_text(test_ae_log), "AX_ISP_IQ_GetAeParam, second read: 9932 bytes"));
-    ae_reset(original);
-    ae_unstable = true;
-    out = printed([&] { done = ae_speed(); });
-    assert(!done && out.empty() && !ae_sets);
-    ae_unstable = false;
-    out = printed([&] { done = ae_speed(); });
-    assert(done && ae_sets == 1 && has(out, "convergence speed set; the camera reads it back unchanged"));
-    /* Larger than the buffers allow for. */
-    ae_reset(std::vector<uint8_t>(AE_BLOCK_CAPACITY - 4092, 1));
-    out = printed([&] { done = ae_speed(); });
-    assert(done && !ae_sets && has(out, "not the size expected"));
-    /* AE not answering yet: try again later, with nothing written. */
-    ae_reset(original);
-    ae_get_result = (int)0x80000001U;
-    out = printed([&] { done = ae_speed(); });
-    assert(!done && !ae_sets && out.empty() && !file_text(test_ae_log).size());
-    /* The library refuses the speed, or keeps something else. */
-    ae_reset(original);
-    ae_set_result = (int)0x8000000aU;
-    out = printed([&] { done = ae_speed(); });
-    assert(done && ae_sets == 1 && file_text(test_ae_state) == "unchanged\n");
-    assert(has(out, "ae: AX_ISP_IQ_SetAeParam=8000000a; the sensor driver's speed stays\n"));
-    ae_reset(original);
-    ae_set_keeps = false;
-    out = printed([&] { done = ae_speed(); });
-    assert(done && ae_sets == 1 && has(out, "reads back a different block (9932 bytes)"));
-    ae_reset(original);
-    ae_no_set = true;
-    out = printed([&] { done = ae_speed(); });
-    assert(done && !ae_sets && has(out, "ae: no AE parameter calls; the sensor driver's speed stays\n"));
-    ae_set_ms = 0;
-    unlink(test_ae_log);
-    unlink(test_ae_state);
+    unlink(test_isp_log);
 }
 
 static void test_luma_stats()
@@ -973,11 +892,358 @@ static void test_luma_stats()
     assert(mean == 200.0 && p10 == 200 && p90 == 200);
 }
 
+/* Zoom: the middle of the 4K picture for each magnification. */
+static void test_zoom_crop()
+{
+    for (unsigned tenths = 0; tenths <= 255; tenths++) {
+        const struct ca_z1_crop c = ca_z1_zoom_crop(3840, 2160, tenths);
+        assert(c.x % 16 == 0 && c.width % 16 == 0 && c.y % 2 == 0 && c.height % 2 == 0);
+        assert(c.width >= 16 && c.height >= 2 && c.x + c.width <= 3840 && c.y + c.height <= 2160);
+        if (tenths <= CA_Z1_ZOOM_NONE) {
+            assert(c.x == 0 && c.y == 0 && c.width == 3840 && c.height == 2160);
+            continue;
+        }
+        /* Centred, 16:9 to within a row, never larger for more zoom. */
+        assert(abs((int)(2 * c.x + c.width) - 3840) <= 16 && abs((int)(2 * c.y + c.height) - 2160) <= 2);
+        assert(abs((int)(c.height * 16) - (int)(c.width * 9)) <= 16);
+        assert(c.width <= ca_z1_zoom_crop(3840, 2160, tenths - 1).width);
+        if (tenths <= ZOOM_MAX_TENTHS) {
+            const double zoom = 3840.0 / c.width, wanted = tenths / 10.0;
+            assert(fabs(zoom - wanted) / wanted <= 0.02 && c.width >= 480);
+        }
+    }
+    const struct ca_z1_crop two = ca_z1_zoom_crop(3840, 2160, 20), eight = ca_z1_zoom_crop(3840, 2160, 80);
+    assert(two.x == 960 && two.y == 540 && two.width == 1920 && two.height == 1080);
+    assert(eight.x == 1680 && eight.y == 944 && eight.width == 480 && eight.height == 270);
+    assert(ZOOM_MAX_TENTHS == 80);
+}
+
+static void zoom_reset()
+{
+    atomic_store(&zoom_want, CA_Z1_ZOOM_NONE);
+    atomic_store(&zoom_sequence, 0U);
+    atomic_store(&zoom_error, 0);
+    zoom_ready = zoom_ivps = zoom_full = false;
+    zoom_pool = AX_INVALID_POOLID;
+    zoom_failures = zoom_shortages = zoom_misses = 0;
+    zoom_told = CA_Z1_ZOOM_NONE;
+    zoom_told_sequence = 0;
+    zoom_told_error = 0;
+}
+static void ask_zoom(uint32_t sequence, uint8_t tenths, uint8_t reserved = 0)
+{
+    const struct ca_z1_zoom_request request = {sequence, tenths, CA_Z1_NATIVE_ZOOM_KIND, {reserved, 0}};
+    send_request(&request);
+}
+static bool is_zoom(const sent_message &m, unsigned tenths, uint64_t sequence, uint32_t error)
+{
+    return m.header.magic == CA_Z1_NATIVE_ZOOM_MAGIC && !m.header.size && m.header.stream == tenths &&
+           m.header.pts == sequence && m.header.key == error;
+}
+
+/* Requests on the overlay's socket, only from a helper that can zoom. */
+static void test_zoom_requests()
+{
+    no_ivps = true;
+    assert(!zoom_open() && !zoom_crop_resize);
+    no_ivps = false;
+    assert(zoom_open() && zoom_crop_resize == crop_resize);
+    zoom_reset();
+    ask_zoom(5, 20);
+    assert(atomic_load(&zoom_want) == 20 && atomic_load(&zoom_sequence) == 5);
+    /* Malformed requests change nothing. */
+    ask_zoom(0, 30);
+    ask_zoom(6, CA_Z1_ZOOM_NONE - 1);
+    ask_zoom(6, ZOOM_MAX_TENTHS + 1);
+    ask_zoom(6, 30, 1);
+    assert(atomic_load(&zoom_want) == 20 && atomic_load(&zoom_sequence) == 5 && !atomic_load(&zoom_error));
+    ask_zoom(7, ZOOM_MAX_TENTHS);
+    assert(atomic_load(&zoom_want) == ZOOM_MAX_TENTHS && atomic_load(&zoom_sequence) == 7);
+    ask_zoom(8, CA_Z1_ZOOM_NONE);
+    assert(atomic_load(&zoom_want) == CA_Z1_ZOOM_NONE && atomic_load(&zoom_sequence) == 8);
+    /* Photo and overlay requests still reach their own. */
+    const unsigned overlay = atomic_load(&overlay_request);
+    const struct ca_z1_overlay_request on = {9, 1, {CA_Z1_NATIVE_OVERLAY_VERSION, 0, 0}};
+    send_request(&on);
+    assert(atomic_load(&overlay_request) == (((overlay & ~1U) + 2U) | 1U) && atomic_load(&zoom_sequence) == 8);
+    const struct ca_z1_overlay_request off = {10, 0, {CA_Z1_NATIVE_OVERLAY_VERSION, 0, 0}};
+    send_request(&off);
+    assert(!(atomic_load(&overlay_request) & 1U));
+    /* Without IVPS a zoom fails at once; 1x is still answered. */
+    zoom_crop_resize = NULL;
+    ask_zoom(11, 20);
+    assert(atomic_load(&zoom_error) == ENOTSUP && atomic_load(&zoom_want) == CA_Z1_ZOOM_NONE &&
+           atomic_load(&zoom_sequence) == 11);
+    zoom_crop_resize = crop_resize;
+    zoom_reset();
+}
+
+static AX_VIDEO_FRAME_S uhd_frame(uint64_t pts)
+{
+    AX_VIDEO_FRAME_S v = {};
+    v.u32Width = 3840;
+    v.u32Height = 2160;
+    v.u32PicStride[0] = 3840;
+    v.enImgFormat = AX_YUV420_SEMIPLANAR;
+    v.u64PhyAddr[0] = 0x3000000ULL;
+    v.u64PTS = pts;
+    v.u64SeqNum = pts / 1000U;
+    v.u64PrivateData = 0x1234;  /* a VIN frame's own, never given to the live encoder */
+    return v;
+}
+
+/* The 4K worker's crops, the mailbox and the failures that turn zoom off. */
+static void test_zoom_produce()
+{
+    zoom_reset();
+    const unsigned inits = ivps_inits, releases = zoom_releases, crops_before = crops;
+    AX_VIDEO_FRAME_S v = uhd_frame(1000000);
+    zoom_produce(&v);
+    assert(crops == crops_before && ivps_inits == inits && !zoom_full && !zoom_ready);
+    /* 2x: IVPS and the pool start, and the middle quarter fills a 1080p block. */
+    atomic_store(&zoom_want, 20U);
+    zoom_produce(&v);
+    assert(ivps_inits == inits + 1 && zoom_ready && zoom_ivps && zoom_pool == ZOOM_POOL && crops == crops_before + 1);
+    assert(created_pool.BlkSize == ZOOM_BLOCK_BYTES && created_pool.BlkCnt == ZOOM_BLOCKS &&
+           created_pool.CacheMode == POOL_CACHE_MODE_NONCACHE);
+    assert(crop_source.s16OffsetLeft == 960 && crop_source.s16OffsetTop == 540 &&
+           crop_source.s16OffsetRight == 2880 && crop_source.s16OffsetBottom == 1620);
+    assert(crop_source.u64PhyAddr[0] == 0x3000000ULL && crop_source.u32Width == 3840 && crop_source.u64PTS == 1000000);
+    const AX_VIDEO_FRAME_S &d = crop_destination;
+    assert(d.u32Width == 1920 && d.u32Height == 1080 && d.u32PicStride[0] == 1920 && d.u32PicStride[1] == 1920);
+    assert(d.enImgFormat == AX_YUV420_SEMIPLANAR && d.enCompressMode == AX_COMPRESS_MODE_NONE);
+    assert(d.u64PhyAddr[0] == ZOOM_ADDRESS(ZOOM_BLOCK) && d.u64PhyAddr[1] == ZOOM_ADDRESS(ZOOM_BLOCK) + 1920 * 1080);
+    assert(d.u64VirAddr[0] == (AX_U64)(uintptr_t)zoom_memory && d.u32BlkId[0] == ZOOM_BLOCK);
+    assert(d.u64PTS == 1000000 && d.u64SeqNum == 1000 && !d.u64PrivateData && d.u32FrameSize == ZOOM_FRAME_BYTES);
+    /* The encoder's copy is the frame described, not what the call left. */
+    assert(zoom_full && zoom_mailbox.block == ZOOM_BLOCK && zoom_mailbox.tenths == 20);
+    assert(!zoom_mailbox.info.stVFrame.u64PrivateData && !zoom_mailbox.info.stVFrame.s16OffsetRight &&
+           zoom_mailbox.info.stVFrame.u64PhyAddr[0] == ZOOM_ADDRESS(ZOOM_BLOCK));
+    /* A frame not taken is replaced, its block returned. */
+    v = uhd_frame(1033333);
+    zoom_produce(&v);
+    assert(zoom_mailbox.block == ZOOM_BLOCK + 1 && zoom_blocks_out() == 1 && zoom_releases == releases + 1);
+    /* The live worker takes the newest; then it waits, in vain. */
+    struct zoom_frame z;
+    assert(zoom_take(&z) && z.block == ZOOM_BLOCK + 1 && z.info.stVFrame.u64PTS == 1033333 && !zoom_full);
+    uint64_t start = mono_ms();
+    assert(!zoom_take(&z) && mono_ms() - start >= ZOOM_WAIT_MS);
+    pool_release(ZOOM_BLOCK + 1);  /* as the live worker does after SendFrame */
+    atomic_store(&zoom_want, 80U);
+    zoom_produce(&v);
+    assert(crop_source.s16OffsetLeft == 1680 && crop_source.s16OffsetRight == 2160 &&
+           crop_source.s16OffsetTop == 944 && crop_source.s16OffsetBottom == 1214 && zoom_mailbox.tenths == 80);
+    zoom_discard();
+    assert(zoom_blocks_out() == 0 && !zoom_full);
+    /* No free block: no frame this time, which is no failure. */
+    zoom_pool_empty = true;
+    zoom_produce(&v);
+    assert(!zoom_full && !atomic_load(&zoom_error) && zoom_shortages == 1);
+    zoom_pool_empty = false;
+    /* A failed crop returns its block; three in a row turn zoom off. */
+    crop_results = {NOT_PERMITTED, NOT_PERMITTED};
+    zoom_produce(&v);
+    zoom_produce(&v);
+    assert(!zoom_full && !atomic_load(&zoom_error) && zoom_blocks_out() == 0 && zoom_failures == 2);
+    zoom_produce(&v);
+    assert(zoom_full && zoom_failures == 0);
+    zoom_discard();
+    crop_results = {NOT_PERMITTED, NOT_PERMITTED, NOT_PERMITTED};
+    for (unsigned i = 0; i < ZOOM_FAILURES; i++) zoom_produce(&v);
+    assert(atomic_load(&zoom_error) == EIO && atomic_load(&zoom_want) == CA_Z1_ZOOM_NONE && zoom_blocks_out() == 0);
+    /* Off: nothing more is tried, and the live worker is not kept waiting. */
+    const unsigned crops_off = crops;
+    atomic_store(&zoom_want, 20U);
+    zoom_produce(&v);
+    assert(crops == crops_off);
+    start = mono_ms();
+    assert(!zoom_take(&z) && mono_ms() - start < ZOOM_WAIT_MS);
+    /* IVPS that will not start, or no room for the pool: zoom off. */
+    zoom_reset();
+    ivps_init_result = NOT_PERMITTED;
+    atomic_store(&zoom_want, 20U);
+    zoom_produce(&v);
+    assert(atomic_load(&zoom_error) == EIO && !zoom_ivps && !zoom_ready);
+    ivps_init_result = 0;
+    zoom_reset();
+    pool_create_fails = true;
+    atomic_store(&zoom_want, 20U);
+    zoom_produce(&v);
+    assert(atomic_load(&zoom_error) == ENOMEM && zoom_ivps && !zoom_ready);
+    pool_create_fails = false;
+    const unsigned deinits = ivps_deinits;
+    zoom_close();
+    assert(ivps_deinits == deinits + 1 && !zoom_ivps);
+    /* The once-a-second report: the crops' average time; too slow turns zoom off. */
+    zoom_reset();
+    zoom_crops = 0;
+    zoom_crop_us = 0;
+    atomic_store(&zoom_want, 20U);
+    char report[24];
+    zoom_report(report, sizeof(report));
+    assert(!*report);
+    for (unsigned i = 0; i < 10; i++) zoom_produce(&v);
+    zoom_report(report, sizeof(report));
+    assert(!strncmp(report, " crop_ms=0.", 11) && !atomic_load(&zoom_error) && !zoom_crops && !zoom_crop_us);
+    crop_sleep_us = ZOOM_SLOW_US + 5000U;
+    for (unsigned i = 0; i < 9; i++) zoom_produce(&v);
+    zoom_report(report, sizeof(report));
+    assert(!atomic_load(&zoom_error));  /* too few to judge */
+    for (unsigned i = 0; i < 10; i++) zoom_produce(&v);
+    zoom_report(report, sizeof(report));
+    crop_sleep_us = 0;
+    assert(atomic_load(&zoom_error) == ETIME && atomic_load(&zoom_want) == CA_Z1_ZOOM_NONE);
+    zoom_discard();
+    assert(zoom_blocks_out() == 0);
+    /* A frame the engine cannot crop. */
+    zoom_reset();
+    atomic_store(&zoom_want, 20U);
+    v.enCompressMode = (AX_COMPRESS_MODE_E)1;
+    zoom_produce(&v);
+    assert(atomic_load(&zoom_error) == ENOTSUP && !zoom_full);
+    zoom_reset();
+}
+
+/* What camera-app is told, and when. */
+static void test_zoom_tell()
+{
+    zoom_reset();
+    FILE *out = tmpfile();
+    assert(zoom_tell(out, CA_Z1_ZOOM_NONE) && read_messages(out).empty());
+    /* Asked for 2x: frames of the whole picture do not answer; the first at 2x does. */
+    atomic_store(&zoom_sequence, 4U);
+    atomic_store(&zoom_want, 20U);
+    assert(zoom_tell(out, CA_Z1_ZOOM_NONE) && read_messages(out).empty());
+    assert(zoom_tell(out, 20U) && zoom_tell(out, 20U));
+    auto messages = read_messages(out);
+    assert(messages.size() == 1 && is_zoom(messages[0], 20, 4, 0));
+    /* Asked for 3x while 2x frames are still coming. */
+    atomic_store(&zoom_sequence, 5U);
+    atomic_store(&zoom_want, 30U);
+    assert(zoom_tell(out, 20U) && zoom_tell(out, 30U) && zoom_tell(out, 30U));
+    messages = read_messages(out);
+    assert(messages.size() == 2 && is_zoom(messages[1], 30, 5, 0));
+    /* Asked again for the zoom it has: answered all the same. */
+    atomic_store(&zoom_sequence, 6U);
+    assert(zoom_tell(out, 30U));
+    messages = read_messages(out);
+    assert(messages.size() == 3 && is_zoom(messages[2], 30, 6, 0));
+    /* Zoom fails: the whole picture again, said once; a later request is
+     * answered with the failure. */
+    zoom_fail(EIO);
+    assert(zoom_tell(out, CA_Z1_ZOOM_NONE) && zoom_tell(out, CA_Z1_ZOOM_NONE));
+    messages = read_messages(out);
+    assert(messages.size() == 4 && is_zoom(messages[3], 10, 0, EIO));
+    ask_zoom(7, 20);
+    assert(atomic_load(&zoom_want) == CA_Z1_ZOOM_NONE);
+    assert(zoom_tell(out, CA_Z1_ZOOM_NONE) && zoom_tell(out, CA_Z1_ZOOM_NONE));
+    messages = read_messages(out);
+    assert(messages.size() == 5 && is_zoom(messages[4], 10, 7, EIO));
+    fclose(out);
+    /* camera-app gone. */
+    zoom_reset();
+    atomic_store(&zoom_sequence, 8U);
+    FILE *closed = fopen("/dev/null", "r");
+    assert(closed && !zoom_tell(closed, CA_Z1_ZOOM_NONE));
+    fclose(closed);
+    zoom_reset();
+}
+
+/* Both workers running: the live stream is all crops of the 4K frames, told
+ * before its first frame, and every block and frame goes back. */
+static void zoom_run(FILE *out, unsigned live_frames, bool with_uhd)
+{
+    struct encoder_worker live = {}, uhd = {};
+    live.channel = 0;
+    live.limit = live_frames;
+    live.out = out;
+    live.framed = true;
+    uhd.channel = 1;
+    uhd.limit = ~0U;
+    uhd.out = out;
+    uhd.framed = true;
+    vin_pace_us = 2000;
+    std::thread uhd_thread;
+    if (with_uhd) uhd_thread = std::thread([&] { encode(&uhd); });
+    encode(&live);
+    stopped = true;
+    if (with_uhd) uhd_thread.join();
+    stopped = false;
+    vin_pace_us = 0;
+    assert(!live.failed && !uhd.failed && live.frames == live_frames);
+}
+static void test_zoom_stream()
+{
+    char path[] = "/tmp/z2mini-soc-XXXXXX";
+    make_soc_file(path);
+    zoom_reset();
+    channel_blocks[0].clear();
+    const unsigned luma_reads = zoomed_luma_reads;
+    FILE *out = tmpfile();
+    ask_zoom(12, 20);
+    zoom_run(out, 12, true);
+    zoom_close();
+    assert(zoom_blocks_out() == 0 && zoom_most_out <= ZOOM_BLOCKS);
+    assert(vin_releases[0] == vin_gets[0] && vin_releases[1] == vin_gets[1]);
+    assert(channel_blocks[0].size() == 12);
+    for (AX_BLK block : channel_blocks[0]) assert(zoom_block(block));
+    assert(zoomed_luma_reads - luma_reads == 6);
+    auto messages = read_messages(out);
+    size_t told = messages.size(), first = messages.size();
+    for (size_t i = 0; i < messages.size(); i++) {
+        if (told == messages.size() && messages[i].header.magic == CA_Z1_NATIVE_ZOOM_MAGIC) told = i;
+        if (first == messages.size() && messages[i].header.magic == CA_Z1_NATIVE_MAGIC && messages[i].header.stream == 0)
+            first = i;
+    }
+    assert(told < first && first < messages.size() && is_zoom(messages[told], 20, 12, 0));
+    fclose(out);
+
+    /* The engine fails: the live stream goes on with its own frames, at most one
+     * frame lost, and camera-app learns why. */
+    zoom_reset();
+    channel_blocks[0].clear();
+    crop_results = {NOT_PERMITTED, NOT_PERMITTED, NOT_PERMITTED};
+    out = tmpfile();
+    ask_zoom(13, 30);
+    zoom_run(out, 8, true);
+    zoom_close();
+    assert(atomic_load(&zoom_error) == EIO && zoom_blocks_out() == 0 && crop_results.empty());
+    assert(channel_blocks[0].size() == 8);
+    for (AX_BLK block : channel_blocks[0]) assert(!zoom_block(block));
+    messages = read_messages(out);
+    unsigned failures = 0;
+    for (const auto &m : messages)
+        if (m.header.magic == CA_Z1_NATIVE_ZOOM_MAGIC) failures += is_zoom(m, 10, 13, EIO);
+    assert(failures == 1);
+    fclose(out);
+
+    /* No 4K frames: after ZOOM_MISSES waits the live stream goes on whole. */
+    zoom_reset();
+    zoom_ready = true;
+    zoom_pool = ZOOM_POOL;
+    channel_blocks[0].clear();
+    out = tmpfile();
+    ask_zoom(14, 20);
+    const unsigned skipped_before = vin_gets[1];
+    const uint64_t start = mono_ms();
+    zoom_run(out, 3, false);
+    assert(mono_ms() - start >= (ZOOM_MISSES - 1) * ZOOM_WAIT_MS);
+    assert(atomic_load(&zoom_error) == ETIMEDOUT && vin_gets[1] - skipped_before == ZOOM_MISSES + 2);
+    assert(channel_blocks[0].size() == 3 && vin_releases[1] == vin_gets[1]);
+    messages = read_messages(out);
+    const auto said = std::find_if(messages.begin(), messages.end(), [](const sent_message &m) {
+        return m.header.magic == CA_Z1_NATIVE_ZOOM_MAGIC || m.header.magic == CA_Z1_NATIVE_MAGIC;
+    });
+    assert(said != messages.end() && is_zoom(*said, 10, 14, ETIMEDOUT));
+    fclose(out);
+    zoom_reset();
+    unlink(path);
+}
+
 int main(void)
 {
     setbuf(stdout, NULL);
-    snprintf(test_ae_log, sizeof(test_ae_log), "/tmp/z2-capture-ae-%d.log", (int)getpid());
-    snprintf(test_ae_state, sizeof(test_ae_state), "/tmp/z2-capture-ae-%d.state", (int)getpid());
+    snprintf(test_isp_log, sizeof(test_isp_log), "/tmp/z2-capture-isp-%d.log", (int)getpid());
     test_wait_again();
     test_luma();
     test_frames_and_pictures();
@@ -989,11 +1255,16 @@ int main(void)
     test_photo_4k();
     test_photo_thermal();
     test_photo_channels();
-    test_ae_locate();
-    test_ae_speed();
+    test_isp_trace();
     test_luma_stats();
+    test_zoom_crop();
+    test_zoom_requests();
+    test_zoom_produce();
+    test_zoom_tell();
+    test_zoom_stream();
     static_assert(APCAM_SOC_STOP_MC == 80000 && APCAM_SOC_START_MAX_MC == 75000, "the Z2-Mini's SoC limits");
     puts("PASS Z2-Mini capture: clock-change waits, cached tracking read, thermal frames, encoder and frame spacing, "
-         "4K at 15 fps, 4K and thermal photos, the AE speed block found and set alone, brightness statistics");
+         "4K at 15 fps, 4K and thermal photos, the read-only ISP start-up trace, brightness statistics, "
+         "zoom crops, requests, failures and the zoomed live stream");
     return 0;
 }
