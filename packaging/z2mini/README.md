@@ -1,34 +1,69 @@
 # XFRobot Z2-Mini application overlay
 
 The Z2-Mini is the Z1-Mini platform with a 256x192 thermal camera added: the
-same AX620A processor, IMX415 4K sensor and internal gimbal MCU link on
-`/dev/ttyS3`. XFRobot's own packages for the two cameras ship the same camera
-and gimbal programs and differ only in configuration. This target therefore
-builds the Z1-Mini backend (`camera_app/src/backends/z1mini`) with its own
-target header, `include/apcam/target_z2mini.h`, and the same overlay layout and
-installation procedure as the Z1-Mini (see `packaging/z1mini/README.md`).
+same AX620A processor, IMX415 4K sensor and gimbal MCU link on `/dev/ttyS3`.
+This target builds the Z1-Mini backend (`camera_app/src/backends/z1mini`) with
+its own header, `include/apcam/target_z2mini.h`.
+
+Install, check and recover the camera with the numbered steps in
+`packaging/release/Z2-Mini.md`, the README shipped with each release.
 
 ## Status
 
 - Gimbal control, MAVLink, XFRobot control, 1080p live video and 1080p or 4K
-  recording work as on the Z1-Mini.
-- The thermal camera is not supported yet. It is a USB device inside the
-  camera (ID 04b4:f7f7); this release leaves it idle and offers one RGB lens.
-- This target has not yet been verified on Z2-Mini hardware. Check both
-  mounting orientations, gimbal limits, video and recording on the bench
-  before flying.
+  recording pass the Z1-Mini software tests for this target.
+- Not yet verified on Z2-Mini hardware.
+- The thermal camera is not supported yet; the overlay leaves it idle.
 
 ## Differences from the Z1-Mini
 
-- Yaw is limited to 145 degrees either way, as in XFRobot's Z2-Mini
-  configuration (the Z1-Mini allows 155). Pitch uses the Z1-Mini range of 90
-  degrees down to 30 degrees up, inside the Z2-Mini's 110 degrees down.
-- Packages are named `Z2Mini_AP_*.gcu` and their manifest target is
-  `xfrobot-z2mini`. The Z2-Mini web updater refuses Z1-Mini packages and the
-  Z1-Mini updater refuses Z2-Mini packages.
-- The web server is `z2mini-web` and runtime files use `z2mini` names, for
-  example `/tmp/z2mini-service.log`. Settings are kept in
-  `/opt/ap_cameragimbal`, as on the Z1-Mini.
+- Yaw is limited to 145 degrees each way, XFRobot's Z2-Mini setting. Pitch
+  uses the Z1-Mini range of 90 degrees down to 30 degrees up.
+- Packages are `Z2Mini_AP_*.gcu` with manifest target `xfrobot-z2mini`. Each
+  camera's web updater refuses the other's packages.
+- The web server is `z2mini-web` and runtime files use `z2mini` names, such
+  as `/tmp/z2mini-service.log`. Settings are kept in `/opt/ap_cameragimbal`.
+
+## Camera platform
+
+| XFRobot package | Sensor settings | This overlay |
+| --- | --- | --- |
+| `z2mini.gcu` | `imx415_mini212_pip.json` | supported |
+| `z2minid2.gcu` | `imx415_mini212_pip.json`, other tuning | expected to work |
+| `z2minib.gcu` | `sc200ai_mini212.json` | not supported: SC200AI 1080p sensor |
+
+- XFRobot's `/etc/init.d/rcS` switches the internal USB port to host mode,
+  where the thermal core appears as `04b4:f7f7`. It then runs
+  `post_action.sh` from the microSD card, or else `/opt/post_action.sh`, and
+  finally `/opt/bin/gcu/ipc/run.sh`.
+- XFRobot's `run.sh` sets the address by running `/opt/bin/gcu/ip_info`. The
+  overlay's does not, so installation copies `ip_info` to
+  `/opt/post_action.sh`.
+- The flash is a 256 MiB SPI NAND with UBI volumes for the root filesystem,
+  `/soc` and `/opt`. The overlay changes only `/opt/bin` and
+  `/opt/ap_cameragimbal`.
+- `packaging/z2mini/post_action.sh` is a microSD recovery script. It sets
+  192.168.144.108 and, with `z2mini-stock-optbin.tar` beside it on the card,
+  restores that backup into `/opt/bin`, then renames itself.
+
+## Thermal core probe
+
+`tools/z2mini_thermal_dump.c` reads raw frames from the thermal core over
+usbfs, for thermal support work. Build it with
+`make -f tools/dev.mk z2mini-thermal-dump`, point the camera at an object of
+known temperature, and run it on the camera:
+
+```sh
+ssh root@192.168.144.108 "cat > /tmp/z2mini-thermal-dump && chmod 755 /tmp/z2mini-thermal-dump" < build/z2mini/thermal-dump
+ssh root@192.168.144.108 "killall main; sleep 2; mkdir -p /tmp/thermal && /tmp/z2mini-thermal-dump -n 5 -o /tmp/thermal" > thermal.txt 2>&1
+ssh root@192.168.144.108 "cd /tmp && tar -cf - thermal" > thermal.tar
+```
+
+Each frame gives `thermal-N.raw`, the whole 512x193-word transfer;
+`thermal-N-image.pgm`, the 256x192 picture XFRobot's program shows; and
+`thermal-N-left.pgm`, the other half as 16-bit words. On stock firmware
+`killall main` frees the core; reboot afterwards. Under the overlay nothing
+holds it.
 
 ## Build
 
@@ -38,15 +73,9 @@ make release RELEASE_TARGETS=Z2-Mini \
     Z1MINI_AX_SDK_INCLUDE=/path/to/axpi_bsp_sdk/msp/out/include
 ```
 
-`make z2mini` builds the package under `build/`. It uses the Z1-Mini toolchain
-and AX620A BSP headers. Only the native-capture package exists for this
-target; the retained-ISP development package depends on Z1-Mini vendor files.
-
-## Installation and recovery
-
-Install and update as on the Z1-Mini: use the XFRobot `.gcu` updater for the
-first installation, then the AP web UI's **Status** page. To restore the vendor
-application, reinstall XFRobot's `z2mini.gcu` with the XFRobot updater.
+`make z2mini` builds the package under `build/` with the Z1-Mini toolchain and
+AX620A BSP headers. Only the native-capture package exists for this target;
+the retained-ISP development package depends on Z1-Mini vendor files.
 
 ## Operation
 

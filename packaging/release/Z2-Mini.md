@@ -3,47 +3,137 @@
 Firmware: **{filename}**. Source revision: `{revision}`.
 `BUILD_INFO.json` records whether the build includes uncommitted changes.
 
-This is the native AX620A application overlay, the Z1-Mini application built
-for the Z2-Mini: **1080p live video** and a separate **selectable 1080p or 4K
-recording** path from the RGB camera. The thermal camera is not supported yet
-and stays idle. The overlay retains the installed XFRobot kernel, root
-filesystem, AX libraries and calibration. It is not an SD bootloader image.
+This is the Z1-Mini application built for the Z2-Mini: **1080p live video**
+and separate **1080p or 4K recording** from the RGB camera. The thermal camera
+is not supported yet and stays idle. The overlay keeps XFRobot's kernel, root
+filesystem, AX libraries and calibration. It has not yet been verified on
+Z2-Mini hardware: complete the checks in step 4 before flying.
 
-This target has not yet been verified on Z2-Mini hardware. Check both mounting
-orientations, gimbal limits, video and recording on the bench before flying.
+## Before you start
 
-## First installation and updates
+- Give the PC's Ethernet adapter the address 192.168.144.50, mask
+  255.255.255.0. The camera answers at 192.168.144.108; SSH login `root`,
+  password `123456`.
+- On Windows run the commands in Command Prompt. Windows PowerShell 5.1
+  corrupts binary data redirected with `>`.
+- Check the camera build. The output must name `imx415_mini212_pip.json`; the
+  SC200AI build (`sc200ai_mini212.json`, XFRobot's `z2minib.gcu`) is not
+  supported.
 
-1. Keep the original XFRobot firmware package available for recovery (the
-   XFRobot GCU upgrade tool includes `z2mini.gcu`). Verify this package's
-   SHA-256 against `SHA256SUMS`.
-2. For a first installation use the XFRobot firmware update tool's `.gcu`
-   upload procedure to transfer **{filename}**, then reboot. Keep power
-   connected throughout the update. The updater replaces the whole
-   `/opt/bin/gcu` directory, removing the vendor camera programs; the package
-   includes the boot hook the camera runs. On a camera already running the AP
-   application, upload **{filename}** with **Upgrade Firmware…** on the web
-   **Status** page instead; the camera verifies and installs it, then reboots.
-   The Z2-Mini web updater accepts only Z2-Mini packages.
-3. After reboot, open the camera's existing Ethernet IP address in a browser
-   on port **80**. Log in as **admin / ardupilot** on a new installation.
-4. Check the version/hash on **Status**, then check **Live**. Insert a microSD
-   card for recordings. New installations default to 1080p recording, with 4K
-   available in Parameters.
+  ```sh
+  ssh root@192.168.144.108 "head -n 4 /opt/bin/gcu/gcu_config.json"
+  ```
 
-If the web interface files are missing, open the camera's main URL. Its
-built-in firmware recovery page lets you log in with the existing password and
-upload the complete `.gcu` package.
+- Keep XFRobot's GCU upgrade tool: its `firmware/z2mini.gcu` is the factory
+  package.
 
-When using the vendor updater on a running AP installation, stop the AP
-service first so it does not replace running executables. Existing parameters
-and web credentials in `/opt/ap_cameragimbal` survive both update methods.
+## 1. Back up the camera
 
-Copying this `.gcu` to a microSD card does not install it.
+XFRobot's updater and this installation both delete everything in
+`/opt/bin`. Copy it to the PC first:
 
-Fresh configurations use MAVLink TCP/UDP **16001**; XFRobot control uses TCP **2332**, UDP **2337**
-with replies on **2338**. RTSP streams use port **8554**, paths `/video1` and
-`/video2`. Yaw is limited to **145 degrees** either way, as in XFRobot's Z2-Mini
-configuration. AP startup failure leaves its web UI available for logs and
-recovery. Reinstall the original vendor `z2mini.gcu` to restore the vendor
-application.
+```sh
+ssh root@192.168.144.108 "cd / && tar -cf /tmp/optbin.tar opt/bin && sha256sum /tmp/optbin.tar"
+ssh root@192.168.144.108 "cat /tmp/optbin.tar" > z2mini-stock-optbin.tar
+ssh root@192.168.144.108 "rm /tmp/optbin.tar"
+```
+
+The local copy's SHA-256 (`sha256sum`, or `certutil -hashfile FILE SHA256` on
+Windows) must match the camera's. For reference, also keep `/etc`, `/opt` and
+an image of the whole flash, which must be 268,435,456 bytes:
+
+```sh
+ssh root@192.168.144.108 "cd / && tar -cf - etc opt" > z2mini-stock-etc-opt.tar
+ssh root@192.168.144.108 "killall main gb_control >/dev/null 2>&1; sync; cat /dev/mtd0" > z2mini-flash-full.bin
+ssh root@192.168.144.108 "reboot"
+```
+
+## 2. Keep the network address
+
+XFRobot's startup sets the address with `/opt/bin/gcu/ip_info`, which the
+overlay replaces. Copy it to `/opt/post_action.sh`, which XFRobot's startup
+script runs at every boot. The output must show the `ifconfig` and `route`
+lines.
+
+```sh
+ssh root@192.168.144.108 "cp /opt/bin/gcu/ip_info /opt/post_action.sh && chmod 755 /opt/post_action.sh && cat /opt/post_action.sh"
+```
+
+## 3. Install
+
+Upload **{filename}** and compare its SHA-256 with `SHA256SUMS`:
+
+```sh
+ssh root@192.168.144.108 "cat > /tmp/z2mini.gcu" < {filename}
+ssh root@192.168.144.108 "sha256sum /tmp/z2mini.gcu"
+```
+
+Install it. Like XFRobot's updater, this stops the camera programs, empties
+`/opt/bin`, unpacks the package and reboots. It deletes nothing unless
+`/opt/post_action.sh` exists. Keep power connected until the camera restarts.
+
+```sh
+ssh root@192.168.144.108 "killall main flow_app gb_control mediamtx; sleep 2; test -x /opt/post_action.sh && cd /opt/bin && rm -rf ./* && unzip -o /tmp/z2mini.gcu -d /opt/bin/ && chmod -R 777 /opt/bin/gcu && sync && reboot"
+```
+
+## 4. Check
+
+After two minutes open `http://192.168.144.108/` and log in as
+**admin / ardupilot**. Then check:
+
+1. **Status** shows {version} and `{short_revision}`.
+2. **Live** shows video; `rtsp://192.168.144.108:8554/video1` and `/video2` play.
+3. **Centre** works, yaw stops at 145 degrees each way and pitch reaches 90
+   degrees down and 30 up.
+4. With a microSD card in, recordings at 1080p and at 4K (**Parameters**) play.
+5. Inverted mounting (**Parameters**, then restart the camera app) gives
+   upright video and correct pan and tilt.
+6. A flight controller set up as in `camera_app/README.md` (`MNT1_TYPE` 6,
+   `CAM1_TYPE` 6, MAVLink on port 16001) moves the gimbal.
+7. After 15 minutes of 4K recording the SoC temperature on **Status** stays
+   below 70 °C; native capture stops at 75 °C.
+8. After a power cycle the camera answers at the same address with the same
+   settings.
+
+## Updates
+
+Upload newer `Z2Mini_AP_*.gcu` packages with **Status → Upgrade Firmware…**.
+The camera checks the package, installs it and reboots. Settings and web
+credentials in `/opt/ap_cameragimbal` are kept. The Z2-Mini updater accepts
+only Z2-Mini packages.
+
+## Recovery
+
+- **Web pages missing:** the camera's main URL shows a recovery page. Log in
+  with the existing password and upload the complete `.gcu` package.
+- **Back to your stock software** from the step 1 backup. The second command
+  cleans up and reboots only once the stock files are back.
+
+  ```sh
+  ssh root@192.168.144.108 "xargs kill < /tmp/z2mini-service.pid 2>/dev/null; sleep 3; killall camera-app z2mini-web ax-capture main gb_control 2>/dev/null; cd /opt/bin && rm -rf ./* && cd / && tar -xf - && sync && echo restored" < z2mini-stock-optbin.tar
+  ssh root@192.168.144.108 "ls -l /opt/bin/gcu/ip_info /opt/bin/gcu/ipc/main && rm -rf /opt/ap_cameragimbal /opt/post_action.sh && sync && reboot"
+  ```
+
+- **XFRobot's factory package**, if the backup is lost. This resets XFRobot's
+  settings and the address to 192.168.144.108. The SHA-256 of V6.7's
+  `z2mini.gcu` is
+  `07ee328db1c39954e863211df838191bce58549fd7449c7d1703d45b690f79e8`.
+
+  ```sh
+  ssh root@192.168.144.108 "cat > /tmp/z2mini.gcu" < z2mini.gcu
+  ssh root@192.168.144.108 "sha256sum /tmp/z2mini.gcu"
+  ssh root@192.168.144.108 "xargs kill < /tmp/z2mini-service.pid 2>/dev/null; sleep 3; killall camera-app z2mini-web ax-capture main gb_control 2>/dev/null; cd /opt/bin && rm -rf ./* && unzip -o /tmp/z2mini.gcu -d /opt/bin/ && chmod -R 777 /opt/bin/gcu && rm -rf /opt/ap_cameragimbal /opt/post_action.sh && sync && reboot"
+  ```
+
+- **No network:** copy `packaging/z2mini/post_action.sh` from the source,
+  unedited, to the top folder of the camera's microSD card, with
+  `z2mini-stock-optbin.tar` beside it to restore that backup. Power on with
+  the card in and wait three minutes. The script sets 192.168.144.108,
+  restores the backup if present, writes `recovery-log.txt` on the card and
+  renames itself `post_action.done`.
+
+## Ports
+
+MAVLink TCP/UDP **16001**; XFRobot TCP **2332** and UDP **2337**, with replies
+on **2338**; RTSP port **8554**, paths `/video1` and `/video2`. AP startup
+failure leaves the web UI available for logs and recovery.
