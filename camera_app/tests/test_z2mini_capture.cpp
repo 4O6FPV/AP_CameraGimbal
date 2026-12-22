@@ -3,8 +3,10 @@
  * 4K stream at half the sensor's frame rate. */
 static char test_soc_path[64] = "/nonexistent";
 #define CA_Z1_SOC_TEMPERATURE_PATH test_soc_path
-static char test_isp_log[128];
+static char test_isp_log[128], test_isp_before[128], test_stage_mark[128];
 #define ISP_TRACE_PATH test_isp_log
+#define ISP_TRACE_BEFORE_PATH test_isp_before
+#define ISP_STAGE_MARK_PATH test_stage_mark
 #define main capture_main
 #define dlsym test_dlsym
 #include "../src/backends/z1mini/ax_capture.cpp"
@@ -882,6 +884,9 @@ static void isp_trace_reset()
     isp_snapshots = 0;
     isp_steps_done = 0;
     for (auto &st : stage_state) st = {false, false, 0};
+    stage_skipped = stage_marked = false;
+    unlink(test_stage_mark);
+    unlink(test_isp_before);
     pthread_mutex_lock(&luma_lock);
     luma_latest.ms = 0;
     pthread_mutex_unlock(&luma_lock);
@@ -943,6 +948,7 @@ static void test_isp_trace()
     std::string text = file_text(test_isp_log);
     assert(rltm.enables == enables({0}) && dehaze.enables == enables({0}) && !rltm_block[0] && !dehaze_block[0]);
     assert(stage_state[STAGE_RLTM].tested && stage_state[STAGE_RLTM].off && stage_state[STAGE_DEHAZE].off);
+    assert(access(test_stage_mark, F_OK) == 0 && stage_marked);
     assert(has(text, "  0.00s RLTM off (00000000): enable reads 0, modules 0000000007fef3de\n") &&
            has(text, "  0.00s Dehaze off (00000000): enable reads 0, modules 0000000007fef3de\n"));
     assert(text.find("Dehaze off") < text.find("AX_ISP_GetVersion"));
@@ -1029,6 +1035,10 @@ static void test_isp_trace()
     assert(rltm.enables == enables({0, 1, 1, 1, 1, 0, 1, 0, 1}) && rltm_block[0] == 1);
     assert(dehaze.enables == enables({0, 1, 0, 1}) && dehaze_block[0] == 1 && !stage_state[STAGE_DEHAZE].off);
     assert(has(text, "s Dehaze off (00000000): enable reads 1, modules"));
+    /* All done, both on: the mark goes. */
+    assert(has(text, "s stage test done, both stages on\n") && access(test_stage_mark, F_OK) != 0 && !stage_marked);
+    assert(text.find("RLTM back on (00000000): enable reads 1, modules 0000000007fef3de\n", text.find(" 51.")) <
+           text.find("stage test done"));
     /* The query blocks are only read, the module switches never written. */
     for (const auto &m : isp_mocks) assert(!strstr(m.name, "Set"));
     assert(module_sets.empty());
@@ -1078,6 +1088,27 @@ static void test_isp_trace()
     assert(rltm.enables == enables({0, 1}) && has(text, "s RLTM written back unchanged, due at 14.0s, skipped: late\n"));
     isp_trace_at(20100);
     assert(rltm.enables == enables({0, 1, 0}));
+    for (auto &b : isp_blocks) {
+        free(b.bytes);
+        free(b.written);
+        b = {b.query, NULL, NULL, 0};
+    }
+    unlink(test_isp_log);
+
+    /* A restarted helper keeps the trace before it. One that finds the mark
+     * (the helper before stopped during the test) writes nothing, and leaves
+     * the mark. */
+    isp_trace_reset();
+    FILE *old_trace = fopen(test_isp_log, "w");
+    assert(old_trace && fputs("the trace before\n", old_trace) >= 0 && !fclose(old_trace));
+    FILE *mark = fopen(test_stage_mark, "w");
+    assert(mark && !fclose(mark));
+    isp_trace();
+    for (const uint64_t at : {4100, 8100, 14100, 20100, 20500, 50100, 51100, 53100, 54100}) isp_trace_at(at);
+    text = file_text(test_isp_log);
+    assert(rltm.enables.empty() && dehaze.enables.empty() && access(test_stage_mark, F_OK) == 0);
+    assert(has(text, "Stage test skipped: a capture helper stopped during it since power-up") &&
+           !has(text, "RLTM off") && file_text(test_isp_before) == "the trace before\n");
     for (auto &b : isp_blocks) {
         free(b.bytes);
         free(b.written);
@@ -1481,6 +1512,8 @@ int main(void)
 {
     setbuf(stdout, NULL);
     snprintf(test_isp_log, sizeof(test_isp_log), "/tmp/z2-capture-isp-%d.log", (int)getpid());
+    snprintf(test_isp_before, sizeof(test_isp_before), "/tmp/z2-capture-isp-%d-before.log", (int)getpid());
+    snprintf(test_stage_mark, sizeof(test_stage_mark), "/tmp/z2-capture-isp-%d-stage", (int)getpid());
     test_wait_again();
     test_luma();
     test_frames_and_pictures();

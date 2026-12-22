@@ -119,7 +119,10 @@ Install, check and recover the camera with the numbered steps in
   4 s and RLTM at 8 s; RLTM's block written back unchanged at 14 s and RLTM
   off for 0.4 s at 20 s; RLTM off for a second at 50 s and dehaze at 53 s.
   Each step and the enable read back are in the log. Turning a stage back on
-  is retried each second until accepted. The live picture's brightness is
+  is retried each second until accepted. A capture helper that stops during
+  the test leaves `/tmp/z2mini-isp-stage-test`: the next one of the same boot
+  leaves the stages alone, and a restarted helper keeps the trace before it
+  as `/tmp/z2mini-isp-before.log`. The live picture's brightness is
   also logged each second for the first minute (`luma:` lines in
   `/tmp/camera-app.log`).
 - The **Photos** page takes photos and starts and stops recording through

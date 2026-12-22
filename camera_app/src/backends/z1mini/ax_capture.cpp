@@ -392,6 +392,17 @@ static union {
 #ifndef ISP_TRACE_PATH
 #define ISP_TRACE_PATH "/tmp/z2mini-isp.log"
 #endif
+/* A restarted helper keeps the trace before it here (still a .log, so the
+ * doc's save command takes it). */
+#ifndef ISP_TRACE_BEFORE_PATH
+#define ISP_TRACE_BEFORE_PATH "/tmp/z2mini-isp-before.log"
+#endif
+/* There while a helper runs the stage test: a helper that finds it, left by
+ * one that stopped during the test, leaves the stages alone, so a write that
+ * stops the helper cannot stop each one after it. */
+#ifndef ISP_STAGE_MARK_PATH
+#define ISP_STAGE_MARK_PATH "/tmp/z2mini-isp-stage-test"
+#endif
 #define ISP_EARLY_MS 2000U
 #define ISP_LATE_MS 45000U
 #define ISP_TRACE_MS 60000U
@@ -440,7 +451,9 @@ static struct { uint64_t ms; double mean; unsigned p10, p90; } luma_latest;
  * 53 s Dehaze are off for a second, to compare their effect on the settled
  * picture. A stage whose enable does not read 1 at the start is left alone.
  * Turning a stage back on is retried each second until accepted, whether or
- * not the trace can be written, and after the minute. */
+ * not the trace can be written, and after the minute. While a helper runs the
+ * test, ISP_STAGE_MARK_PATH is there: a later helper of the same boot that
+ * finds it (the one before stopped during the test) leaves the stages alone. */
 enum { STAGE_RLTM, STAGE_DEHAZE, STAGE_COUNT };
 enum stage_action { STAGE_OFF, STAGE_ON, STAGE_SAME };
 static const struct { const char *name, *get, *set; } isp_stages[STAGE_COUNT] = {
@@ -459,6 +472,9 @@ static const struct { uint32_t at_ms; uint8_t stage, action; } isp_steps[] = {
 /* A stage's enable at the start was not 1: not tested. */
 #define STAGE_LEFT_ALONE 1
 static unsigned isp_steps_done;
+/* skipped: the mark was there at the start; marked: this helper made it and
+ * has not yet finished the test. */
+static bool stage_skipped, stage_marked;
 /* tested: its enable read 1 at the start; off: switched off and not yet back
  * on; retry_ms: when a refused "back on" is tried again (0: none due). */
 static struct { bool tested, off; uint64_t retry_ms; } stage_state[STAGE_COUNT];
@@ -530,9 +546,25 @@ static void stage_do(FILE *f, unsigned stage, enum stage_action action, bool fir
     fprintf(f, "%6.2fs %s %s%s (%08x): enable reads %d%s\n", seconds, name, stage_action_names[action],
             action == STAGE_ON && result ? " refused, retrying" : "", (unsigned)result, enable, switches);
 }
-/* The steps due by now, then any refused "back on" that is due again. */
+/* At the start: the mark, or the test is skipped. */
+static void isp_stage_start(FILE *f)
+{
+    stage_skipped = access(ISP_STAGE_MARK_PATH, F_OK) == 0;
+    if (stage_skipped) {
+        if (f)
+            fprintf(f, "Stage test skipped: a capture helper stopped during it since power-up (%s); its trace is %s\n",
+                    ISP_STAGE_MARK_PATH, ISP_TRACE_BEFORE_PATH);
+        return;
+    }
+    const int fd = open(ISP_STAGE_MARK_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    stage_marked = fd >= 0;
+    if (fd >= 0) close(fd);
+}
+/* The steps due by now, then any refused "back on" that is due again; the
+ * mark goes once all steps are done and both stages are on. */
 static void isp_stage_steps(FILE *f, uint64_t now, uint64_t elapsed)
 {
+    if (stage_skipped) return;
     while (isp_steps_done < ISP_STEPS && elapsed >= isp_steps[isp_steps_done].at_ms) {
         const auto &step = isp_steps[isp_steps_done++];
         const bool first = step.at_ms == 0;
@@ -551,9 +583,17 @@ static void isp_stage_steps(FILE *f, uint64_t now, uint64_t elapsed)
         }
         stage_do(f, step.stage, (enum stage_action)step.action, first, now, elapsed / 1000.0);
     }
-    for (unsigned s = 0; s < STAGE_COUNT; s++)
+    bool off = false;
+    for (unsigned s = 0; s < STAGE_COUNT; s++) {
         if (stage_state[s].off && stage_state[s].retry_ms && now >= stage_state[s].retry_ms)
             stage_do(f, s, STAGE_ON, false, now, elapsed / 1000.0);
+        off |= stage_state[s].off;
+    }
+    if (stage_marked && isp_steps_done == ISP_STEPS && !off) {
+        stage_marked = false;
+        unlink(ISP_STAGE_MARK_PATH);
+        if (f) fprintf(f, "%6.2fs stage test done, both stages on\n", elapsed / 1000.0);
+    }
 }
 /* RLTM's first bytes (switches), the U16 that falls as the picture darkens,
  * and points along its curve. */
@@ -695,10 +735,12 @@ static void isp_trace(void)
     FILE *f;
     if (!isp_start_ms) {
         isp_start_ms = isp_next_ms = now;
+        (void)rename(ISP_TRACE_PATH, ISP_TRACE_BEFORE_PATH);
         f = fopen(ISP_TRACE_PATH, "w");
         if (f) fprintf(f, "Z2-Mini ISP start-up trace; times from the capture helper's start\n");
         /* The stage test starts first, before AE's first step, whether or
          * not the trace can be written. */
+        isp_stage_start(f);
         isp_stage_steps(f, now, 0);
         if (!f) return;
         int result;
