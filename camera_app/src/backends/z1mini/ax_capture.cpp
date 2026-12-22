@@ -381,12 +381,15 @@ static union {
 
 #if APCAM_ISP_STARTUP_TRACE
 /* The first minute of the picture, for the washed-out start, in
- * ISP_TRACE_PATH (/tmp starts empty each boot). Read only: nothing is set.
- * Exposure and gain settle within a second; the picture still darkens for half
- * a minute after, so a stage after AE adapts. Recorded: the ISP library's
- * version and AE blocks once AE answers; the AE and AWB status once a second
- * for a minute; and at ISP_EARLY_MS and ISP_LATE_MS the parameters of the
- * stages after AE that could brighten the picture, with what changed between. */
+ * ISP_TRACE_PATH (/tmp starts empty each boot). Exposure and gain settle
+ * within a second; the picture still darkens for half a minute after, and of
+ * the stages after AE only the tone mapping (RLTM) changed its parameters
+ * meanwhile. Recorded: the ISP library's version and AE blocks once AE
+ * answers; the AE and AWB status, the module switches and RLTM's curve once a
+ * second for a minute; and at ISP_EARLY_MS and ISP_LATE_MS the parameters of
+ * the stages after AE that could brighten the picture, with what changed
+ * between. The one write: RLTM's module switch is off for the first
+ * RLTM_HOLD_MS, then on again (rltm_hold, rltm_release). */
 #ifndef ISP_TRACE_PATH
 #define ISP_TRACE_PATH "/tmp/z2mini-isp.log"
 #endif
@@ -417,6 +420,84 @@ static struct isp_block isp_blocks[] = {
 };
 static uint64_t isp_start_ms, isp_next_ms;
 static unsigned isp_snapshots;
+
+/* RLTM held off at start-up: if the milky picture is RLTM's, it is gone for
+ * those seconds; how the picture comes back after says whether RLTM's state
+ * ran on meanwhile. Only the RLTM bit of the module switches is changed, each
+ * time on the switches as read just before; turning it back on is retried
+ * each second until accepted. */
+#define RLTM_HOLD_MS 10000U
+typedef AX_S32 (*isp_module_fn)(AX_U8, AX_MODULE_CTRL_T *);
+static AX_MODULE_CTRL_T rltm_saved;
+static bool rltm_held;
+static isp_module_fn isp_module(const char *name)
+{
+    return reinterpret_cast<isp_module_fn>(dlsym(RTLD_DEFAULT, name));
+}
+/* What a module-switch write returned, and the switches read back (no
+ * trace file: nothing). */
+static void isp_module_log(FILE *f, double seconds, const char *what, int result)
+{
+    if (!f) return;
+    const isp_module_fn get = isp_module("AX_ISP_GetModuleControl");
+    AX_MODULE_CTRL_T now;
+    memset(&now, 0, sizeof(now));
+    const int read = get ? get(0, &now) : -ENOTSUP;
+    fprintf(f, "%5.1fs RLTM %s (%08x): modules now %016llx (%08x)\n", seconds, what, (unsigned)result,
+            (unsigned long long)now.u64Key, (unsigned)read);
+}
+static void rltm_hold(FILE *f)
+{
+    const isp_module_fn get = isp_module("AX_ISP_GetModuleControl"), set = isp_module("AX_ISP_SetModuleControl");
+    AX_MODULE_CTRL_T key;
+    memset(&key, 0, sizeof(key));
+    int result = get && set ? get(0, &key) : -ENOTSUP;
+    if (result) {
+        fprintf(f, "RLTM test skipped: no module switches (%08x)\n", (unsigned)result);
+        return;
+    }
+    if (!key.bitEnableRLTM) {
+        fprintf(f, "RLTM test skipped: modules %016llx have RLTM off\n", (unsigned long long)key.u64Key);
+        return;
+    }
+    rltm_saved = key;
+    AX_MODULE_CTRL_T off = key;
+    off.bitEnableRLTM = 0;
+    result = set(0, &off);
+    rltm_held = result == 0;
+    fprintf(f, "RLTM off for %u s from start-up: modules were %016llx\n", RLTM_HOLD_MS / 1000U,
+            (unsigned long long)key.u64Key);
+    isp_module_log(f, 0.0, "off", result);
+}
+static void rltm_release(FILE *f, double seconds)
+{
+    const isp_module_fn get = isp_module("AX_ISP_GetModuleControl"), set = isp_module("AX_ISP_SetModuleControl");
+    AX_MODULE_CTRL_T key;
+    memset(&key, 0, sizeof(key));
+    /* The other switches as they are now; as saved if they cannot be read. */
+    if (!get || get(0, &key)) key = rltm_saved;
+    key.bitEnableRLTM = rltm_saved.bitEnableRLTM;
+    const int result = set ? set(0, &key) : -ENOTSUP;
+    rltm_held = result != 0;
+    isp_module_log(f, seconds, rltm_held ? "restore failed, retrying" : "restored", result);
+}
+/* RLTM's first bytes (switches), the U16 that falls as the picture darkens,
+ * and points along its curve. */
+static void isp_rltm_sample(FILE *f)
+{
+    static const size_t at[] = {0x1a4, 0x1c0, 0x1e0, 0x200, 0x240, 0x280, 0x2c0, 0x300};
+    const auto query = reinterpret_cast<isp_query_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_IQ_GetRltmParam"));
+    memset(isp_second, 0, 0x400);
+    if (!query || query(0, isp_second)) return;
+    uint32_t head;
+    memcpy(&head, isp_second, sizeof(head));
+    fprintf(f, " rltm %08x", (unsigned)head);
+    for (size_t offset : at) {
+        uint16_t value;
+        memcpy(&value, isp_second + offset, sizeof(value));
+        fprintf(f, " %04x", (unsigned)value);
+    }
+}
 
 /* A query twice, into buffers filled with 0xa5 and with 0x5a: the block ends
  * where neither still holds its fill. 0 if the query fails or is missing, or
@@ -547,21 +628,43 @@ static void isp_trace(void)
         const size_t ae = isp_read("AX_ISP_IQ_GetAeParam", &result);
         fprintf(f, "AX_ISP_IQ_GetAeParam: %zu bytes (%08x)\n", ae, (unsigned)result);
         isp_dump(f, isp_first, NULL, 0, ae < ISP_DUMP_BYTES ? ae : ISP_DUMP_BYTES);
+        rltm_hold(f);
         fclose(f);
     }
     const uint64_t elapsed = now - isp_start_ms;
-    if (elapsed > ISP_TRACE_MS + 1000U) return;
+    /* RLTM goes back on, once a second until accepted, whether or not the
+     * trace can still be written. */
+    const bool release = rltm_held && elapsed >= RLTM_HOLD_MS && now >= isp_next_ms;
+    if (elapsed > ISP_TRACE_MS + 1000U) {
+        if (release) {
+            isp_next_ms = now + 1000U;
+            rltm_release(NULL, elapsed / 1000.0);
+        }
+        return;
+    }
     const bool snapshot = (isp_snapshots == 0 && elapsed >= ISP_EARLY_MS) ||
                           (isp_snapshots == 1 && elapsed >= ISP_LATE_MS);
     if (!snapshot && now < isp_next_ms) return;
     f = fopen(ISP_TRACE_PATH, "a");
-    if (!f) return;
+    if (!f) {
+        if (release) {
+            isp_next_ms = now + 1000U;
+            rltm_release(NULL, elapsed / 1000.0);
+        }
+        return;
+    }
     if (snapshot) isp_snapshot(f, isp_snapshots++ == 0, elapsed / 1000.0);
     if (now >= isp_next_ms && elapsed <= ISP_TRACE_MS) {
         isp_next_ms = now + 1000U;
+        if (release) rltm_release(f, elapsed / 1000.0);
         fprintf(f, "%5.1fs", elapsed / 1000.0);
         isp_status(f, "AX_ISP_IQ_GetAeStatus", "ae", 112);
         isp_status(f, "AX_ISP_IQ_GetAwbStatus", "awb", 64);
+        const isp_module_fn get = isp_module("AX_ISP_GetModuleControl");
+        AX_MODULE_CTRL_T modules;
+        memset(&modules, 0, sizeof(modules));
+        if (get && !get(0, &modules)) fprintf(f, " mod %016llx", (unsigned long long)modules.u64Key);
+        isp_rltm_sample(f);
         fputc('\n', f);
     }
     fclose(f);

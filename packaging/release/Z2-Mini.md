@@ -99,20 +99,26 @@ After two minutes open `http://192.168.144.108/` and log in as
 5. On **Live**, with **Enable manual gimbal control** ticked, the **Zoom**
    slider zooms the RGB picture up to 8x and back, as does a ground
    station's zoom (`MAV_CMD_SET_CAMERA_ZOOM`); a 4K photo taken while zoomed
-   shows the whole picture.
-6. Inverted mounting (**Parameters**, then restart the camera app) gives
+   shows the whole picture. **Capture photo** on **Live** saves both photos
+   and the gimbal stays where it was aimed.
+6. With **Recording camera** (**Parameters**) at **Both cameras**, a
+   recording saves two files with one name, the thermal one (640x480)
+   ending `_I`; at **Thermal camera**, the thermal file alone.
+7. After a power cycle, logging in sets the camera's clock: **Status** shows
+   the right time without **Sync**.
+8. Inverted mounting (**Parameters**, then restart the camera app) gives
    upright video and correct pan and tilt.
-7. A flight controller moves the gimbal, connected by Ethernet (MAVLink on
+9. A flight controller moves the gimbal, connected by Ethernet (MAVLink on
    port 16001, as in `camera_app/README.md`) or by UART2 (MAVLink 2 at 115200:
    `SERIALx_PROTOCOL` 2, `SERIALx_BAUD` 115), with `MNT1_TYPE` 6 and
    `CAM1_TYPE` 6.
-8. The pod has no fan inside: 4K recording needs airflow, as in flight, from
-   a fan on the bench, or XFRobot's cooling kit (sold separately, with its own
-   10-26.4 V supply). With airflow, after 15 minutes of 4K recording the SoC
-   temperature on **Status** stays below 75 °C. Video stops at 80 °C and
-   restarts by itself below 65 °C, while gimbal control and MAVLink carry on.
-9. After a power cycle the camera answers at the same address with the same
-   settings.
+10. The pod has no fan inside: 4K recording needs airflow, as in flight, from
+    a fan on the bench, or XFRobot's cooling kit (sold separately, with its own
+    10-26.4 V supply). With airflow, after 15 minutes of 4K recording the SoC
+    temperature on **Status** stays below 75 °C. Video stops at 80 °C and
+    restarts by itself below 65 °C, while gimbal control and MAVLink carry on.
+11. After a power cycle the camera answers at the same address with the same
+    settings.
 
 ## Updates
 

@@ -94,3 +94,40 @@
   window.setInterval(() => { if (state && state.recording) render(); }, 250);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 })();
+/* The Live page's photo button: takes the photo and says how it went,
+ * without leaving the page (leaving it hands the gimbal back). */
+(() => {
+  const script = document.currentScript;
+  const forms = [...document.querySelectorAll('form[data-photo]')];
+  if (!script || !forms.length) return;
+  for (const form of forms) {
+    const button = form.querySelector('button');
+    const text = form.querySelector('.photo-state');
+    let clear = 0;
+    const show = (message, failed) => {
+      if (!text) return;
+      text.textContent = message;
+      text.classList.toggle('failed', failed);
+    };
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!button || button.disabled) return;
+      button.disabled = true;
+      window.clearTimeout(clear);
+      show(L.photoTaking, false);
+      try {
+        const response = await fetch('/photo/capture', {
+          method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+          body: new URLSearchParams({csrf: script.dataset.csrf})});
+        const message = (await response.text()).trim();
+        if (!response.ok) throw new Error(message || ('HTTP ' + response.status));
+        show(L.photoSaved, false);
+      } catch (error) {
+        show(L.photoFailed + (error && error.message ? error.message : L.unknownError), true);
+      } finally {
+        button.disabled = false;
+        clear = window.setTimeout(() => show('', false), 6000);
+      }
+    });
+  }
+})();

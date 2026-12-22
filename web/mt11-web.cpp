@@ -121,6 +121,13 @@
 #else
 #define WEB_HAVE_RECORD_CONTROL 0
 #endif
+/* The Z2-Mini keeps no time while it is off: a login sets its clock from the
+ * browser's when the clock has not been set since power-up. */
+#if APCAM_TARGET == APCAM_TARGET_Z2_MINI
+#define WEB_LOGIN_TIME_SYNC 1
+#else
+#define WEB_LOGIN_TIME_SYNC 0
+#endif
 #if APCAM_HAVE_THERMAL
 #define TARGET_TEXT(mt11, a8) mt11
 #else
@@ -606,6 +613,13 @@ static const struct option sub_resolution_options[] = {
     {"1280x720", S_OPT_RES_720},
 #endif
 };
+#if APCAM_HAVE_RECORDING_CAMERA
+static const struct option recording_camera_options[] = {
+    {"rgb", S_OPT_RECORD_RGB},
+    {"thermal", S_OPT_RECORD_THERMAL},
+    {"both", S_OPT_RECORD_BOTH},
+};
+#endif
 static const struct option recording_resolution_options[] = {
 #if APCAM_RECORDING_RESOLUTIONS & APCAM_RES_MASK_2160P
     {"3840x2160", S_OPT_RES_4K},
@@ -809,6 +823,11 @@ static const struct parameter replacement_parameters[] = {
      sizeof(recording_resolution_options) / sizeof(recording_resolution_options[0])},
     {"autorecord", "recording", "autorecord", S_P_AUTORECORD, S_H_AUTORECORD_APP,
      PARAM_ENUM, 0, 0, 0, autorecord_options, 3},
+#if APCAM_HAVE_RECORDING_CAMERA
+    {"recording_camera", "recording", "camera", S_P_RECORDING_CAMERA, S_H_RECORDING_CAMERA,
+     PARAM_ENUM, 0, 0, 0, recording_camera_options,
+     sizeof(recording_camera_options) / sizeof(recording_camera_options[0])},
+#endif
 #if APCAM_HAVE_PHOTO_RESOLUTION
     {"photo_resolution", "capture", "resolution", S_P_PHOTO_RESOLUTION, S_H_PHOTO_RESOLUTION,
      PARAM_ENUM, 0, 0, 0, photo_resolution_options, 3},
@@ -1039,6 +1058,9 @@ static const char *replacement_defaults[] = {
     "h265",
 #endif
     APCAM_RESOLUTION_NAME(APCAM_DEFAULT_RECORDING_RESOLUTION), "false",
+#if APCAM_HAVE_RECORDING_CAMERA
+    "rgb",
+#endif
 #if APCAM_HAVE_PHOTO_RESOLUTION
     "video",
 #endif
@@ -2966,6 +2988,39 @@ done:
     return ok;
 }
 
+#if WEB_LOGIN_TIME_SYNC
+/* Whether the camera's clock is still unset since power-up: before
+ * 1 September 2026 UTC, the date camera-app also requires before it takes the
+ * autopilot's GPS time. A clock set by Sync, an earlier login or the
+ * autopilot is left alone. Tests give the camera's clock in
+ * MT11_WEB_TEST_CLOCK_S. */
+static bool camera_clock_unset(void)
+{
+    const time_t earliest_valid = 1788220800;
+#ifdef MT11_WEB_TEST
+    const char *clock = getenv("MT11_WEB_TEST_CLOCK_S");
+    if (clock != NULL && *clock != '\0') return strtoll(clock, NULL, 10) < (long long)earliest_valid;
+#endif
+    return time(NULL) < earliest_valid;
+}
+
+/* At login: the clock from the browser time the login form sent, if the
+ * camera has none. Never a reason to refuse the login. */
+static void sync_time_at_login(const APC_HTTPRequest *request, const char *peer)
+{
+    size_t length = 0;
+    char *value = form_value(request, "time_ms", &length);
+    const bool sent = value != NULL && length != 0U;
+    free(value);
+    if (!sent || !camera_clock_unset()) return;
+    char error[256];
+    if (sync_time_from_browser(request, error, sizeof(error)))
+        log_message("camera time synchronized from browser at login by %s", peer);
+    else
+        log_message("browser time at login not used for %s: %s", peer, error);
+}
+#endif
+
 #if WEB_HAVE_SSH_KEYS
 static char *read_authorized_keys(size_t *length)
 {
@@ -4222,6 +4277,15 @@ static void append_record_control(APC_StringBuffer *page)
     else if (state.saving) page->append(T(S_RECORD_SAVING));
     else if (!state.known) page->append(T(S_RECORD_UNKNOWN));
     page->append("</span></form>");
+}
+/* Live's photo button: record.js takes the photo and says how it went, without
+ * leaving the page. Without the script it is the Photos page's capture form. */
+static void append_photo_control(APC_StringBuffer *page)
+{
+    page->appendf("<form method=post action=/sensors/capture class=photo-control data-photo>"
+                  "<input type=hidden name=csrf value=\"%s\"><button type=submit class=photo-button>%s</button>"
+                  " <span class=photo-state role=status></span></form>",
+                  csrf_token, T(S_SENSORS_CAPTURE));
 }
 #endif
 
@@ -5664,12 +5728,15 @@ static char *render_live_page(size_t *page_len)
                  T(APCAM_STREAM2_THERMAL ? S_LIVE_THERMAL : S_LIVE_SECONDARY));
     const bool hevc_fallback = APC_WebRoot::known_asset("hevc-worker.js");
     const char *hevc_help = hevc_fallback ? T(S_LIVE_HELP) : "";
-    /* The REC badge on the picture and the record button under it. */
+    /* The REC badge on the picture; the record and photo buttons under it, so
+     * a photo needs no other page (leaving this one hands the gimbal back). */
     APC_StringBuffer record_badge, record_control;
 #if WEB_HAVE_RECORD_CONTROL
     record_badge.appendf("<span class=rec-badge data-record-badge hidden>%s</span>", T(S_RECORD_REC));
+    record_control.append("<div class=live-actions>");
     append_record_control(&record_control);
-    record_control.appendf("<script src=/record.js data-csrf=\"%s\" defer></script>", csrf_token);
+    append_photo_control(&record_control);
+    record_control.appendf("</div><script src=/record.js data-csrf=\"%s\" defer></script>", csrf_token);
     if (!record_badge.valid() || !record_control.valid()) page.invalidate();
 #endif
     webroot.render(page, "live-video.html", {T(S_LIVE_STREAM), T(S_LIVE_MAIN), secondary, T(S_LIVE_STARTING), hevc_help, T(S_LIVE_PTZ), T(S_LIVE_ENABLE_MANUAL), T(S_LIVE_MANUAL_NOTICE), T(S_LIVE_EXTERNAL), T(S_LIVE_EXTERNAL_HELP), APC_TemplateValue("%u", port_from_env("CAMERA_APP_RTSP_PORT", 8554)), record_badge.data(), record_control.data()});
@@ -5876,6 +5943,13 @@ static char *render_parameter_page(const char *message, bool message_is_error,
                     const auto *lens=camera.lens(i);
                     const char *key=lens->type()==APC_Lens::Type::Thermal ? "thermal" :
                         i==1 || APCAM_TARGET==APCAM_TARGET_ZR10 ? "zoom" : "wide";
+                    /* Only lenses with calibration parameters (the Z2-Mini's
+                     * thermal lens has none). */
+                    bool calibrated=false;
+#define CAL_KEY(K, L, I) calibrated=calibrated || !strcmp(key, #L);
+                    APCAM_CAL_LENSES(CAL_KEY)
+#undef CAL_KEY
+                    if (!calibrated) continue;
                     double hfov=lens->get_FOV();
 #ifdef ZT30_WEB_DEV
                     if (lens->type()==APC_Lens::Type::Thermal) {
@@ -6270,7 +6344,9 @@ static char *render_login_page(const char *message, bool message_is_error,
     page.appendf("</h1><div class=muted>%s</div></header>", T(S_LOGIN_SUBTITLE));
     append_logo(&page, "/");
     append_notice(&page, message, message_is_error);
-    webroot.render(page, "login-form.html", {login_token, T(S_LOGIN_USERNAME), T(S_LOGIN_PASSWORD), T(S_LANGUAGE)});
+    /* language.js fills login-time-ms with the browser's clock as the form is sent. */
+    webroot.render(page, "login-form.html", {login_token, T(S_LOGIN_USERNAME), T(S_LOGIN_PASSWORD), T(S_LANGUAGE),
+                                             WEB_LOGIN_TIME_SYNC ? "<input id=login-time-ms type=hidden name=time_ms>" : ""});
     append_language_select(&page, "lang-login");
     page.appendf("</div><button type=submit>%s</button></form><p class=help>", T(S_LOGIN_BUTTON));
     page.appendf(T(S_LOGIN_FIRST_TIME), PASSWORD_PATH);
@@ -6392,6 +6468,9 @@ static void handle_login(int fd, const APC_HTTPRequest *request, const char *pee
         goto done;
     }
     log_message("admin logged in from %s", peer);
+#if WEB_LOGIN_TIME_SYNC
+    sync_time_at_login(request, peer);
+#endif
     snprintf(headers + strlen(headers), sizeof(headers) - strlen(headers),
              "Set-Cookie: session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%u\r\n",
              session, SESSION_LIFETIME_SECONDS);
@@ -6826,6 +6905,7 @@ static void send_record_script(int fd)
         {"start", T(S_SENSORS_RECORD_START)}, {"stop", T(S_SENSORS_RECORD_STOP)},
         {"rec", T(S_RECORD_REC)}, {"saving", T(S_RECORD_SAVING)}, {"unknown", T(S_RECORD_UNKNOWN)},
         {"failed", T(S_RECORD_FAILED)}, {"unknownError", T(S_JS_UNKNOWN_ERROR)},
+        {"photoSaved", T(S_PHOTO_CAPTURED)}, {"photoTaking", T(S_PHOTO_TAKING)}, {"photoFailed", T(S_PHOTO_FAILED)},
     };
     /* On the Live page beside live.js. */
     send_script(fd, items, sizeof(items) / sizeof(items[0]), "record.js", true);
@@ -8518,6 +8598,7 @@ static void handle_request(int fd, const char *peer)
 #if WEB_HAVE_RECORD_CONTROL
                 || strcmp(request.path, "/record/start") == 0
                 || strcmp(request.path, "/record/stop") == 0
+                || strcmp(request.path, "/photo/capture") == 0
 #endif
                 ) {
                 send_text_errorf(fd, 403, "Forbidden", S_CSRF_INVALID);
@@ -8622,6 +8703,15 @@ static void handle_request(int fd, const char *peer)
                 send_text_error(fd, 200, "OK", T(start ? S_SENSORS_RECORD_STARTED : S_SENSORS_RECORD_STOPPED), NULL);
             } else {
                 log_message("web recording %s failed for %s: %s", start ? "start" : "stop", peer, error);
+                send_text_error(fd, 503, "Service Unavailable", error, NULL);
+            }
+        } else if (strcmp(request.path, "/photo/capture") == 0) {
+            /* The Live page's photo button: the page stays, the answer is text. */
+            if (trigger_camera_photo(error, sizeof(error))) {
+                log_message("photo captured from Live page by %s", peer);
+                send_text_error(fd, 200, "OK", T(S_PHOTO_CAPTURED), NULL);
+            } else {
+                log_message("Live-page photo capture failed for %s: %s", peer, error);
                 send_text_error(fd, 503, "Service Unavailable", error, NULL);
             }
 #endif

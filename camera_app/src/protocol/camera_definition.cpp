@@ -96,6 +96,9 @@ static const struct ca_camera_parameter parameters[] = {
     CONFIG("MOUNT_ORIENT", "Mount orientation (restart required)"),
 #endif
     CONFIG("REC_AUTOSTART", "Automatic recording"),
+#if APCAM_HAVE_RECORDING_CAMERA
+    CONFIG("REC_CAMERA", "Recording camera"),
+#endif
 #if APCAM_HAVE_THERMAL_VIDEO
     CONFIG("PHOTO_SCOPE", "Photo capture lenses"),
 #endif

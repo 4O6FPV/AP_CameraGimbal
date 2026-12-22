@@ -194,6 +194,12 @@
 #ifndef APCAM_HAVE_THERMAL_VIDEO
 #define APCAM_HAVE_THERMAL_VIDEO APCAM_HAVE_THERMAL
 #endif
+/* A setting picks the camera a recording keeps: RGB, thermal or both, each in
+ * its own file (REC_CAMERA, recording.camera). Cameras that always record the
+ * same lenses leave it out. */
+#ifndef APCAM_HAVE_RECORDING_CAMERA
+#define APCAM_HAVE_RECORDING_CAMERA 0
+#endif
 /* /video2 always carries the thermal lens: there is no thermal/main swap. */
 #ifndef APCAM_STREAM2_THERMAL
 #define APCAM_STREAM2_THERMAL 0

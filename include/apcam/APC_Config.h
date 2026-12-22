@@ -52,6 +52,11 @@ private:
         {APCAM_PHOTO_FULL_NAME, CA_PHOTO_RES_FULL},
     };
 #endif
+#if APCAM_HAVE_RECORDING_CAMERA
+    inline static constexpr ca_config_option recording_camera_options[] = {
+        {"rgb", CA_RECORD_RGB}, {"thermal", CA_RECORD_THERMAL}, {"both", CA_RECORD_BOTH},
+    };
+#endif
     inline static constexpr ca_config_option autorecord_options[] = {
         {"false", CA_AUTORECORD_DISABLED}, {"true", CA_AUTORECORD_ENABLED},
         {"while_armed", CA_AUTORECORD_WHILE_ARMED},
@@ -314,6 +319,11 @@ private:
          offsetof(struct ca_config, recording_resolution),
          sizeof(((struct ca_config *)0)->recording_resolution), recording_resolution_options,
          sizeof(recording_resolution_options) / sizeof(recording_resolution_options[0]), 0, 0, "REC_RESOLUTION"},
+#if APCAM_HAVE_RECORDING_CAMERA
+        {"recording", "camera", Kind::Enum, offsetof(struct ca_config, recording_camera),
+         sizeof(((struct ca_config *)0)->recording_camera), recording_camera_options,
+         sizeof(recording_camera_options) / sizeof(recording_camera_options[0]), 0, 0, "REC_CAMERA"},
+#endif
 #if APCAM_TARGET == APCAM_TARGET_MT11
         {"recording", "codec", Kind::Enum, offsetof(struct ca_config, recording_codec),
          sizeof(((struct ca_config *)0)->recording_codec), codec_options,

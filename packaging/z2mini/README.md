@@ -40,13 +40,33 @@ Install, check and recover the camera with the numbered steps in
   stream's field of view in MAVLink and in the video telemetry follows the
   zoom. If the engine fails, zoom turns off and the live stream goes on with
   the whole picture; if the helper ends while zoomed, zoom stays off until
-  camera-app restarts. Not yet tried on a camera.
+  camera-app restarts. On one Z2-Mini, zoom from the Live page went to 8x
+  and back at 30 fps, each crop taking 4 to 8 ms.
 - The record button on the Photos and Live pages is red while the camera
   records, whoever started it (the page, MAVLink, XFRobot's protocol or
   automatic recording), with the recording's time, and the Live page shows a
-  REC badge on the picture.
+  REC badge on the picture. The Live page also takes photos, so the gimbal
+  can be aimed and photographed without leaving manual control: leaving the
+  page hands the gimbal back to the flight controller, which points it where
+  its own mount mode says (ahead, in RC targeting with no transmitter).
+- **Recording camera** (`recording.camera`, MAVLink parameter `REC_CAMERA`):
+  `rgb` (default) records the RGB camera at the recording resolution;
+  `thermal` records the thermal camera's 640x480 video, in a file ending
+  `_I`; `both` records the two at once, in two files with one name, the
+  thermal one ending `_I`. A thermal-only recording starts once thermal video
+  is running; beside an RGB recording, the thermal file is removed if no
+  thermal video came. A change applies from the next recording.
+- The camera keeps no time while off. A login on the web pages sets its clock
+  from the browser's when the clock has not been set since power-up (before
+  1 September 2026); otherwise camera-app takes the flight controller's GPS
+  time (`SYSTEM_TIME`), and **Sync** on the Status page sets it at any time.
+- The colour camera's lens has a fixed focus (6 mm, f/1.0): there is no focus
+  motor (the ISP's continuous autofocus has no parameters, and the lens
+  driver does not open), so close objects are soft whatever the software
+  does.
 - The picture starts washed out and grainy and takes about 35 seconds to
-  settle after the capture helper starts. The camera has no IMX415 tuning
+  settle after the capture helper starts (on one camera the live picture's
+  mean brightness fell from 196 at 1 s to 115 at 33 s). The camera has no IMX415 tuning
   file (the AXERA configuration on it names
   `/opt/etc/imx415_sdr_3840x2160.bin`, which is not there, and the `.pro`
   files in `/opt/etc` are AI noise-reduction models), and its ISP libraries
@@ -57,13 +77,18 @@ Install, check and recover the camera with the numbered steps in
   adapts slowly. Earlier builds set a faster AE convergence: writing it at the
   headers' offset (0080ef) stopped the capture helper, and the guarded write
   of 314ad7 never applied (two reads of the AE block differ in bytes the
-  library does not write). That write is gone. The helper now records the
-  first minute, read only, in `/tmp/z2mini-isp.log`: the ISP library's
-  version and AE block, the AE and AWB status each second, and at 2 s and
-  45 s the parameter blocks of the stages after AE that could brighten the
-  picture (BLC, RLTM, dehaze, gamma, NPU, YC processing, white balance), with
-  what changed between. The live picture's brightness is logged each second
-  for the first minute (`luma:` lines in `/tmp/camera-app.log`).
+  library does not write). That write is gone. The helper records the first
+  minute in `/tmp/z2mini-isp.log`: the ISP library's version and AE block,
+  the AE and AWB status, the module switches and the tone mapper's (RLTM)
+  curve each second, and at 2 s and 45 s the parameter blocks of the stages
+  after AE that could brighten the picture (BLC, RLTM, dehaze, gamma, NPU, YC
+  processing, white balance), with what changed between. Of those, only
+  RLTM's changed in that half minute: its curve and limits, while AE stood
+  still. To test it as the cause, this build turns RLTM's module switch
+  (`AX_ISP_SetModuleControl`) off for the first 10 seconds and then on again,
+  changing no other switch: if the milky picture is RLTM's, it is gone for
+  those seconds. The live picture's brightness is logged each second for the
+  first minute (`luma:` lines in `/tmp/camera-app.log`).
 - The **Photos** page takes photos and starts and stops recording through
   camera-app's local control channel, as on the C11 and C13. Its MAVLink
   answers wait for a flight controller's heartbeat (`system_id = 0`), and a

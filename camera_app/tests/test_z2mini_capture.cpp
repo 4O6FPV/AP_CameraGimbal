@@ -314,6 +314,31 @@ static const struct { const char *name; void *function; } isp_functions[] = {
     {"AX_ISP_IQ_GetAwbParam", reinterpret_cast<void *>(isp_query<11>)},
 };
 
+/* The ISP's module switches, for the start-up RLTM test: writes are kept
+ * when accepted, and the library may change other switches meanwhile. */
+static uint64_t module_key;
+static int module_get_result;
+static bool modules_missing;
+static std::vector<int> module_set_results;
+static std::vector<uint64_t> module_sets;
+static AX_S32 get_modules(AX_U8 pipe, AX_MODULE_CTRL_T *modules)
+{
+    MOCK;
+    assert(pipe == 0);
+    if (module_get_result) return module_get_result;
+    modules->u64Key = module_key;
+    return 0;
+}
+static AX_S32 set_modules(AX_U8 pipe, AX_MODULE_CTRL_T *modules)
+{
+    MOCK;
+    assert(pipe == 0);
+    module_sets.push_back(modules->u64Key);
+    const int result = next_result(module_set_results);
+    if (!result) module_key = modules->u64Key;
+    return result;
+}
+
 static bool no_ivps;
 void *test_dlsym(void *handle, const char *name) noexcept
 {
@@ -341,8 +366,11 @@ void *test_dlsym(void *handle, const char *name) noexcept
         {"AX_IVPS_Init", reinterpret_cast<void *>(ivps_init)},
         {"AX_IVPS_Deinit", reinterpret_cast<void *>(ivps_deinit)},
         {"AX_IVPS_CropResize", reinterpret_cast<void *>(crop_resize)},
+        {"AX_ISP_GetModuleControl", reinterpret_cast<void *>(get_modules)},
+        {"AX_ISP_SetModuleControl", reinterpret_cast<void *>(set_modules)},
     };
     if (no_ivps && strstr(name, "AX_IVPS_")) return NULL;
+    if (modules_missing && strstr(name, "ModuleControl")) return NULL;
     for (size_t i = 0; i < sizeof(isp_functions) / sizeof(isp_functions[0]); i++)
         if (!strcmp(name, isp_functions[i].name)) {
             const isp_mock *m = isp_find(name);
@@ -822,8 +850,9 @@ static std::string file_text(const char *path)
 }
 static bool has(const std::string &text, const char *part) { return text.find(part) != std::string::npos; }
 
-/* The ISP start-up trace: read only, blocks found whatever their size, what
- * changed between the early and late snapshots, and queries that fail. */
+/* The ISP start-up trace: blocks found whatever their size, what changed
+ * between the early and late snapshots, queries that fail, and RLTM off for
+ * its first seconds, only its switch changed and turned back on. */
 static void test_isp_trace()
 {
     isp_mocks.clear();
@@ -842,11 +871,20 @@ static void test_isp_trace()
     isp_find("AX_ISP_IQ_GetGammaParam")->missing = true;
     isp_start_ms = isp_next_ms = 0;
     isp_snapshots = 0;
-    /* Start: the version and AE blocks. */
+    rltm_held = false;
+    module_key = 0x2ffffULL;  /* bit 15, RLTM, among others */
+    module_get_result = 0;
+    modules_missing = false;
+    module_set_results.clear();
+    module_sets.clear();
+    /* Start: the version and AE blocks, and RLTM off, nothing else changed. */
     isp_trace();
     std::string text = file_text(test_isp_log);
     assert(has(text, "\"Apr  4 2023 12:06:00\" \"AX620_ISP_V1.0.0\"") && has(text, "AX_ISP_IQ_GetAeParam: 100 bytes"));
     assert(!has(text, "GetRltmParam"));
+    assert(module_sets == std::vector<uint64_t>({0x27fffULL}) && rltm_held);
+    assert(has(text, "RLTM off for 10 s from start-up: modules were 000000000002ffff") &&
+           has(text, "  0.0s RLTM off (00000000): modules now 0000000000027fff (00000000)"));
     /* The early snapshot, and the status lines. */
     isp_start_ms -= ISP_EARLY_MS;
     isp_trace();
@@ -855,6 +893,9 @@ static void test_isp_trace()
            has(text, "AX_ISP_IQ_GetBlcParam: 100 bytes (1 unwritten)"));
     assert(has(text, "AX_ISP_IQ_GetNpuParam: unread (80070215)") && has(text, "AX_ISP_IQ_GetGammaParam: unread (ffffffa1)"));
     assert(has(text, "  00000: 11111111 1111..11") && has(text, " ae 11111111") && has(text, " awb 11111111"));
+    /* Each second: the switches, and RLTM's head and curve. */
+    assert(has(text, " mod 0000000000027fff rltm 22222222 2222 2222 2222 2222 2222 2222 2222 2222"));
+    assert(module_sets.size() == 1 && rltm_held);  /* still off at 2 s */
     /* RLTM adapts; the others keep their values. */
     std::vector<uint8_t> &rltm = isp_find("AX_ISP_IQ_GetRltmParam")->block;
     rltm[0x1234] = 0x99;
@@ -865,18 +906,76 @@ static void test_isp_trace()
     text = file_text(test_isp_log);
     assert(has(text, "changed 01234-01235, was:") && has(text, "changed 0ea60-0ea60, was:"));
     assert(has(text, "  3 bytes changed since 2.0s") && has(text, "  0 bytes changed since 2.0s"));
-    /* Read only: nothing is set, and after the minute nothing more is read. */
+    /* After 10 s RLTM goes back on: the library has meanwhile turned bit 20 on,
+     * and keeps it. A refused write is tried again the next second. */
+    module_key |= 1ULL << 20;
+    module_set_results = {NOT_PERMITTED};
+    isp_next_ms = 0;
+    isp_trace();
+    text = file_text(test_isp_log);
+    assert(module_sets.size() == 2 && module_sets[1] == 0x12ffffULL && rltm_held);
+    assert(has(text, "RLTM restore failed, retrying (80070215): modules now 0000000000127fff"));
+    isp_next_ms = 0;
+    isp_trace();
+    text = file_text(test_isp_log);
+    assert(module_sets.size() == 3 && module_sets[2] == 0x12ffffULL && !rltm_held && module_key == 0x12ffffULL);
+    assert(has(text, "RLTM restored (00000000): modules now 000000000012ffff (00000000)"));
+    isp_next_ms = 0;
+    isp_trace();
+    assert(module_sets.size() == 3);  /* once on, left alone */
+    /* Still off when the trace can no longer be written, or after the minute:
+     * turned back on all the same. */
+    for (const uint64_t back : {uint64_t(0), uint64_t(ISP_TRACE_MS)}) {
+        rltm_held = true;
+        module_key &= ~(1ULL << 15);
+        char saved_path[sizeof(test_isp_log)];
+        memcpy(saved_path, test_isp_log, sizeof(saved_path));
+        if (!back) snprintf(test_isp_log, sizeof(test_isp_log), "/nonexistent/isp.log");
+        isp_start_ms -= back;
+        isp_next_ms = 0;
+        isp_trace();
+        isp_start_ms += back;
+        memcpy(test_isp_log, saved_path, sizeof(saved_path));
+        assert(!rltm_held && (module_key & (1ULL << 15)) && module_sets.back() == module_key);
+    }
+    const size_t sets = module_sets.size();
+    /* The query blocks are only read. */
     for (const auto &m : isp_mocks) assert(!strstr(m.name, "Set"));
+    /* After the minute nothing more is read, or written. */
     const unsigned calls = isp_find("AX_ISP_IQ_GetAeStatus")->calls;
     isp_start_ms -= ISP_TRACE_MS;
+    isp_next_ms = 0;
     isp_trace();
-    assert(isp_find("AX_ISP_IQ_GetAeStatus")->calls == calls);
+    assert(isp_find("AX_ISP_IQ_GetAeStatus")->calls == calls && module_sets.size() == sets);
     for (auto &b : isp_blocks) {
         free(b.bytes);
         free(b.written);
         b = {b.query, NULL, NULL, 0};
     }
     unlink(test_isp_log);
+
+    /* RLTM already off, switches unreadable, or no switch functions: the
+     * test is skipped, nothing written. */
+    const struct { uint64_t key; int get; bool missing; const char *note; } skips[] = {
+        {0x7fffULL, 0, false, "RLTM test skipped: modules 0000000000007fff have RLTM off"},
+        {0xffffULL, NOT_PERMITTED, false, "RLTM test skipped: no module switches (80070215)"},
+        {0xffffULL, 0, true, "RLTM test skipped: no module switches (ffffffa1)"},
+    };
+    for (const auto &skip : skips) {
+        module_key = skip.key;
+        module_get_result = skip.get;
+        modules_missing = skip.missing;
+        module_sets.clear();
+        isp_start_ms = isp_next_ms = 0;
+        isp_snapshots = 0;
+        rltm_held = false;
+        isp_trace();
+        text = file_text(test_isp_log);
+        assert(has(text, skip.note) && module_sets.empty() && !rltm_held);
+        unlink(test_isp_log);
+    }
+    module_get_result = 0;
+    modules_missing = false;
 }
 
 static void test_luma_stats()
@@ -1264,7 +1363,7 @@ int main(void)
     test_zoom_stream();
     static_assert(APCAM_SOC_STOP_MC == 80000 && APCAM_SOC_START_MAX_MC == 75000, "the Z2-Mini's SoC limits");
     puts("PASS Z2-Mini capture: clock-change waits, cached tracking read, thermal frames, encoder and frame spacing, "
-         "4K at 15 fps, 4K and thermal photos, the read-only ISP start-up trace, brightness statistics, "
+         "4K at 15 fps, 4K and thermal photos, the ISP start-up trace with RLTM off for its first seconds, brightness statistics, "
          "zoom crops, requests, failures and the zoomed live stream");
     return 0;
 }

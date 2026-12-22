@@ -18,6 +18,14 @@ enum ca_photo_scope {
     CA_PHOTO_SCOPE_ALL = 1,
 };
 
+/* Which camera a recording keeps, on cameras with thermal video: the RGB
+ * camera's video, the thermal camera's, or both, each in its own file. */
+enum ca_recording_camera {
+    CA_RECORD_RGB = 0,
+    CA_RECORD_THERMAL = 1,
+    CA_RECORD_BOTH = 2,
+};
+
 /* Photo size: a video frame, or a sensor mode switch to a larger size. */
 enum ca_photo_resolution {
     CA_PHOTO_RES_VIDEO = 0,
@@ -287,6 +295,7 @@ struct ca_config {
     enum ca_video_resolution sub_resolution;
     enum ca_video_resolution recording_resolution;
     enum ca_video_codec recording_codec;
+    enum ca_recording_camera recording_camera;
     enum ca_video_codec main_codec;
     enum ca_video_codec sub_codec;
     enum ca_video_telemetry_format video_telemetry_format;

@@ -372,6 +372,7 @@ static bool route_valid(const struct ca_mavlink_server *server,
            server->clients[route->client].fd >= 0;
 }
 
+#if APCAM_MAVLINK_QUIET_REPEATS
 static bool same_route(const struct route *a, const struct route *b)
 {
     if (a->kind != b->kind) return false;
@@ -382,7 +383,6 @@ static bool same_route(const struct route *a, const struct route *b)
     return true;
 }
 
-#if APCAM_MAVLINK_QUIET_REPEATS
 /* Identifies the information in a message, without its time stamp. */
 static uint32_t information_signature(const void *data, size_t size)
 {

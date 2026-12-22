@@ -84,6 +84,14 @@ struct APC_Media_Z1Mini_State {
     unsigned sub;
     struct ca_mp4 *mp4;
     char path[PATH_MAX];
+    /* The thermal camera's recording (Recording camera thermal or both), in
+     * its own file ending _I; path is then the thermal file when it is the only
+     * one. thermal_frames: frames written to it, an empty one is removed. */
+    struct ca_mp4 *thermal_mp4;
+    char thermal_path[PATH_MAX];
+    bool thermal_wait_key;
+    unsigned long thermal_frames;
+    atomic_bool thermal_seen;
     uint64_t pts_offset, thermal_pts_offset, last_pts[3];
     struct ca_exposure exposure;
     ca_tracking_frame tracking;
@@ -123,9 +131,11 @@ public:
         pthread_mutex_lock(&_state->lock); frame=_state->tracking;
         pthread_mutex_unlock(&_state->lock); return frame.timestamp_ms!=0;
     }
+    void recording_settings(const struct ca_config *settings) override;
     int set_recording(bool active) override;
     bool recording() const override;
     const char * recording_path() const override;
+    const char * recording_path_at(unsigned index) const override;
     int set_zoom(float zoom) override;
     float zoom() const override;
     float lens_zoom_command(enum ca_media_lens lens) const override;
@@ -166,6 +176,21 @@ static float live_hfov(unsigned tenths)
 {
     return tenths <= CA_Z1_ZOOM_NONE ? Z1_HFOV_DEG : ca_lens1_hfov(tenths / 10.0f);
 }
+/* Closes the thermal recording (m->lock held). Beside an RGB recording, a
+ * thermal file that never saw a thermal key frame is removed; a thermal-only
+ * recording's file is m->path and stays. */
+static int close_thermal_recording(struct APC_Media_Z1Mini_State *m)
+{
+    if (!m->thermal_mp4) return 0;
+    int result = ca_mp4_close(m->thermal_mp4);
+    m->thermal_mp4 = NULL;
+    if (!m->thermal_frames && m->thermal_path[0]) {
+        (void)unlink(m->thermal_path);
+        ca_log("Z2 thermal recording removed: no thermal video arrived (%s)", m->thermal_path);
+        m->thermal_path[0] = '\0';
+    }
+    return result;
+}
 static void consume_native(void *opaque, const uint8_t *data, size_t n, uint64_t pts, bool key, unsigned stream)
 {
     struct APC_Media_Z1Mini_State *m = (struct APC_Media_Z1Mini_State*)(opaque);
@@ -180,6 +205,19 @@ static void consume_native(void *opaque, const uint8_t *data, size_t n, uint64_t
         thermal.pose.zoom = 1.0f;  /* never zoomed */
         (void)ca_rtsp_push_video_timed(m->rtsp, m->sub, data, n, key, &thermal, pts);
         (void)ca_live_video_server_publish(m->live, 1, data, n, pts, key, &thermal);
+        atomic_store(&m->thermal_seen, true);
+        pthread_mutex_lock(&m->lock);
+        if (m->thermal_mp4 && key) m->thermal_wait_key = false;
+        if (m->thermal_mp4 && !m->thermal_wait_key) {
+            if (ca_mp4_write_video(m->thermal_mp4, data, n, pts, key, &thermal) < 0) {
+                ca_log("Z2 thermal recording write failed: %s", strerror(errno));
+                (void)close_thermal_recording(m);
+                if (!m->mp4) atomic_store(&m->recording, false);
+            } else {
+                m->thermal_frames++;
+            }
+        }
+        pthread_mutex_unlock(&m->lock);
         return;
     }
 #endif
@@ -206,7 +244,8 @@ static void consume_native(void *opaque, const uint8_t *data, size_t n, uint64_t
         if (m->mp4 && !m->wait_key && ca_mp4_write_video(m->mp4, data, n, pts, key, &optics) < 0) {
             ca_log("Z1 recording write failed: %s", strerror(errno));
             (void)ca_mp4_close(m->mp4); m->mp4 = NULL;
-            atomic_store(&m->recording, false);
+            /* A thermal recording beside it goes on. */
+            if (!m->thermal_mp4) atomic_store(&m->recording, false);
         }
         pthread_mutex_unlock(&m->lock);
     }
@@ -322,7 +361,7 @@ static void *receiver(void *opaque)
             if (atomic_load(&m->stop) || !atomic_load(&m->ready) || ++restarts > Z1_NATIVE_RESTARTS) break;
             ca_log("Z1 native AX capture restarting (%u of %u)", restarts, Z1_NATIVE_RESTARTS);
             pthread_mutex_lock(&m->lock);
-            m->wait_key = true;
+            m->wait_key = m->thermal_wait_key = true;
             pthread_mutex_unlock(&m->lock);
             m->have_pts = m->have_thermal_pts = false;  /* a new helper, a new clock */
             /* The new helper starts without the cross: send the setting again. */
@@ -332,6 +371,7 @@ static void *receiver(void *opaque)
         atomic_store(&m->ready, false);
         pthread_mutex_lock(&m->lock);
         if (m->mp4) { (void)ca_mp4_close(m->mp4); m->mp4 = NULL; }
+        (void)close_thermal_recording(m);
         atomic_store(&m->recording, false);
         pthread_mutex_unlock(&m->lock);
         return NULL;
@@ -434,25 +474,73 @@ int APC_Media_Z1Mini::set_recording(bool active)
             errno = ENODEV; result = -1; goto done;
         }
 #endif
+        /* The RGB camera, the thermal camera or both (thermal video only). A
+         * thermal-only recording waits for thermal video, as an RGB one waits
+         * for the RGB streams; beside an RGB recording the thermal file starts
+         * at the first thermal key frame, and goes if none arrives. */
+        const enum ca_recording_camera camera =
+            APCAM_HAVE_RECORDING_CAMERA ? m->config.settings.recording_camera : CA_RECORD_RGB;
+        const bool rgb = camera != CA_RECORD_THERMAL, thermal = camera != CA_RECORD_RGB;
+        if (!rgb && !atomic_load(&m->thermal_seen)) { errno = ENODATA; result = -1; goto done; }
         if (ca_mkdir_p_mounted(m->config.record_root, 0755) < 0) { result = -1; goto done; }
         struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-        int n = snprintf(m->path, sizeof(m->path), "%s/Z1_%lld_%09ld.%s",
-                         m->config.record_root, (long long)now.tv_sec, now.tv_nsec, ca_video_recording_extension());
-        if (n < 0 || n >= (int)sizeof(m->path)) { errno = ENAMETOOLONG; result = -1; goto done; }
-        unsigned width, height;
-        ca_video_resolution_size(m->config.settings.recording_resolution, &width, &height);
-        /* 4K records stream 1, 1080p the live stream 0 (see consume_native). */
-        const unsigned fps = m->config.settings.recording_resolution == CA_VIDEO_2160P
-                                 ? APCAM_RECORDING_4K_FRAME_RATE : APCAM_FRAME_RATE;
-        if (ca_mp4_open(&m->mp4, m->path, width, height, fps) < 0) { result = -1; goto done; }
-        m->wait_key = true;
+        char base[PATH_MAX];
+        int n = snprintf(base, sizeof(base), "%s/Z1_%lld_%09ld", m->config.record_root, (long long)now.tv_sec,
+                         now.tv_nsec);
+        int rgb_n = snprintf(m->path, sizeof(m->path), "%s%s.%s", base, rgb ? "" : "_I",
+                             ca_video_recording_extension());
+        int thermal_n = rgb && thermal ? snprintf(m->thermal_path, sizeof(m->thermal_path), "%s_I.%s", base,
+                                                  ca_video_recording_extension())
+                                       : 0;
+        if (n < 0 || n >= (int)sizeof(base) || rgb_n < 0 || rgb_n >= (int)sizeof(m->path) || thermal_n < 0 ||
+            thermal_n >= (int)sizeof(m->thermal_path)) {
+            m->path[0] = m->thermal_path[0] = '\0';
+            errno = ENAMETOOLONG; result = -1; goto done;
+        }
+        if (!(rgb && thermal)) m->thermal_path[0] = '\0';
+        m->thermal_frames = 0;
+        if (rgb) {
+            unsigned width, height;
+            ca_video_resolution_size(m->config.settings.recording_resolution, &width, &height);
+            /* 4K records stream 1, 1080p the live stream 0 (see consume_native). */
+            const unsigned fps = m->config.settings.recording_resolution == CA_VIDEO_2160P
+                                     ? APCAM_RECORDING_4K_FRAME_RATE : APCAM_FRAME_RATE;
+            if (ca_mp4_open(&m->mp4, m->path, width, height, fps) < 0) {
+                m->thermal_path[0] = '\0'; result = -1; goto done;
+            }
+            m->wait_key = true;
+        }
+#if APCAM_HAVE_THERMAL_VIDEO
+        if (thermal) {
+            const char *path = rgb ? m->thermal_path : m->path;
+            if (ca_mp4_open(&m->thermal_mp4, path, APCAM_THERMAL_STREAM_WIDTH, APCAM_THERMAL_STREAM_HEIGHT,
+                            APCAM_THERMAL_FRAME_RATE) < 0) {
+                const int saved = errno;
+                if (m->mp4) { (void)ca_mp4_close(m->mp4); m->mp4 = NULL; (void)unlink(m->path); }
+                m->thermal_path[0] = '\0';
+                errno = saved; result = -1; goto done;
+            }
+            m->thermal_wait_key = true;
+        }
+#endif
         atomic_store(&m->recording, true);
+        ca_log("Z1 recording started: %s%s%s", m->path, m->thermal_path[0] ? " and " : "", m->thermal_path);
     } else {
-        result = ca_mp4_close(m->mp4); m->mp4 = NULL;
+        result = m->mp4 ? ca_mp4_close(m->mp4) : 0;
+        m->mp4 = NULL;
+        if (close_thermal_recording(m) < 0) result = -1;
         atomic_store(&m->recording, false);
     }
 done:
     pthread_mutex_unlock(&m->lock); return result;
+}
+void APC_Media_Z1Mini::recording_settings(const struct ca_config *settings)
+{
+    auto *m = _state;
+    if (!m || !settings) return;
+    pthread_mutex_lock(&m->lock);
+    m->config.settings.recording_camera = settings->recording_camera;
+    pthread_mutex_unlock(&m->lock);
 }
 bool APC_Media_Z1Mini::ready() const
 {
@@ -463,6 +551,14 @@ bool APC_Media_Z1Mini::recording() const
 const char * APC_Media_Z1Mini::recording_path() const
 {
     const auto *m = _state; return m ? m->path : ""; }
+/* The file recording_path() names, then the thermal file beside an RGB one. */
+const char * APC_Media_Z1Mini::recording_path_at(unsigned index) const
+{
+    const auto *m = _state;
+    if (!m) return NULL;
+    if (index == 0) return m->path[0] ? m->path : NULL;
+    return index == 1 && m->thermal_path[0] ? m->thermal_path : NULL;
+}
 static int unsupported(void) { errno = ENOTSUP; return -1; }
 /* Digital zoom, applied by the helper from its next frames: zoom() is what
  * the live stream has now, lens_zoom_command() what was last asked for. */

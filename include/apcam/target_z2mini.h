@@ -44,6 +44,8 @@
 #define APCAM_HAVE_THERMAL 0
 /* Thermal video without module controls, raw data or temperatures. */
 #define APCAM_HAVE_THERMAL_VIDEO 1
+/* Recordings keep the RGB camera, the thermal camera or both (REC_CAMERA). */
+#define APCAM_HAVE_RECORDING_CAMERA 1
 #define APCAM_HAVE_THERMAL_PALETTE 0
 #define APCAM_STREAM2_THERMAL 1
 #define APCAM_HAVE_LIDAR 0

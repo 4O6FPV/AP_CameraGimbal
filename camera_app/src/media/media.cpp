@@ -534,6 +534,7 @@ int APC_Media::set_recording(bool active)
         if (previous && !active && _photo_prepare && _photo_prepare(_photo_opaque) < 0)
             ca_log("gimbal stop before recording stop failed: %s", strerror(errno));
 #endif
+        if (active && !previous) _backend->recording_settings(&_config.settings);
         return _backend->set_recording(active);
     }();
     int saved_errno=errno;

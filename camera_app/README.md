@@ -705,6 +705,7 @@ through the web UI/INI. The additional proxy parameters are listed in
 | `THERMAL_GAIN` | `thermal.gain` | 0 low gain (hotter scenes, less sensitive), 1 high gain (default); MT11 |
 | `REC_AUTOSTART` | `recording.autorecord` | 0 disabled, 1 enabled at startup, 2 while armed |
 | `REC_RESOLUTION` | `recording.resolution` | 0 720p, 1 1080p, 2 2160p, 3 1440p; target availability below |
+| `REC_CAMERA` | `recording.camera` | Z2-Mini: 0 the RGB camera (default), 1 the thermal camera (640x480), 2 both, in two files (the thermal one ends `_I`); applies from the next recording |
 | `VIDEO_MAIN_RES` | `stream.main.resolution` | 0 720p, 1 1080p, 2 2160p, 3 1440p; target availability below |
 | `REC_CODEC` | `recording.codec` | MT11 visible and thermal-preview recordings, 0 H.264, 1 H.265 (default) |
 | `VIDEO_MAIN_CODEC` | `stream.main.codec` | 0 H.264, 1 H.265 |

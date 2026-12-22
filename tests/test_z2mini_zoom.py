@@ -8,7 +8,7 @@ ground station's MAV_CMD_SET_CAMERA_ZOOM (range, step or continuous), reaches
 the helper as one request at a time and shows once the helper has applied it.
 A helper that cannot zoom turns zoom off; one that ends while zoomed leaves it
 off. The Photos and Live pages show the record button red while recording,
-with the recording's time, whoever started it."""
+with the recording's time, whoever started it; Live also takes photos."""
 import base64
 import html
 import http.client
@@ -95,6 +95,11 @@ window.fetch = async (url, options = {}) => {
   if (url === '/live/attitude.json')
     return {ok: true, json: async () => ({roll_deg: null, pitch_deg: null, yaw_deg: null, roll_rate_dps: null,
                                           pitch_rate_dps: null, yaw_rate_dps: null, zoom: fixture.zoom})};
+  if (url === '/photo/capture') {
+    fixture.posts.push(url + ' ' + options.body.get('csrf'));
+    if (fixture.photoFails) return {ok: false, status: 503, text: async () => 'No microSD card'};
+    return {ok: true, text: async () => 'Photo captured and saved to the microSD card'};
+  }
   if (url === '/record/start' || url === '/record/stop') {
     fixture.posts.push(url + ' ' + options.body.get('csrf'));
     fixture.recording = url === '/record/start';
@@ -122,6 +127,19 @@ assert(fixture.posts.join() === '/record/stop test', 'posts ' + fixture.posts.jo
 assert(state.textContent === '', 'state ' + state.textContent);
 button.click();
 await wait(() => !badge.hidden && /^REC 00:0/.test(badge.textContent));
+// The photo button beside it: the photo is taken and the page says so; a
+// failure says why, in red.
+const photo = document.querySelector('form[data-photo] .photo-button');
+const photoState = document.querySelector('form[data-photo] .photo-state');
+fixture.posts.length = 0;
+photo.click();
+await wait(() => /^Photo captured and saved/.test(photoState.textContent) && !photo.disabled);
+assert(fixture.posts.join() === '/photo/capture test', 'photo posts ' + fixture.posts.join());
+assert(!photoState.classList.contains('failed'), 'photo state failed');
+fixture.photoFails = true;
+photo.click();
+await wait(() => photoState.textContent === 'Photo failed: No microSD card' && photoState.classList.contains('failed'));
+assert(!badge.hidden, 'the recording goes on');
 assert(window.errors.length === 0, 'script errors: ' + window.errors.join('; '));
 """
 

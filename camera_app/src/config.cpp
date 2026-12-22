@@ -88,6 +88,7 @@ void ca_config_defaults(struct ca_config *config)
     config->recording_resolution = (enum ca_video_resolution)APCAM_DEFAULT_RECORDING_RESOLUTION;
     config->main_codec = APCAM_TARGET == APCAM_TARGET_MT11 ? CA_VIDEO_H265 : CA_VIDEO_H264;
     config->recording_codec = config->main_codec;
+    config->recording_camera = CA_RECORD_RGB;
     config->sub_codec = CA_VIDEO_H264;
     config->video_telemetry_format = CA_DEFAULT_VIDEO_TELEMETRY;
     config->brightness = 50;

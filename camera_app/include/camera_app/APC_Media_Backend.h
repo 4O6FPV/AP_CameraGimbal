@@ -19,6 +19,9 @@ public:
     static std::unique_ptr<APC_Media_Backend> create(const ca_media_config &config);
     virtual bool ready() const = 0;
     virtual void periodic(uint64_t) {} // main-thread maintenance only
+    // The settings a recording started now uses, given just before set_recording(true): settings that
+    // change no stream (such as which camera to record) reach a running backend this way.
+    virtual void recording_settings(const struct ca_config *) {}
     virtual int set_recording(bool active) = 0;
     virtual bool recording() const = 0;
     // Whether recording files are open: true from the start until they are closed, so it can outlast recording() while a

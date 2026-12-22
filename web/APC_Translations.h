@@ -278,6 +278,11 @@ enum string_id {
     S_H_RAW_RECORD_FPS,
     S_P_AUTORECORD,
     S_H_AUTORECORD_APP,
+    S_P_RECORDING_CAMERA,
+    S_H_RECORDING_CAMERA,
+    S_OPT_RECORD_RGB,
+    S_OPT_RECORD_THERMAL,
+    S_OPT_RECORD_BOTH,
     S_P_RECORDING_CODEC,
     S_H_RECORDING_CODEC,
     S_P_RECORDING_RESOLUTION,
@@ -523,6 +528,8 @@ enum string_id {
     S_RECORD_SAVING,
     S_RECORD_UNKNOWN,
     S_RECORD_FAILED,
+    S_PHOTO_TAKING,
+    S_PHOTO_FAILED,
     S_SENSORS_BROWSE_REC,
     S_SENSORS_SCOPE_NOTE,
     S_SENSORS_VIDEO_ONLY,
@@ -920,7 +927,8 @@ static constexpr Translations translations = [] {
     result[S_P_TIMEZONE] = {"Timezone", "时区", "タイムゾーン"};
     result[S_H_TIMEZONE] = {"Built-in IANA timezone name. GMT (UTC+0) is the default; daylight saving is automatic.", "内置 IANA 时区名称。默认为 GMT（UTC+0），自动应用夏令时。", "内蔵 IANA タイムゾーン名。デフォルトは GMT（UTC+0）で、夏時間は自動適用されます。"};
     result[S_P_PHOTO_SCOPE] = {"Photo capture scope", "拍照范围", "静止画の撮影範囲"};
-#if APCAM_TARGET == APCAM_TARGET_C13
+/* Cameras whose photos are JPEGs only: no radiometric plane. */
+#if APCAM_TARGET == APCAM_TARGET_C13 || APCAM_TARGET == APCAM_TARGET_Z2_MINI
     result[S_H_PHOTO_SCOPE] = {"Thermal saves a thermal-display JPEG. All also saves an RGB JPEG.", "“仅热成像”保存一张热成像显示图像（JPEG）。“全部镜头”还会保存一张 RGB 图像（JPEG）。", "「サーマルのみ」はサーマル表示画像を JPEG で保存します。「すべてのレンズ」は RGB 画像も JPEG で保存します。"};
 #else
     result[S_H_PHOTO_SCOPE] = {"Thermal saves the radiometric plane only. All saves both visible lenses, the thermal display and the radiometric plane.", "“仅热成像”只保存辐射测温数据；“全部镜头”保存两个可见光镜头的图像、热成像显示图像和辐射测温数据。", "「サーマルのみ」は放射温度データのみを保存します。「すべてのレンズ」は 2 つの可視光レンズの画像、サーマル表示画像、放射温度データをすべて保存します。"};
@@ -1109,6 +1117,11 @@ static constexpr Translations translations = [] {
     result[S_P_RAW_RECORD_FPS] = {"Raw thermal recording rate (fps)", "原始热成像录像帧率 (fps)", "生サーマル録画レート (fps)"};
     result[S_H_RAW_RECORD_FPS] = {"0 disables; 1–25 fps, default 5. Saves lossless Matroska beside video files and follows the same recording controls and automatic recording policy. Applies immediately.", "0 关闭；1–25 fps，默认 5。与视频文件一起保存无损 Matroska，遵循相同的录像控制和自动录像设置。立即生效。", "0で無効、1～25 fps、初期値5。動画と同じ場所に可逆圧縮Matroskaを保存し、同じ録画操作と自動録画設定に従います。即時反映。"};
     result[S_P_AUTORECORD] = {"Automatic recording", "自动录像", "自動録画"};
+    result[S_P_RECORDING_CAMERA] = {"Recording camera", "录像相机", "録画するカメラ"};
+    result[S_H_RECORDING_CAMERA] = {"RGB records the 4K camera at the recording resolution. Thermal records the thermal camera at 640x480. Both records the two at once, in two files: the thermal one ends _I. A change applies from the next recording.", "RGB 以录像分辨率录制 4K 相机。热成像以 640x480 录制热成像相机。两者同时录制两台相机，生成两个文件，热成像文件以 _I 结尾。更改从下一次录像开始生效。", "RGB は 4K カメラを録画解像度で録画します。サーマルはサーマルカメラを 640x480 で録画します。両方は 2 台を同時に 2 つのファイルへ録画し、サーマルのファイル名は _I で終わります。変更は次の録画から有効です。"};
+    result[S_OPT_RECORD_RGB] = {"RGB camera", "RGB 相机", "RGB カメラ"};
+    result[S_OPT_RECORD_THERMAL] = {"Thermal camera", "热成像相机", "サーマルカメラ"};
+    result[S_OPT_RECORD_BOTH] = {"Both cameras", "两台相机", "両方のカメラ"};
     result[S_H_AUTORECORD_APP] = {"Enabled starts recording immediately and at startup. While Armed follows the current armed state and stops on disarm, using MAVLink HEARTBEAT from the selected system's autopilot (component 1).", "启用会在应用启动后开始录像。解锁时模式根据所选系统飞控（组件 1）的 MAVLink 心跳，在解锁时开始录像、上锁时停止。", "有効では起動時に録画を開始します。アーム中では選択したシステムのオートパイロット（コンポーネント 1）の MAVLink HEARTBEAT に従い、アームで開始、ディスアームで停止します。"};
     result[S_P_RECORDING_CODEC] = {"Recording codec", "录像编码格式", "録画コーデック"};
     result[S_H_RECORDING_CODEC] = {"Codec for visible and thermal-preview recordings.", "可见光和热成像预览录像的编码格式。", "可視光およびサーマルプレビュー録画のコーデック。"};
@@ -1362,6 +1375,8 @@ static constexpr Translations translations = [] {
     result[S_RECORD_SAVING] = {"Saving the recording…", "正在保存录像…", "録画を保存しています…"};
     result[S_RECORD_UNKNOWN] = {"Recording state unavailable", "无法获取录像状态", "録画状態を取得できません"};
     result[S_RECORD_FAILED] = {"Recording control failed: ", "录像控制失败：", "録画の操作に失敗しました: "};
+    result[S_PHOTO_TAKING] = {"Taking photo…", "正在拍照…", "撮影しています…"};
+    result[S_PHOTO_FAILED] = {"Photo failed: ", "拍照失败：", "撮影に失敗しました: "};
     result[S_STATUS_UPGRADE_VERIFY_C11] = {" The launcher verifies the application bundle and restarts the web service.", " 启动器会校验应用程序包并重新启动网页服务。", " ランチャーがアプリケーションバンドルを検証し、Web サービスを再起動します。"};
     result[S_SENSORS_BROWSE_REC] = {"Browse recordings", "浏览录像", "録画を閲覧"};
     result[S_SENSORS_SCOPE_NOTE] = {"The ArduPilot camera app's <strong>Photo capture scope</strong> parameter controls which lenses are saved. New packages default to All lenses.", "ArduPilot 相机应用的<strong>拍照范围</strong>参数决定保存哪些镜头的图像。新版升级包默认为“全部镜头”。", "ArduPilot カメラアプリの<strong>静止画の撮影範囲</strong>パラメータで、どのレンズの画像を保存するかが決まります。新しいパッケージの既定値は「すべてのレンズ」です。"};
