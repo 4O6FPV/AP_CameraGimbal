@@ -183,6 +183,13 @@ static const char *ready_path(void)
     return path != NULL ? path : DEFAULT_READY_PATH;
 }
 
+/* A gimbal command from MAVLink ends the browser's manual control
+ * (APCAM_MAVLINK_ENDS_MANUAL). */
+static void end_web_manual(void *context, const char *reason)
+{
+    ca_manual_control_end(static_cast<struct ca_manual_control *>(context), reason);
+}
+
 static void handle_signal(int signal_number)
 {
     (void)signal_number;
@@ -611,6 +618,8 @@ int APC_CameraApp::run(int argc, char **argv)
     snprintf(gimbal_note, sizeof(gimbal_note), "%s.gimbal", ready_path());
     struct ca_mavlink_server_config mavlink_config = {
         .manual_control = &_manual.active,
+        .end_manual_control = end_web_manual,
+        .manual_context = &_manual,
         .tcp_port = mavlink_tcp_port,
         .udp_port = mavlink_udp_port,
         .uart_device = mavlink_uart,

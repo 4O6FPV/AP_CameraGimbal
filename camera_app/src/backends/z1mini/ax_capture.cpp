@@ -30,6 +30,8 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <math.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -388,7 +390,8 @@ static union {
  * picture's brightness five times a second, and the AE and AWB status, the
  * module switches and RLTM's curve once a second, for a minute; and at
  * ISP_EARLY_MS and ISP_LATE_MS the parameters of the stages after AE, with
- * what changed between. The writes: the stage test (isp_stage_steps). */
+ * what changed between. Read only; the tone mapper's hold and restarts
+ * (tone_poll) are noted in it too. */
 #ifndef ISP_TRACE_PATH
 #define ISP_TRACE_PATH "/tmp/z2mini-isp.log"
 #endif
@@ -396,12 +399,6 @@ static union {
  * doc's save command takes it). */
 #ifndef ISP_TRACE_BEFORE_PATH
 #define ISP_TRACE_BEFORE_PATH "/tmp/z2mini-isp-before.log"
-#endif
-/* There while a helper runs the stage test: a helper that finds it, left by
- * one that stopped during the test, leaves the stages alone, so a write that
- * stops the helper cannot stop each one after it. */
-#ifndef ISP_STAGE_MARK_PATH
-#define ISP_STAGE_MARK_PATH "/tmp/z2mini-isp-stage-test"
 #endif
 #define ISP_EARLY_MS 2000U
 #define ISP_LATE_MS 45000U
@@ -438,163 +435,6 @@ static unsigned isp_snapshots;
 static pthread_mutex_t luma_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { uint64_t ms; double mean; unsigned p10, p90; } luma_latest;
 
-/* Which stage keeps the start milky: RLTM (tone mapping) or Dehaze. The
- * module switches cannot show it: this library accepts a write to them and
- * keeps them as they were (RLTM's bit stayed on through the last test). Each
- * stage is switched instead through its own parameter block, whose first byte
- * is its enable (public headers; it reads 1 on the camera): the block is read,
- * that byte alone is changed, and the block is written back. Both are off
- * from the start, before AE's first step, so the first seconds show the
- * picture without them; Dehaze comes back at 4 s and RLTM at 8 s, long after
- * AE has settled; RLTM's block is written back unchanged at 14 s, and RLTM is
- * off for 0.4 s at 20 s, to see whether either resets it; at 50 s RLTM and at
- * 53 s Dehaze are off for a second, to compare their effect on the settled
- * picture. A stage whose enable does not read 1 at the start is left alone.
- * Turning a stage back on is retried each second until accepted, whether or
- * not the trace can be written, and after the minute. While a helper runs the
- * test, ISP_STAGE_MARK_PATH is there: a later helper of the same boot that
- * finds it (the one before stopped during the test) leaves the stages alone. */
-enum { STAGE_RLTM, STAGE_DEHAZE, STAGE_COUNT };
-enum stage_action { STAGE_OFF, STAGE_ON, STAGE_SAME };
-static const struct { const char *name, *get, *set; } isp_stages[STAGE_COUNT] = {
-    {"RLTM", "AX_ISP_IQ_GetRltmParam", "AX_ISP_IQ_SetRltmParam"},
-    {"Dehaze", "AX_ISP_IQ_GetDehazeParam", "AX_ISP_IQ_SetDehazeParam"},
-};
-static const struct { uint32_t at_ms; uint8_t stage, action; } isp_steps[] = {
-    {0, STAGE_RLTM, STAGE_OFF},       {0, STAGE_DEHAZE, STAGE_OFF},      {4000, STAGE_DEHAZE, STAGE_ON},
-    {8000, STAGE_RLTM, STAGE_ON},     {14000, STAGE_RLTM, STAGE_SAME},   {20000, STAGE_RLTM, STAGE_OFF},
-    {20400, STAGE_RLTM, STAGE_ON},    {50000, STAGE_RLTM, STAGE_OFF},    {51000, STAGE_RLTM, STAGE_ON},
-    {53000, STAGE_DEHAZE, STAGE_OFF}, {54000, STAGE_DEHAZE, STAGE_ON},
-};
-#define ISP_STEPS (sizeof(isp_steps) / sizeof(isp_steps[0]))
-#define STAGE_RETRY_MS 1000U
-#define STAGE_LATE_MS 2000U
-/* A stage's enable at the start was not 1: not tested. */
-#define STAGE_LEFT_ALONE 1
-static unsigned isp_steps_done;
-/* skipped: the mark was there at the start; marked: this helper made it and
- * has not yet finished the test. */
-static bool stage_skipped, stage_marked;
-/* tested: its enable read 1 at the start; off: switched off and not yet back
- * on; retry_ms: when a refused "back on" is tried again (0: none due). */
-static struct { bool tested, off; uint64_t retry_ms; } stage_state[STAGE_COUNT];
-static const char *const stage_action_names[] = {"off", "back on", "written back unchanged"};
-typedef AX_S32 (*isp_module_fn)(AX_U8, AX_MODULE_CTRL_T *);
-
-/* Read a stage's block, change its enable as asked (nothing for STAGE_SAME),
- * write it back: 0 or the library's error, STAGE_LEFT_ALONE if first and the
- * enable does not read 1. *was_on: first, and the enable read 1 before the
- * write. *enable: the enable read back afterwards, -1 if unread. */
-static int stage_write(unsigned stage, enum stage_action action, bool first, bool *was_on, int *enable)
-{
-    const auto get = reinterpret_cast<isp_query_fn>(dlsym(RTLD_DEFAULT, isp_stages[stage].get));
-    const auto set = reinterpret_cast<isp_query_fn>(dlsym(RTLD_DEFAULT, isp_stages[stage].set));
-    *was_on = false;
-    *enable = -1;
-    if (!get || !set) return -ENOTSUP;
-    memset(isp_second, 0, sizeof(isp_second));
-    int result = get(0, isp_second);
-    if (result) return result;
-    if (first) {
-        if (isp_second[0] != 1) {
-            *enable = isp_second[0];
-            return STAGE_LEFT_ALONE;
-        }
-        *was_on = true;
-    }
-    if (action != STAGE_SAME) isp_second[0] = action == STAGE_ON ? 1 : 0;
-    result = set(0, isp_second);
-    memset(isp_second, 0, sizeof(isp_second));
-    if (!get(0, isp_second)) *enable = isp_second[0];
-    return result;
-}
-/* One write, its outcome kept and logged (no trace file: not logged). */
-static void stage_do(FILE *f, unsigned stage, enum stage_action action, bool first, uint64_t now, double seconds)
-{
-    auto &st = stage_state[stage];
-    bool was_on;
-    int enable;
-    const int result = stage_write(stage, action, first, &was_on, &enable);
-    if (first) st.tested = was_on;
-    if (action == STAGE_OFF && !result) st.off = true;
-    if (action == STAGE_ON) {
-        st.off = result != 0;
-        st.retry_ms = st.off ? now + STAGE_RETRY_MS : 0;
-    }
-    if (!f) return;
-    const char *name = isp_stages[stage].name;
-    if (result == STAGE_LEFT_ALONE) {
-        fprintf(f, "%6.2fs %s left alone: its enable reads %d\n", seconds, name, enable);
-        return;
-    }
-    if (result == -ENOTSUP) {
-        fprintf(f, "%6.2fs %s left alone: %s or %s missing\n", seconds, name, isp_stages[stage].get,
-                isp_stages[stage].set);
-        return;
-    }
-    if (first && !was_on) {
-        fprintf(f, "%6.2fs %s left alone: its block is unread (%08x)\n", seconds, name, (unsigned)result);
-        return;
-    }
-    /* The module switches after the write, to learn this library's bits. */
-    const isp_module_fn get = reinterpret_cast<isp_module_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_GetModuleControl"));
-    AX_MODULE_CTRL_T modules;
-    memset(&modules, 0, sizeof(modules));
-    char switches[40] = "";
-    if (get && !get(0, &modules))
-        snprintf(switches, sizeof(switches), ", modules %016llx", (unsigned long long)modules.u64Key);
-    fprintf(f, "%6.2fs %s %s%s (%08x): enable reads %d%s\n", seconds, name, stage_action_names[action],
-            action == STAGE_ON && result ? " refused, retrying" : "", (unsigned)result, enable, switches);
-}
-/* At the start: the mark, or the test is skipped. */
-static void isp_stage_start(FILE *f)
-{
-    stage_skipped = access(ISP_STAGE_MARK_PATH, F_OK) == 0;
-    if (stage_skipped) {
-        if (f)
-            fprintf(f, "Stage test skipped: a capture helper stopped during it since power-up (%s); its trace is %s\n",
-                    ISP_STAGE_MARK_PATH, ISP_TRACE_BEFORE_PATH);
-        return;
-    }
-    const int fd = open(ISP_STAGE_MARK_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    stage_marked = fd >= 0;
-    if (fd >= 0) close(fd);
-}
-/* The steps due by now, then any refused "back on" that is due again; the
- * mark goes once all steps are done and both stages are on. */
-static void isp_stage_steps(FILE *f, uint64_t now, uint64_t elapsed)
-{
-    if (stage_skipped) return;
-    while (isp_steps_done < ISP_STEPS && elapsed >= isp_steps[isp_steps_done].at_ms) {
-        const auto &step = isp_steps[isp_steps_done++];
-        const bool first = step.at_ms == 0;
-        const auto &st = stage_state[step.stage];
-        if (!first && !st.tested) continue;
-        /* Back on only after an accepted off; off again only once back on. */
-        if (step.action == STAGE_ON && !st.off) continue;
-        if (step.action != STAGE_ON && st.off) continue;
-        /* Off, or written back, only near its time: steps that a late call
-         * finds long past would only flash the picture. Back on always. */
-        if (step.action != STAGE_ON && elapsed > step.at_ms + STAGE_LATE_MS) {
-            if (f)
-                fprintf(f, "%6.2fs %s %s, due at %.1fs, skipped: late\n", elapsed / 1000.0,
-                        isp_stages[step.stage].name, stage_action_names[step.action], step.at_ms / 1000.0);
-            continue;
-        }
-        stage_do(f, step.stage, (enum stage_action)step.action, first, now, elapsed / 1000.0);
-    }
-    bool off = false;
-    for (unsigned s = 0; s < STAGE_COUNT; s++) {
-        if (stage_state[s].off && stage_state[s].retry_ms && now >= stage_state[s].retry_ms)
-            stage_do(f, s, STAGE_ON, false, now, elapsed / 1000.0);
-        off |= stage_state[s].off;
-    }
-    if (stage_marked && isp_steps_done == ISP_STEPS && !off) {
-        stage_marked = false;
-        unlink(ISP_STAGE_MARK_PATH);
-        if (f) fprintf(f, "%6.2fs stage test done, both stages on\n", elapsed / 1000.0);
-    }
-}
 /* RLTM's first bytes (switches), the U16 that falls as the picture darkens,
  * and points along its curve. */
 static void isp_rltm_sample(FILE *f)
@@ -717,6 +557,19 @@ static void isp_status(FILE *f, const char *name, const char *label, size_t byte
         fprintf(f, " %08x", (unsigned)word);
     }
 }
+typedef AX_S32 (*isp_module_fn)(AX_U8, AX_MODULE_CTRL_T *);
+/* A line from the tone mapper's hold (tone_note), on the trace's clock,
+ * while the trace runs. */
+static void isp_trace_note(const char *line)
+{
+    if (!isp_start_ms) return;
+    const uint64_t elapsed = mono_ms() - isp_start_ms;
+    if (elapsed > ISP_TRACE_MS) return;
+    FILE *f = fopen(ISP_TRACE_PATH, "a");
+    if (!f) return;
+    fprintf(f, "%6.2fs %s\n", elapsed / 1000.0, line);
+    fclose(f);
+}
 /* The newest brightness sample not yet shown, on the trace's clock. */
 static void isp_luma_line(FILE *f)
 {
@@ -737,12 +590,8 @@ static void isp_trace(void)
         isp_start_ms = isp_next_ms = now;
         (void)rename(ISP_TRACE_PATH, ISP_TRACE_BEFORE_PATH);
         f = fopen(ISP_TRACE_PATH, "w");
-        if (f) fprintf(f, "Z2-Mini ISP start-up trace; times from the capture helper's start\n");
-        /* The stage test starts first, before AE's first step, whether or
-         * not the trace can be written. */
-        isp_stage_start(f);
-        isp_stage_steps(f, now, 0);
         if (!f) return;
+        fprintf(f, "Z2-Mini ISP start-up trace; times from the capture helper's start\n");
         int result;
         const size_t version = isp_read("AX_ISP_GetVersion", &result);
         fprintf(f, "AX_ISP_GetVersion text:");
@@ -761,10 +610,8 @@ static void isp_trace(void)
         fclose(f);
     }
     const uint64_t elapsed = now - isp_start_ms;
-    /* The trace for a minute; the stage test's steps and retries without a
-     * trace file too, and after the minute. */
-    f = elapsed <= ISP_TRACE_MS ? fopen(ISP_TRACE_PATH, "a") : NULL;
-    isp_stage_steps(f, now, elapsed);
+    if (elapsed > ISP_TRACE_MS) return;
+    f = fopen(ISP_TRACE_PATH, "a");
     if (!f) return;
     const bool snapshot = (isp_snapshots == 0 && elapsed >= ISP_EARLY_MS) ||
                           (isp_snapshots == 1 && elapsed >= ISP_LATE_MS);
@@ -783,6 +630,190 @@ static void isp_trace(void)
     }
     isp_luma_line(f);
     fclose(f);
+}
+#endif
+
+#if APCAM_TONE_SETTLE
+/* The tone mapper (RLTM) follows the picture slowly, over 5-10 s, and starts
+ * again from the picture in front of it whenever it is switched on or its
+ * settings are written. Running from the sensor's start, it learns the first
+ * frames, nearly black before AE's first step, and keeps the shadows of the
+ * next 40-50 s lifted: the milky, grainy start. Held off until AE has
+ * settled, it starts from the settled picture and the start is clear (Dec
+ * 2026, with dehaze held off too: dehaze moved the picture by under one level
+ * either way, and is held with RLTM as tested). After the exposure changes
+ * 1.5x or more, once AE has settled again, RLTM's settings are written back
+ * unchanged, so it starts from the new picture instead of drifting to it.
+ * Each stage is switched through its own parameter block, whose first byte is
+ * its enable (public headers; it reads 1 on the camera): this library accepts
+ * writes to the module switches and ignores them. A stage whose enable does
+ * not read 1 is left alone. While a helper holds the stages off,
+ * TONE_MARK_PATH is there: a later helper of the same boot that finds it (the
+ * one before stopped during the hold) leaves them alone. */
+#ifndef TONE_MARK_PATH
+#define TONE_MARK_PATH "/tmp/z2mini-tone-hold"
+#endif
+#define TONE_SETTLE_MIN_MS 600U
+#define TONE_SETTLE_MAX_MS 3000U
+#define TONE_RETRY_MS 1000U
+/* Exposure within 6% of the poll before (200 ms earlier) is steady. */
+#define TONE_STEADY 0.06
+#define TONE_RESTART_RATIO 1.5
+#define TONE_RESTART_GAP_MS 2000U
+/* Room for any of these blocks: the library is given no size, and RLTM's is
+ * 72,372 bytes on the camera, larger than in the public headers. */
+#define TONE_BLOCK_BYTES (1024U * 1024U)
+/* A stage's enable does not read 1: left alone. */
+#define TONE_NOT_ON 1
+enum { TONE_RLTM, TONE_DEHAZE, TONE_STAGES };
+static const struct { const char *name, *get, *set; } tone_stages[TONE_STAGES] = {
+    {"tone mapping", "AX_ISP_IQ_GetRltmParam", "AX_ISP_IQ_SetRltmParam"},
+    {"dehaze", "AX_ISP_IQ_GetDehazeParam", "AX_ISP_IQ_SetDehazeParam"},
+};
+enum tone_write_kind { TONE_OFF, TONE_ON, TONE_SAME };
+typedef AX_S32 (*tone_block_fn)(AX_U8, void *);
+/* on: the stage's enable read 1 at the start; held: switched off, not yet
+ * back on. previous: the last poll's exposure; reference: the exposure RLTM
+ * last started from; steady: polls in a row within TONE_STEADY. */
+static struct {
+    uint8_t *block;
+    uint64_t start_ms, retry_ms, restart_ms;
+    double previous, reference;
+    unsigned steady;
+    bool started, skipped, marked, holding, restart_refused, on[TONE_STAGES], held[TONE_STAGES];
+} tone;
+
+/* To the log (camera-app.log), and the trace while it runs. */
+static void tone_note(const char *format, ...)
+{
+    char line[200];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    printf("tone: %.1fs %s\n", (mono_ms() - tone.start_ms) / 1000.0, line);
+    fflush(stdout);
+#if APCAM_ISP_STARTUP_TRACE
+    isp_trace_note(line);
+#endif
+}
+/* Read a stage's block, set its enable (TONE_SAME: nothing), write it back:
+ * 0 or the library's error; TONE_NOT_ON, unwritten, if only_on and the
+ * enable does not read 1. *was: the enable read first, -1 if unread. */
+static int tone_write(unsigned stage, enum tone_write_kind kind, bool only_on, int *was)
+{
+    const auto get = reinterpret_cast<tone_block_fn>(dlsym(RTLD_DEFAULT, tone_stages[stage].get));
+    const auto set = reinterpret_cast<tone_block_fn>(dlsym(RTLD_DEFAULT, tone_stages[stage].set));
+    *was = -1;
+    if (!get || !set || !tone.block) return -ENOTSUP;
+    memset(tone.block, 0, TONE_BLOCK_BYTES);
+    const int result = get(0, tone.block);
+    if (result) return result;
+    *was = tone.block[0];
+    if (only_on && *was != 1) return TONE_NOT_ON;
+    if (kind != TONE_SAME) tone.block[0] = kind == TONE_ON ? 1 : 0;
+    return set(0, tone.block);
+}
+static void tone_unmark(void)
+{
+    if (!tone.marked) return;
+    tone.marked = false;
+    unlink(TONE_MARK_PATH);
+}
+/* The first poll, before AE's first step: both stages off. */
+static void tone_start(uint64_t now)
+{
+    tone.started = true;
+    tone.start_ms = now;
+    if (access(TONE_MARK_PATH, F_OK) == 0) {
+        tone.skipped = true;
+        tone_note("tone mapping and dehaze left alone: a capture helper stopped while holding them off");
+        return;
+    }
+    tone.block = static_cast<uint8_t *>(malloc(TONE_BLOCK_BYTES));
+    if (!tone.block) {
+        tone.skipped = true;
+        tone_note("tone mapping and dehaze left alone: no memory");
+        return;
+    }
+    const int fd = open(TONE_MARK_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    tone.marked = fd >= 0;
+    if (fd >= 0) close(fd);
+    for (unsigned s = 0; s < TONE_STAGES; s++) {
+        int was;
+        const int result = tone_write(s, TONE_OFF, true, &was);
+        tone.on[s] = was == 1;
+        tone.held[s] = tone.on[s] && !result;
+        tone.holding |= tone.held[s];
+        if (!tone.on[s]) tone_note("%s left alone: its enable reads %d (%08x)", tone_stages[s].name, was, (unsigned)result);
+        else if (result) tone_note("%s not held off (%08x)", tone_stages[s].name, (unsigned)result);
+    }
+    if (tone.holding) tone_note("tone mapping and dehaze off until exposure settles");
+    else tone_unmark();
+}
+/* Both stages back on: retried each second until accepted. */
+static void tone_release(uint64_t now, double exposure, bool settled)
+{
+    bool held = false;
+    for (unsigned s = 0; s < TONE_STAGES; s++) {
+        if (!tone.held[s]) continue;
+        int was;
+        const int result = tone_write(s, TONE_ON, false, &was);
+        if (!result) {
+            tone.held[s] = false;
+            continue;
+        }
+        held = true;
+        tone_note("%s back on refused (%08x), retrying", tone_stages[s].name, (unsigned)result);
+    }
+    if (held) {
+        tone.retry_ms = now + TONE_RETRY_MS;
+        return;
+    }
+    tone.holding = false;
+    tone.reference = exposure;
+    tone.restart_ms = now;
+    tone_unmark();
+    if (settled) tone_note("tone mapping and dehaze on: exposure settled");
+    else tone_note("tone mapping and dehaze on: exposure still changing");
+}
+/* Each AE poll, five times a second, with the exposure it read (shutter in us
+ * times total gain; 0 unread). */
+static void tone_poll(double exposure)
+{
+    const uint64_t now = mono_ms();
+    if (!tone.started) tone_start(now);
+    if (tone.skipped) return;
+    if (exposure > 0 && tone.previous > 0 && fabs(exposure / tone.previous - 1.0) <= TONE_STEADY)
+        tone.steady++;
+    else
+        tone.steady = 0;
+    tone.previous = exposure;
+    if (tone.holding) {
+        const uint64_t elapsed = now - tone.start_ms;
+        const bool settled = elapsed >= TONE_SETTLE_MIN_MS && tone.steady >= 2;
+        if ((settled || elapsed >= TONE_SETTLE_MAX_MS) && now >= tone.retry_ms) tone_release(now, exposure, settled);
+        return;
+    }
+    if (!tone.on[TONE_RLTM] || exposure <= 0 || tone.steady < 3) return;
+    if (tone.reference <= 0) {
+        tone.reference = exposure;
+        return;
+    }
+    const double ratio = exposure > tone.reference ? exposure / tone.reference : tone.reference / exposure;
+    if (ratio < TONE_RESTART_RATIO || now - tone.restart_ms < TONE_RESTART_GAP_MS) return;
+    int was;
+    const int result = tone_write(TONE_RLTM, TONE_SAME, false, &was);
+    tone.restart_ms = now;
+    if (!result) {
+        tone_note("tone mapping restarted: exposure %s %.1fx and settled", exposure > tone.reference ? "rose" : "fell",
+                  ratio);
+        tone.reference = exposure;
+        tone.restart_refused = false;
+    } else if (!tone.restart_refused) {
+        tone.restart_refused = true;
+        tone_note("tone mapping restart refused (%08x)", (unsigned)result);
+    }
 }
 #endif
 
@@ -813,6 +844,9 @@ static void *exposure_poll(void *opaque)
             s.valid=CA_AE_SHUTTER|CA_AE_AGAIN|CA_AE_DGAIN|CA_AE_IGAIN|
                     CA_AE_LUMA|CA_AE_TARGET|CA_AE_ERROR;
         }
+#if APCAM_TONE_SETTLE
+        tone_poll(s.result ? 0.0 : (double)status.tAlgStatus.nExpVal / 1024.0);
+#endif
         AX_ISP_IQ_AE_PARAM_T &p=ae_param_block.param;
         memset(&p,0,sizeof(p));
         int r=param ? param(0,&p) : -ENOTSUP;

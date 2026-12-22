@@ -31,10 +31,17 @@
 #define APCAM_SOC_STOP_MC 80000
 #define APCAM_SOC_START_MAX_MC 75000
 #define APCAM_SOC_RESUME_MC 65000
-/* The picture starts washed out and takes half a minute to settle, while
- * exposure settles within a second: the capture helper records the first
- * minute of the ISP stages after AE, read only, in /tmp/z2mini-isp.log. */
+/* The capture helper records the first minute of the picture and of the ISP
+ * stages after AE in /tmp/z2mini-isp.log. */
 #define APCAM_ISP_STARTUP_TRACE 1
+/* The tone mapper adapts over 5-10 s: started with the sensor, it learns the
+ * nearly black first frames and the picture starts milky for 40-50 s. It is
+ * held off until exposure settles, and restarted after large changes. */
+#define APCAM_TONE_SETTLE 1
+/* The flight controller's gimbal commands end manual control in the browser,
+ * once they move the gimbal; it holds while the flight controller only holds
+ * its target. */
+#define APCAM_MAVLINK_ENDS_MANUAL 1
 /* Digital zoom to 8x on the live 1080p stream: the middle of the 4K picture,
  * scaled by the IVPS engine. Up to 2x it loses no detail. 4K recordings and
  * photos keep the whole picture. */

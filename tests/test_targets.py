@@ -94,12 +94,15 @@ z2_thermal = {'num_lenses', 'stream2_lens_mask', 'thermal_frame_rate', 'thermal_
 # Video stops at XFRobot's 80 C, and the capture helper traces the ISP's first minute.
 # Recordings keep its RGB camera, its thermal camera or both. Its clock has no
 # battery: the time comes from the flight controller, a ground station or the
-# browser, and the files saved before it are re-dated.
+# browser, and the files saved before it are re-dated. Its tone mapper is held
+# until exposure settles; the flight controller's gimbal commands end manual
+# control in the browser.
 z2_added = {'have_thermal_palette', 'have_thermal_video', 'stream2_thermal', 'have_xfrobot_uart2',
             'recording_4k_frame_rate', 'recording_4k_bitrate_kbps', 'gimbal_pitch_min_inverted',
             'gimbal_pitch_max_inverted', 'mavlink_build_version', 'mavlink_quiet_repeats',
             'soc_stop_mc', 'soc_start_max_mc', 'soc_resume_mc', 'isp_startup_trace',
-            'have_recording_camera', 'have_clock_sources', 'have_dated_files'} | {
+            'have_recording_camera', 'have_clock_sources', 'have_dated_files', 'tone_settle',
+            'mavlink_ends_manual'} | {
     'lens2_' + key for key in ('fov_h', 'height', 'name', 'optical_zoom_max', 'type', 'width')}
 assert set(z1) <= set(z2) and set(z2) - set(z1) == z2_added, set(z2) ^ set(z1)
 assert {key for key in z1 if z1[key] != z2[key]} == z2_only | z2_thermal, {key for key in z1 if z1[key] != z2[key]}
@@ -122,6 +125,9 @@ assert z2['have_recording_camera'] == 1 and all(not target.get('have_recording_c
                                                 for name, target in TARGETS.items() if name != 'z2mini')
 assert (z2['have_clock_sources'], z2['have_dated_files']) == (1, 1) and all(
     not target.get('have_clock_sources') and not target.get('have_dated_files')
+    for name, target in TARGETS.items() if name != 'z2mini')
+assert (z2['tone_settle'], z2['mavlink_ends_manual']) == (1, 1) and all(
+    not target.get('tone_settle') and not target.get('mavlink_ends_manual')
     for name, target in TARGETS.items() if name != 'z2mini')
 print('PASS target compiler exports, profile defaults, orthogonal mappings and known calibration vectors')
 

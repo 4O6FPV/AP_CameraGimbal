@@ -165,6 +165,31 @@ int main(void)
     p.action = APCAM_MANUAL_ACQUIRE;
     p = exchange(&c, fd, p);
     assert(p.result == 0 && c.active);
+    // Another controller (a MAVLink gimbal command) ends the browser's
+    // control, the gimbal stopped: that browser is told so, any other lease
+    // is not, and a new lease works.
+    struct apcam_manual_packet moving = p;
+    moving.action = APCAM_MANUAL_RIGHT; moving.value = 30; moving.sequence = 0;
+    assert(exchange(&c, fd, moving).result == 0 && yaw_rate > .5f);
+    ca_manual_control_end(&c, "the flight controller moved the gimbal");
+    assert(!c.active && c.ended && yaw_rate == 0 && !c.stop_ms);
+    ca_manual_control_end(&c, "again");
+    assert(!c.active && c.ended);
+    p.action = APCAM_MANUAL_RENEW;
+    assert(exchange(&c, fd, p).result == -EOWNERDEAD);
+    p.action = APCAM_MANUAL_RELEASE;
+    assert(exchange(&c, fd, p).result == -EOWNERDEAD && !c.active);
+    struct apcam_manual_packet stale = p;
+    stale.token[0] ^= 1; stale.action = APCAM_MANUAL_RENEW;
+    assert(exchange(&c, fd, stale).result == -EACCES);
+    struct apcam_manual_packet ended = p;
+    p.action = APCAM_MANUAL_ACQUIRE;
+    p = exchange(&c, fd, p);
+    assert(p.result == 0 && c.active && !c.ended);
+    ended.action = APCAM_MANUAL_RENEW;
+    assert(exchange(&c, fd, ended).result == -EACCES);
+    p.action = APCAM_MANUAL_RENEW;
+    assert(exchange(&c, fd, p).result == 0 && c.active);
     ca_manual_control_close(&c);
     c = (struct ca_manual_control){.fd = -1};
     assert(ca_manual_control_open(&c, NULL, NULL) == 0);
@@ -172,6 +197,6 @@ int main(void)
     assert(exchange(&c, fd, p).result == -EACCES && !c.active);
     ca_manual_control_close(&c);
     close(fd);
-    puts("Manual control: recording state, ownership, renewal, bounded motion, expiry, release and restart passed");
+    puts("Manual control: recording state, ownership, renewal, bounded motion, expiry, release, restart and another controller's takeover passed");
     return 0;
 }

@@ -11,6 +11,10 @@ struct ca_mavlink_server;
 
 struct ca_mavlink_server_config {
     const bool *manual_control;
+    /* APCAM_MAVLINK_ENDS_MANUAL: ends the browser's manual control, before a
+     * MAVLink gimbal command is carried out; NULL for none. */
+    void (*end_manual_control)(void *context, const char *reason);
+    void *manual_context;
     unsigned tcp_port;
     unsigned udp_port;
     const char *uart_device;

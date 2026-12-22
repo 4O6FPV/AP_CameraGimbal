@@ -3841,8 +3841,10 @@ static const char *clock_source_text(void)
 }
 #endif
 
+/* *taken: the request failed because another controller ended this
+ * browser's manual control (HTTP 409). */
 static bool send_live_control(const APC_HTTPRequest *request, char *error,
-                              size_t error_size, char acquired[33])
+                              size_t error_size, char acquired[33], bool *taken)
 {
     size_t n=0;
     char *action=form_value(request,"action",&n);
@@ -3851,6 +3853,7 @@ static bool send_live_control(const APC_HTTPRequest *request, char *error,
     struct apcam_manual_packet packet={.magic=APCAM_MANUAL_MAGIC};
     bool ok=false;
     acquired[0]='\0';
+    *taken=false;
     char *sequence=form_value(request,"seq",&n);
     const char *actions[]={"acquire","renew","release","left","right","up","down","center","zoom"};
     for (unsigned i=0; action && i<sizeof(actions)/sizeof(actions[0]); i++)
@@ -3890,8 +3893,10 @@ static bool send_live_control(const APC_HTTPRequest *request, char *error,
     apcam_manual_packet reply{};
     if (!send_local_command(packet, reply, error, error_size)) goto done;
     if (reply.result) {
+        *taken=reply.result==-EOWNERDEAD;
         snprintf(error,error_size,"%s",reply.result==-EBUSY ? "Manual gimbal control is in use by another live view." :
                  reply.result==-EACCES ? "Manual control expired or the camera app restarted. Enable it again." :
+                 *taken ? T(S_MANUAL_TAKEN_OVER) :
                  "Camera could not apply manual control.");
         goto done;
     }
@@ -8709,8 +8714,12 @@ static void handle_request(int fd, const char *peer)
             free(next);
         } else if (strcmp(request.path, "/live/control") == 0) {
             char acquired[33];
-            if (send_live_control(&request, error, sizeof(error), acquired)) {
+            bool taken;
+            if (send_live_control(&request, error, sizeof(error), acquired, &taken)) {
                 send_text_error(fd,200,"OK",acquired[0] ? acquired : T(S_COMMAND_SENT),NULL);
+            } else if (taken) {
+                /* The live page drops its lease and shows why. */
+                send_text_error(fd, 409, "Conflict", error, NULL);
             } else {
                 log_message("live gimbal control failed for %s: %s", peer,
                             error);

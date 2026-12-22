@@ -598,6 +598,7 @@ enum string_id {
     S_JS_CONTROL_FAILED,
     S_JS_MANUAL_ENABLED,
     S_JS_MANUAL_DISABLED,
+    S_MANUAL_TAKEN_OVER,
     S_JS_ATTITUDE_LABEL,
     S_JS_LIVE_ATTITUDE,
     S_JS_ATTITUDE_FAILED,
@@ -1457,6 +1458,9 @@ static constexpr Translations translations = [] {
     result[S_JS_CONTROL_FAILED] = {"Control failed: ", "控制失败：", "操作に失敗しました: "};
     result[S_JS_MANUAL_ENABLED] = {"Manual control enabled.", "手动控制已启用。", "手動操作を有効にしました。"};
     result[S_JS_MANUAL_DISABLED] = {"Manual control disabled.", "手动控制已禁用。", "手動操作を無効にしました。"};
+    result[S_MANUAL_TAKEN_OVER] = {"The flight controller moved the gimbal and has control now. Tick Enable manual gimbal control to take it back.",
+                                   "飞控已移动云台，现在由飞控控制。勾选“启用手动云台控制”可收回控制。",
+                                   "フライトコントローラーがジンバルを動かしたため、操作はフライトコントローラーに移りました。取り戻すには「ジンバルの手動操作を有効にする」をオンにしてください。"};
     result[S_JS_ATTITUDE_LABEL] = {"Gimbal roll %s degrees, pitch %s degrees, yaw %s degrees", "云台横滚 %s 度，俯仰 %s 度，偏航 %s 度", "ジンバルのロール %s 度、ピッチ %s 度、ヨー %s 度"};
     result[S_JS_LIVE_ATTITUDE] = {"Live attitude · 4 Hz", "实时姿态 · 4 Hz", "姿勢のリアルタイム表示 · 4 Hz"};
     result[S_JS_ATTITUDE_FAILED] = {"Attitude update failed: ", "姿态更新失败：", "姿勢の更新に失敗しました: "};

@@ -6,6 +6,15 @@ are ignored while it is enabled. MAVLink ROI changes are temporarily rejected;
 an existing ROI is paused and resumes when manual control is released.
 Telemetry, recording and other camera operations remain available.
 
+On the XFRobot Z2-Mini the flight controller takes control back instead: a
+MAVLink gimbal setpoint that moves the gimbal (2 degrees or more from the one
+held when the page took control, a rate of 2 degrees a second or more, or
+another mode), a valid ROI location or the start of tracking ends manual
+control and is carried out. The page's next request gets HTTP 409, and the page
+unticks the checkbox and says the flight controller has control. A setpoint
+that only holds the same target, as ArduPilot sends with the sticks at rest, is
+still ignored, and clearing an ROI leaves the page in control.
+
 Untick the checkbox to release control. Closing or leaving the page also releases
 it; if the browser or connection disappears, the lease expires after five seconds.
 Only one live-view page can own control at a time. Direction buttons send bounded

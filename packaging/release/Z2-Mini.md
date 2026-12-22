@@ -116,7 +116,9 @@ After two minutes open `http://192.168.144.108/` and log in as
 9. A flight controller moves the gimbal, connected by Ethernet (MAVLink on
    port 16001, as in `camera_app/README.md`) or by UART2 (MAVLink 2 at 115200:
    `SERIALx_PROTOCOL` 2, `SERIALx_BAUD` 115), with `MNT1_TYPE` 6 and
-   `CAM1_TYPE` 6.
+   `CAM1_TYPE` 6. With **Enable manual gimbal control** ticked on **Live**,
+   a flight controller move or **Point Camera Here** turns the gimbal, and
+   the box unticks with a message saying the flight controller has control.
 10. The pod has no fan inside: 4K recording needs airflow, as in flight, from
     a fan on the bench, or XFRobot's cooling kit (sold separately, with its own
     10-26.4 V supply). With airflow, after 15 minutes of 4K recording the SoC

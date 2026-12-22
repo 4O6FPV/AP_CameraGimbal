@@ -287,4 +287,17 @@
 #ifndef APCAM_ISP_STARTUP_TRACE
 #define APCAM_ISP_STARTUP_TRACE 0
 #endif
+/* 1: the native AX capture helper holds the tone mapper (RLTM) and dehaze
+ * off until AE has settled at start-up, and restarts RLTM once AE settles
+ * after a large change of exposure. */
+#ifndef APCAM_TONE_SETTLE
+#define APCAM_TONE_SETTLE 0
+#endif
+/* 1: a gimbal command from MAVLink ends the browser's manual gimbal control:
+ * a setpoint other than the one the flight controller held when the browser
+ * took control, a region of interest, or tracking. 0: MAVLink gimbal commands
+ * wait while the browser has control. */
+#ifndef APCAM_MAVLINK_ENDS_MANUAL
+#define APCAM_MAVLINK_ENDS_MANUAL 0
+#endif
 #endif

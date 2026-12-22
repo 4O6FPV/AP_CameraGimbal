@@ -132,8 +132,29 @@ struct clock_gcs {
 #define CLOCK_AGREE_US INT64_C(2000000)
 #endif
 
+#if APCAM_MAVLINK_ENDS_MANUAL
+/* A gimbal setpoint from MAVLink (GIMBAL_DEVICE_SET_ATTITUDE); valid: one was
+ * heard. */
+struct gimbal_setpoint {
+    bool valid;
+    uint16_t flags;
+    float q[4], rates[3];
+};
+/* Beyond these from the setpoint held when the browser took control, a
+ * setpoint moves the gimbal: 2 degrees, 2 degrees a second. */
+#define SETPOINT_MOVE_RAD 0.0349066f
+#define SETPOINT_MOVE_RAD_S 0.0349066f
+#endif
+
 struct ca_mavlink_server {
     const bool *manual_control;
+    void (*end_manual_control)(void *context, const char *reason);
+    void *manual_context;
+#if APCAM_MAVLINK_ENDS_MANUAL
+    /* The last setpoint heard, and the one heard last before the browser
+     * took control. */
+    struct gimbal_setpoint last_setpoint, manual_setpoint;
+#endif
     struct ca_support_mavlink *support;
     struct route flight_controller_route;
     bool have_flight_controller_route;
@@ -275,6 +296,9 @@ struct ca_mavlink_server {
     uint64_t upload_status_ms, upload_trigger_ms, upload_started_ms, upload_holdoff_ms, upload_tick_ms;
 #endif
 };
+#if APCAM_MAVLINK_ENDS_MANUAL
+static void yield_manual_control(struct ca_mavlink_server *server, const char *reason);
+#endif
 
 static bool survey_running(const ca_mavlink_server *);
 static bool survey_acquiring(ca_mavlink_server *,float,float,const ca_gimbal_attitude &);
@@ -2080,16 +2104,25 @@ static uint8_t handle_camera_command(struct ca_mavlink_server *server,
     case MAV_CMD_CAMERA_TRACK_RECTANGLE: {
         if(ca_mavlink_server_survey_owns_gimbal(server)) return MAV_RESULT_TEMPORARILY_REJECTED;
         if(!ca_media_tracking_available(server->media)) return MAV_RESULT_UNSUPPORTED;
-        if(server->manual_control && *server->manual_control) return MAV_RESULT_TEMPORARILY_REJECTED;
+        const bool manual=server->manual_control && *server->manual_control;
+#if !APCAM_MAVLINK_ENDS_MANUAL
+        if(manual) return MAV_RESULT_TEMPORARILY_REJECTED;
+#endif
         const ca_tracking_rect rect={params[0],params[1],params[2],params[3]};
         if(ca_media_tracking_start(server->media,rect,CA_TRACK_OWNER_MAVLINK)<0) return MAV_RESULT_DENIED;
+#if APCAM_MAVLINK_ENDS_MANUAL
+        if(manual) yield_manual_control(server, "tracking was started");
+#endif
         server->target_location_active=false; stop_tracking_rate(server);
         return MAV_RESULT_ACCEPTED;
     }
     case MAV_CMD_CAMERA_TRACK_POINT: {
         if(ca_mavlink_server_survey_owns_gimbal(server)) return MAV_RESULT_TEMPORARILY_REJECTED;
         if(!ca_media_tracking_available(server->media)) return MAV_RESULT_UNSUPPORTED;
-        if(server->manual_control && *server->manual_control) return MAV_RESULT_TEMPORARILY_REJECTED;
+        const bool manual=server->manual_control && *server->manual_control;
+#if !APCAM_MAVLINK_ENDS_MANUAL
+        if(manual) return MAV_RESULT_TEMPORARILY_REJECTED;
+#endif
         const float x=params[0], y=params[1];
         if(!isfinite(x) || !isfinite(y) || x<0 || x>1 || y<0 || y>1) return MAV_RESULT_DENIED;
         unsigned width=0,height=0; enum ca_video_codec codec; uint16_t flags=0;
@@ -2097,6 +2130,9 @@ static uint8_t handle_camera_command(struct ca_mavlink_server *server,
         const ca_tracking_rect rect=ca_tracking_point_rect(x,y,params[2],
             width && height ? float(width)/height : 16.f/9);
         if(ca_media_tracking_start(server->media,rect,CA_TRACK_OWNER_MAVLINK)<0) return MAV_RESULT_DENIED;
+#if APCAM_MAVLINK_ENDS_MANUAL
+        if(manual) yield_manual_control(server, "tracking was started");
+#endif
         server->target_location_active=false; stop_tracking_rate(server);
         return MAV_RESULT_ACCEPTED;
     }
@@ -2611,6 +2647,11 @@ void ca_mavlink_server_suspend_gimbal(struct ca_mavlink_server *server)
 {
     /* Preserve the ROI for release, but discard its controller history. */
     if (!server || ca_mavlink_server_survey_owns_gimbal(server)) return;
+#if APCAM_MAVLINK_ENDS_MANUAL
+    /* What the flight controller holds now: only a setpoint away from it
+     * ends the browser's control. */
+    server->manual_setpoint = server->last_setpoint;
+#endif
     survey_pause(server,"survey paused: manual gimbal control");
     ca_media_tracking_stop(server->media);
     stop_tracking_rate(server);
@@ -2648,10 +2689,16 @@ static uint8_t handle_command_int(struct ca_mavlink_server *server,
         (command == MAV_CMD_DO_SET_ROI_LOCATION || command == MAV_CMD_DO_SET_ROI_NONE)) {
         return send_ack(server,route,server->gimbal_component_id,command,MAV_RESULT_TEMPORARILY_REJECTED,message);
     }
-    if (server->manual_control && *server->manual_control &&
-        (command==MAV_CMD_DO_SET_ROI_LOCATION || command==MAV_CMD_DO_SET_ROI_NONE)) {
+    const bool manual = server->manual_control && *server->manual_control &&
+        (command==MAV_CMD_DO_SET_ROI_LOCATION || command==MAV_CMD_DO_SET_ROI_NONE);
+#if APCAM_MAVLINK_ENDS_MANUAL
+    /* A region of interest, once valid, ends the browser's control; clearing
+     * it moves nothing, and leaves the browser in control. */
+#else
+    if (manual) {
         return send_ack(server,route,server->gimbal_component_id,command,MAV_RESULT_TEMPORARILY_REJECTED,message);
     }
+#endif
     if (command == MAV_CMD_DO_SET_ROI_LOCATION) {
         survey_pause(server,"survey paused: external ROI");
         uint8_t frame = request.frame;
@@ -2667,6 +2714,9 @@ static uint8_t handle_command_int(struct ca_mavlink_server *server,
                    !isfinite(alt_amsl_m)) {
             result = MAV_RESULT_DENIED;
         } else {
+#if APCAM_MAVLINK_ENDS_MANUAL
+            if (manual) yield_manual_control(server, "a region of interest was set");
+#endif
             bool changed = !server->target_location_active ||
                 server->target_lat_e7 != lat_e7 ||
                 server->target_lon_e7 != lon_e7 ||
@@ -2692,6 +2742,33 @@ static uint8_t handle_command_int(struct ca_mavlink_server *server,
     return send_ack(server, route, server->gimbal_component_id, command, result, message);
 }
 
+#if APCAM_MAVLINK_ENDS_MANUAL
+/* Whether a setpoint moves the gimbal from the one held: another mode
+ * (retract, neutral, yaw frame, angle or rate), a rate, or an angle 2 degrees
+ * or more away in pitch or yaw. A setpoint when none was held moves it. */
+static bool setpoint_moves(const struct gimbal_setpoint *held, const struct gimbal_setpoint *now)
+{
+    const uint16_t mode = GIMBAL_DEVICE_FLAGS_RETRACT | GIMBAL_DEVICE_FLAGS_NEUTRAL | GIMBAL_DEVICE_FLAGS_YAW_LOCK |
+                          GIMBAL_DEVICE_FLAGS_YAW_IN_VEHICLE_FRAME | GIMBAL_DEVICE_FLAGS_YAW_IN_EARTH_FRAME;
+    if (!held->valid || ((held->flags ^ now->flags) & mode) != 0U) return true;
+    for (unsigned i = 0; i < 3U; i++)
+        if (isfinite(now->rates[i]) && fabsf(now->rates[i]) >= SETPOINT_MOVE_RAD_S) return true;
+    const bool held_angle = isfinite(held->q[0]), now_angle = isfinite(now->q[0]);
+    if (held_angle != now_angle) return true;
+    if (!now_angle) return false;
+    float roll, held_pitch, held_yaw, pitch, yaw;
+    quaternion_to_euler(held->q, &roll, &held_pitch, &held_yaw);
+    quaternion_to_euler(now->q, &roll, &pitch, &yaw);
+    return fabsf(pitch - held_pitch) >= SETPOINT_MOVE_RAD || fabsf(wrap_pi_f(yaw - held_yaw)) >= SETPOINT_MOVE_RAD;
+}
+/* A MAVLink gimbal command ends the browser's manual control, then is
+ * carried out. */
+static void yield_manual_control(struct ca_mavlink_server *server, const char *reason)
+{
+    if (server->end_manual_control) server->end_manual_control(server->manual_context, reason);
+}
+#endif
+
 static uint8_t handle_gimbal_set_attitude(struct ca_mavlink_server *server,
                                        const mavlink_message_t *message)
 {
@@ -2705,7 +2782,24 @@ static uint8_t handle_gimbal_set_attitude(struct ca_mavlink_server *server,
     if (!target_matches(server, request.target_system, request.target_component,
                         server->gimbal_component_id)) return 255;
     if (ca_mavlink_server_survey_owns_gimbal(server)) return MAV_RESULT_TEMPORARILY_REJECTED;
+#if APCAM_MAVLINK_ENDS_MANUAL
+    const struct gimbal_setpoint setpoint = {
+        true, flags, {request.q[0], request.q[1], request.q[2], request.q[3]},
+        {request.angular_velocity_x, request.angular_velocity_y, request.angular_velocity_z}};
+    const bool moves = setpoint_moves(&server->manual_setpoint, &setpoint);
+    server->last_setpoint = setpoint;
+    if (server->manual_control && *server->manual_control) {
+        /* The browser keeps control while the flight controller only holds
+         * its target. */
+        if (!moves) return MAV_RESULT_TEMPORARILY_REJECTED;
+        char reason[80];
+        snprintf(reason, sizeof(reason), "the flight controller moved the gimbal (%u/%u)", (unsigned)message->sysid,
+                 (unsigned)message->compid);
+        yield_manual_control(server, reason);
+    }
+#else
     if (server->manual_control && *server->manual_control) return MAV_RESULT_TEMPORARILY_REJECTED;
+#endif
     ca_media_tracking_stop(server->media);
     clear_target_location(server);
     if ((flags & (GIMBAL_DEVICE_FLAGS_RETRACT | GIMBAL_DEVICE_FLAGS_NEUTRAL)) !=
@@ -3870,6 +3964,8 @@ int ca_mavlink_server_open(struct ca_mavlink_server **result,
            strlen(config->capture_root) + 1U);
     ca_camera_ftp_init(&server->ftp, config->record_root, config->capture_root, config->log_root);
     server->manual_control = config->manual_control;
+    server->end_manual_control = config->end_manual_control;
+    server->manual_context = config->manual_context;
     server->backend = config->backend;
     server->media = config->media;
     server->settings = config->settings;

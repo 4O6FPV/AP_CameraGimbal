@@ -104,13 +104,15 @@ static int command(struct ca_manual_control *c, struct apcam_manual_packet *p)
         ca_mavlink_server_suspend_gimbal(c->mavlink);
         c->motion_sequence = 0;
         c->active = true;
+        c->ended = false;
         c->expires_ms = now + APCAM_MANUAL_LEASE_MS;
         memcpy(p->token, c->token, sizeof(p->token));
         ca_log("web manual gimbal control acquired");
         return 0;
     }
     if (!c->active || memcmp(c->token, p->token, sizeof(c->token)))
-        return -EACCES;
+        /* A browser whose control another controller ended is told so. */
+        return c->ended && !memcmp(c->ended_token, p->token, sizeof(c->ended_token)) ? -EOWNERDEAD : -EACCES;
     if (p->action == APCAM_MANUAL_RELEASE) {
         if (stop_motion(c) < 0)
             return -EIO;
@@ -184,6 +186,17 @@ int ca_manual_control_open(struct ca_manual_control *c, struct ca_backend *backe
     }
     c->port = ntohs(address.sin_port);
     return 0;
+}
+void ca_manual_control_end(struct ca_manual_control *c, const char *reason)
+{
+    if (!c->active)
+        return;
+    (void)stop_motion(c);
+    c->active = false;
+    c->ended = true;
+    memcpy(c->ended_token, c->token, sizeof(c->ended_token));
+    memset(c->token, 0, sizeof(c->token));
+    ca_log("web manual gimbal control ended: %s", reason);
 }
 void ca_manual_control_update(struct ca_manual_control *c)
 {

@@ -49,6 +49,16 @@ Install, check and recover the camera with the numbered steps in
   can be aimed and photographed without leaving manual control: leaving the
   page hands the gimbal back to the flight controller, which points it where
   its own mount mode says (ahead, in RC targeting with no transmitter).
+- The flight controller's gimbal commands end manual control on the Live
+  page once they move the gimbal: a setpoint (`GIMBAL_DEVICE_SET_ATTITUDE`)
+  2 degrees or more from the one it held when the page took control, a rate
+  of 2 degrees a second or more, another mode, a region of interest
+  (`MAV_CMD_DO_SET_ROI_LOCATION`) or tracking. The command is carried out;
+  the page's next request is answered 409 with the reason, and the page
+  unticks **Enable manual gimbal control** and says so. While the flight
+  controller only holds its target, as it does with the sticks at rest, the
+  page keeps control. Clearing a region of interest moves nothing and leaves
+  the page in control.
 - **Recording camera** (`recording.camera`, MAVLink parameter `REC_CAMERA`):
   `rgb` (default) records the RGB camera at the recording resolution;
   `thermal` records the thermal camera's 640x480 video, in a file ending
@@ -88,10 +98,10 @@ Install, check and recover the camera with the numbered steps in
   motor (the ISP's continuous autofocus has no parameters, and the lens
   driver does not open), so close objects are soft whatever the software
   does.
-- The picture starts washed out and grainy and takes about 35 seconds to
-  settle after the capture helper starts (on one camera the live picture's
-  mean brightness fell from 196 at 1 s to 115 at 33 s). The camera has no IMX415 tuning
-  file (the AXERA configuration on it names
+- In earlier builds the picture started washed out and grainy and took
+  about 35 seconds to settle after the capture helper started (on one camera
+  the live picture's mean brightness fell from 196 at 1 s to 115 at 33 s).
+  The camera has no IMX415 tuning file (the AXERA configuration on it names
   `/opt/etc/imx415_sdr_3840x2160.bin`, which is not there, and the `.pro`
   files in `/opt/etc` are AI noise-reduction models), and its ISP libraries
   are a 2023 build, newer than the public AX620A headers (V0.31). The camera's
@@ -101,30 +111,34 @@ Install, check and recover the camera with the numbered steps in
   adapts slowly. Earlier builds set a faster AE convergence: writing it at the
   headers' offset (0080ef) stopped the capture helper, and the guarded write
   of 314ad7 never applied (two reads of the AE block differ in bytes the
-  library does not write). That write is gone. The helper records the first
-  minute in `/tmp/z2mini-isp.log`: the ISP library's version and AE block;
-  the picture's brightness five times a second; the AE and AWB status, the
-  module switches and the tone mapper's (RLTM) curve each second; and at 2 s
-  and 45 s the parameter blocks of the stages after AE (BLC, global black
-  level, RLTM, dehaze, gamma, NPU, YC processing, white balance), with what
-  changed between. The last build tried RLTM's module switch
-  (`AX_ISP_SetModuleControl`): the library accepts the write and keeps the
-  switches as they were (`07fef3de` before and after), so RLTM never went
-  off. The milky start begins as AE steps up, about 1 s in, and clears over
-  40-50 s while AE stands still; the shadows keep the scene's colour, not the
-  blue or pink a black level error would give. This build switches RLTM and
-  dehaze through their own parameter blocks instead
-  (`AX_ISP_IQ_SetRltmParam`, `AX_ISP_IQ_SetDehazeParam`), changing only each
-  block's first byte, its enable: both off from the start, dehaze back on at
-  4 s and RLTM at 8 s; RLTM's block written back unchanged at 14 s and RLTM
-  off for 0.4 s at 20 s; RLTM off for a second at 50 s and dehaze at 53 s.
-  Each step and the enable read back are in the log. Turning a stage back on
-  is retried each second until accepted. A capture helper that stops during
-  the test leaves `/tmp/z2mini-isp-stage-test`: the next one of the same boot
-  leaves the stages alone, and a restarted helper keeps the trace before it
-  as `/tmp/z2mini-isp-before.log`. The live picture's brightness is
-  also logged each second for the first minute (`luma:` lines in
-  `/tmp/camera-app.log`).
+  library does not write). That write is gone. The cause is the tone mapper
+  (RLTM). It follows the picture over 5-10 s, and starts again from the
+  picture in front of it whenever it is switched on or its settings are
+  written. Running from the sensor's start, it learned the first frames,
+  nearly black before AE's first step, and kept the shadows of the next
+  40-50 s lifted: the milky, grainy start. RLTM's module switch
+  (`AX_ISP_SetModuleControl`) cannot turn it off: the library accepts the
+  write and keeps the switches as they were (`07fef3de`). Its own parameter
+  block can (`AX_ISP_IQ_SetRltmParam`, first byte the enable). On one Z2-Mini
+  in December 2026, RLTM and dehaze held off from the start and turned on
+  once AE had settled gave a start with no milky picture at all; dehaze
+  moved the picture by under one level either way. So the capture helper
+  holds both off at start-up, changing only each block's first byte, and
+  turns them on once the exposure has held within 6% for two AE polls
+  (0.4 s, from 0.6 s; at 3 s at the latest), before automatic recording
+  starts. After the exposure changes 1.5x or more, once AE has settled again
+  (three polls), RLTM's settings are written back unchanged, at most every
+  2 s, so it starts from the new picture instead of drifting to it for 10 s
+  or more. Each step is logged (`tone:` lines in `/tmp/camera-app.log`). A
+  capture helper that stops while holding them leaves `/tmp/z2mini-tone-hold`:
+  the next one of the same boot leaves them alone. The helper also records
+  the first minute in `/tmp/z2mini-isp.log` (a restarted helper keeps the
+  one before as `/tmp/z2mini-isp-before.log`): the ISP library's version and
+  AE block; the picture's brightness five times a second; the AE and AWB
+  status, the module switches and RLTM's curve each second; and at 2 s and
+  45 s the parameter blocks of the stages after AE, with what changed
+  between. The live picture's brightness is also logged each second for the
+  first minute (`luma:` lines in `/tmp/camera-app.log`).
 - The **Photos** page takes photos and starts and stops recording through
   camera-app's local control channel, as on the C11 and C13. Its MAVLink
   answers wait for a flight controller's heartbeat (`system_id = 0`), and a

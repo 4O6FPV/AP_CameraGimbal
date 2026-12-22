@@ -159,7 +159,12 @@
     try {
       const response = await fetch('/live/control', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body, signal: controller.signal});
       const message = (await response.text()).trim();
-      if (!response.ok) throw new Error(message || ('HTTP ' + response.status));
+      if (!response.ok) {
+        const error = new Error(message || ('HTTP ' + response.status));
+        // 409: another controller (the flight controller) took the gimbal.
+        error.taken = response.status === 409;
+        throw error;
+      }
       return message;
     } finally { window.clearTimeout(timeout); }
   };
@@ -188,11 +193,13 @@
       dropControl(); controlStatus.textContent = L.controlFailed + error.message;
     } finally { enable.checked = !!lease; enable.disabled = false; refreshControls(); }
   });
+  // Taken by another controller: the lease is gone; say why, not "failed".
+  const failure = error => (error.taken ? '' : L.controlFailed) + error.message;
   window.setInterval(async () => {
     if (!lease || renewing) return;
     const previous = lease; renewing = true;
     try { await controlRequest('renew', previous); }
-    catch (error) { if (lease === previous) { dropControl(); controlStatus.textContent = L.controlFailed + error.message; } }
+    catch (error) { if (lease === previous) { dropControl(); controlStatus.textContent = failure(error); } }
     finally { renewing = false; }
   }, 1000);
   window.addEventListener('pagehide', () => { leaving = true; stopSoftware(); dropControl(); });
@@ -205,7 +212,8 @@
       controlStatus.textContent = message || L.commandSent;
       return lease === previous;
     } catch (error) {
-      controlStatus.textContent = L.controlFailed + error.message; return false;
+      if (error.taken && lease === previous) dropControl();
+      controlStatus.textContent = failure(error); return false;
     }
   };
   const release = event => {
@@ -219,13 +227,14 @@
     if (!held || outstanding >= 4) return;
     const press = held;
     ++outstanding;
+    const previous = lease;
     try {
-      await controlRequest(press.direction, lease, rate.value, ++sequence);
+      await controlRequest(press.direction, previous, rate.value, ++sequence);
     } catch (error) {
-      if (held === press) {
-        release();
-        controlStatus.textContent = L.controlFailed + error.message;
-      }
+      const pressed = held === press;
+      if (error.taken && lease === previous) dropControl();
+      else if (pressed) release();
+      if (pressed || error.taken) controlStatus.textContent = failure(error);
     } finally { --outstanding; }
   };
   // Renew the camera's bounded pulse without waiting for a VPN round trip.
