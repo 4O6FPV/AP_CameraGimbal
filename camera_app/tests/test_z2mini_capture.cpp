@@ -312,14 +312,14 @@ static const struct { const char *name; void *function; } isp_functions[] = {
     {"AX_ISP_IQ_GetYcprocParam", reinterpret_cast<void *>(isp_query<9>)},
     {"AX_ISP_IQ_GetWbGainParam", reinterpret_cast<void *>(isp_query<10>)},
     {"AX_ISP_IQ_GetAwbParam", reinterpret_cast<void *>(isp_query<11>)},
+    {"AX_ISP_IQ_GetGblParam", reinterpret_cast<void *>(isp_query<12>)},
 };
 
-/* The ISP's module switches, for the start-up RLTM test: writes are kept
- * when accepted, and the library may change other switches meanwhile. */
+/* The ISP's module switches: read for the trace, never written (this
+ * library keeps them as they were). */
 static uint64_t module_key;
 static int module_get_result;
 static bool modules_missing;
-static std::vector<int> module_set_results;
 static std::vector<uint64_t> module_sets;
 static AX_S32 get_modules(AX_U8 pipe, AX_MODULE_CTRL_T *modules)
 {
@@ -334,8 +334,28 @@ static AX_S32 set_modules(AX_U8 pipe, AX_MODULE_CTRL_T *modules)
     MOCK;
     assert(pipe == 0);
     module_sets.push_back(modules->u64Key);
-    const int result = next_result(module_set_results);
-    if (!result) module_key = modules->u64Key;
+    return 0;
+}
+
+/* The stage test's writes to RLTM's and Dehaze's blocks: each checked
+ * against the block the library gave (only the enable byte may differ, the
+ * padding byte written as 0) and kept when accepted; can be refused, accepted
+ * and ignored, or missing. */
+struct stage_mock { const char *get; std::vector<int> results; std::vector<uint8_t> enables; bool ignores, missing; };
+static stage_mock stage_mocks[STAGE_COUNT] = {{"AX_ISP_IQ_GetRltmParam", {}, {}, false, false},
+                                              {"AX_ISP_IQ_GetDehazeParam", {}, {}, false, false}};
+template <unsigned S> static AX_S32 stage_set(AX_U8 pipe, void *block)
+{
+    MOCK;
+    assert(pipe == 0 && S < STAGE_COUNT);
+    stage_mock &m = stage_mocks[S];
+    isp_mock *q = isp_find(m.get);
+    assert(q && q->block.size() > 5);
+    const uint8_t *bytes = static_cast<const uint8_t *>(block);
+    for (size_t i = 1; i < q->block.size(); i++) assert(bytes[i] == (i == 5 ? 0 : q->block[i]));
+    m.enables.push_back(bytes[0]);
+    const int result = next_result(m.results);
+    if (!result && !m.ignores) q->block[0] = bytes[0];
     return result;
 }
 
@@ -368,9 +388,13 @@ void *test_dlsym(void *handle, const char *name) noexcept
         {"AX_IVPS_CropResize", reinterpret_cast<void *>(crop_resize)},
         {"AX_ISP_GetModuleControl", reinterpret_cast<void *>(get_modules)},
         {"AX_ISP_SetModuleControl", reinterpret_cast<void *>(set_modules)},
+        {"AX_ISP_IQ_SetRltmParam", reinterpret_cast<void *>(stage_set<STAGE_RLTM>)},
+        {"AX_ISP_IQ_SetDehazeParam", reinterpret_cast<void *>(stage_set<STAGE_DEHAZE>)},
     };
     if (no_ivps && strstr(name, "AX_IVPS_")) return NULL;
     if (modules_missing && strstr(name, "ModuleControl")) return NULL;
+    if (stage_mocks[STAGE_RLTM].missing && !strcmp(name, "AX_ISP_IQ_SetRltmParam")) return NULL;
+    if (stage_mocks[STAGE_DEHAZE].missing && !strcmp(name, "AX_ISP_IQ_SetDehazeParam")) return NULL;
     for (size_t i = 0; i < sizeof(isp_functions) / sizeof(isp_functions[0]); i++)
         if (!strcmp(name, isp_functions[i].name)) {
             const isp_mock *m = isp_find(name);
@@ -850,16 +874,55 @@ static std::string file_text(const char *path)
 }
 static bool has(const std::string &text, const char *part) { return text.find(part) != std::string::npos; }
 
+/* The trace's state back to before its first call, both stages enabled,
+ * the module switches as on the camera. */
+static void isp_trace_reset()
+{
+    isp_start_ms = isp_next_ms = isp_luma_shown_ms = 0;
+    isp_snapshots = 0;
+    isp_steps_done = 0;
+    for (auto &st : stage_state) st = {false, false, 0};
+    pthread_mutex_lock(&luma_lock);
+    luma_latest.ms = 0;
+    pthread_mutex_unlock(&luma_lock);
+    for (auto &m : stage_mocks) {
+        m.results.clear();
+        m.enables.clear();
+        m.ignores = m.missing = false;
+        isp_find(m.get)->block[0] = 1;
+        isp_find(m.get)->result = 0;
+    }
+    module_key = 0x7fef3deULL;
+    module_get_result = 0;
+    modules_missing = false;
+    module_sets.clear();
+}
+/* The trace's call as if it were that many ms after its start. */
+static void isp_trace_at(uint64_t ms)
+{
+    isp_start_ms = mono_ms() - ms;
+    isp_trace();
+}
+static size_t occurrences(const std::string &text, const char *part)
+{
+    size_t n = 0;
+    for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) n++;
+    return n;
+}
+typedef std::vector<uint8_t> enables;
+
 /* The ISP start-up trace: blocks found whatever their size, what changed
- * between the early and late snapshots, queries that fail, and RLTM off for
- * its first seconds, only its switch changed and turned back on. */
+ * between the early and late snapshots, queries that fail; the brightness
+ * lines; and the stage test, RLTM and Dehaze switched through their own
+ * blocks at their times, nothing else written. */
 static void test_isp_trace()
 {
     isp_mocks.clear();
     const char *names[] = {"AX_ISP_GetVersion", "AX_ISP_IQ_GetAeParam", "AX_ISP_IQ_GetAeStatus",
                            "AX_ISP_IQ_GetAwbStatus", "AX_ISP_IQ_GetBlcParam", "AX_ISP_IQ_GetRltmParam",
                            "AX_ISP_IQ_GetDehazeParam", "AX_ISP_IQ_GetGammaParam", "AX_ISP_IQ_GetNpuParam",
-                           "AX_ISP_IQ_GetYcprocParam", "AX_ISP_IQ_GetWbGainParam", "AX_ISP_IQ_GetAwbParam"};
+                           "AX_ISP_IQ_GetYcprocParam", "AX_ISP_IQ_GetWbGainParam", "AX_ISP_IQ_GetAwbParam",
+                           "AX_ISP_IQ_GetGblParam"};
     for (const char *name : names) isp_mocks.push_back({name, std::vector<uint8_t>(100, 0x11), 0, false, 0});
     std::vector<uint8_t> &version = isp_find("AX_ISP_GetVersion")->block;
     version.assign(108, 0);
@@ -869,84 +932,112 @@ static void test_isp_trace()
     isp_find("AX_ISP_IQ_GetRltmParam")->block.assign(80000, 0x22);
     isp_find("AX_ISP_IQ_GetNpuParam")->result = NOT_PERMITTED;
     isp_find("AX_ISP_IQ_GetGammaParam")->missing = true;
-    isp_start_ms = isp_next_ms = 0;
-    isp_snapshots = 0;
-    rltm_held = false;
-    module_key = 0x2ffffULL;  /* bit 15, RLTM, among others */
-    module_get_result = 0;
-    modules_missing = false;
-    module_set_results.clear();
-    module_sets.clear();
-    /* Start: the version and AE blocks, and RLTM off, nothing else changed. */
+    isp_trace_reset();
+    stage_mock &rltm = stage_mocks[STAGE_RLTM], &dehaze = stage_mocks[STAGE_DEHAZE];
+    std::vector<uint8_t> &rltm_block = isp_find("AX_ISP_IQ_GetRltmParam")->block;
+    std::vector<uint8_t> &dehaze_block = isp_find("AX_ISP_IQ_GetDehazeParam")->block;
+
+    /* Start: both stages off first, then the version and AE blocks, and the
+     * first per-second line. The module switches are only read. */
     isp_trace();
     std::string text = file_text(test_isp_log);
+    assert(rltm.enables == enables({0}) && dehaze.enables == enables({0}) && !rltm_block[0] && !dehaze_block[0]);
+    assert(stage_state[STAGE_RLTM].tested && stage_state[STAGE_RLTM].off && stage_state[STAGE_DEHAZE].off);
+    assert(has(text, "  0.00s RLTM off (00000000): enable reads 0, modules 0000000007fef3de\n") &&
+           has(text, "  0.00s Dehaze off (00000000): enable reads 0, modules 0000000007fef3de\n"));
+    assert(text.find("Dehaze off") < text.find("AX_ISP_GetVersion"));
     assert(has(text, "\"Apr  4 2023 12:06:00\" \"AX620_ISP_V1.0.0\"") && has(text, "AX_ISP_IQ_GetAeParam: 100 bytes"));
-    assert(!has(text, "GetRltmParam"));
-    assert(module_sets == std::vector<uint64_t>({0x27fffULL}) && rltm_held);
-    assert(has(text, "RLTM off for 10 s from start-up: modules were 000000000002ffff") &&
-           has(text, "  0.0s RLTM off (00000000): modules now 0000000000027fff (00000000)"));
-    /* The early snapshot, and the status lines. */
-    isp_start_ms -= ISP_EARLY_MS;
+    assert(has(text, "  0.0s ae 11111111") && has(text, " awb 11111111") &&
+           has(text, " mod 0000000007fef3de rltm 22222200 2222 2222 2222 2222 2222 2222 2222 2222\n"));
+    assert(!has(text, "GetRltmParam:"));
+
+    /* Brightness: each new sample once, on the trace's clock. */
+    uint8_t samples[100];
+    for (unsigned i = 0; i < 100; i++) samples[i] = (uint8_t)(99 - i);
+    report_luma(samples, sizeof(samples));
     isp_trace();
+    isp_trace();
+    text = file_text(test_isp_log);
+    assert(occurrences(text, "s luma 49.5 p10 9 p90 89\n") == 1);
+
+    /* The early snapshot, both stages still off; nothing written before 4 s. */
+    isp_trace_at(2100);
     text = file_text(test_isp_log);
     assert(has(text, "AX_ISP_IQ_GetRltmParam: 80000 bytes (1 unwritten)") &&
+           has(text, "AX_ISP_IQ_GetGblParam: 100 bytes (1 unwritten)") &&
            has(text, "AX_ISP_IQ_GetBlcParam: 100 bytes (1 unwritten)"));
     assert(has(text, "AX_ISP_IQ_GetNpuParam: unread (80070215)") && has(text, "AX_ISP_IQ_GetGammaParam: unread (ffffffa1)"));
-    assert(has(text, "  00000: 11111111 1111..11") && has(text, " ae 11111111") && has(text, " awb 11111111"));
-    /* Each second: the switches, and RLTM's head and curve. */
-    assert(has(text, " mod 0000000000027fff rltm 22222222 2222 2222 2222 2222 2222 2222 2222 2222"));
-    assert(module_sets.size() == 1 && rltm_held);  /* still off at 2 s */
-    /* RLTM adapts; the others keep their values. */
-    std::vector<uint8_t> &rltm = isp_find("AX_ISP_IQ_GetRltmParam")->block;
-    rltm[0x1234] = 0x99;
-    rltm[0x1235] = 0x98;
-    rltm[60000] = 0x01;
-    isp_start_ms -= ISP_LATE_MS - ISP_EARLY_MS;
-    isp_trace();
+    assert(has(text, "  00000: 11111111 1111..11"));
+    isp_trace_at(3900);
+    assert(rltm.enables.size() == 1 && dehaze.enables.size() == 1);
+
+    /* 4 s: Dehaze back on. */
+    isp_trace_at(4100);
     text = file_text(test_isp_log);
-    assert(has(text, "changed 01234-01235, was:") && has(text, "changed 0ea60-0ea60, was:"));
-    assert(has(text, "  3 bytes changed since 2.0s") && has(text, "  0 bytes changed since 2.0s"));
-    /* After 10 s RLTM goes back on: the library has meanwhile turned bit 20 on,
-     * and keeps it. A refused write is tried again the next second. */
-    module_key |= 1ULL << 20;
-    module_set_results = {NOT_PERMITTED};
-    isp_next_ms = 0;
-    isp_trace();
+    assert(dehaze.enables == enables({0, 1}) && dehaze_block[0] == 1 && rltm.enables == enables({0}));
+    assert(has(text, "s Dehaze back on (00000000): enable reads 1, modules 0000000007fef3de\n"));
+
+    /* 8 s: RLTM back on, refused: tried again each second until accepted. */
+    rltm.results = {NOT_PERMITTED, NOT_PERMITTED};
+    isp_trace_at(8100);
     text = file_text(test_isp_log);
-    assert(module_sets.size() == 2 && module_sets[1] == 0x12ffffULL && rltm_held);
-    assert(has(text, "RLTM restore failed, retrying (80070215): modules now 0000000000127fff"));
-    isp_next_ms = 0;
-    isp_trace();
+    assert(rltm.enables == enables({0, 1}) && !rltm_block[0] && stage_state[STAGE_RLTM].off);
+    assert(has(text, "s RLTM back on refused, retrying (80070215): enable reads 0, modules 0000000007fef3de\n"));
+    isp_trace_at(8600);
+    assert(rltm.enables.size() == 2);
+    stage_state[STAGE_RLTM].retry_ms = mono_ms();
+    isp_trace_at(9200);
+    assert(rltm.enables == enables({0, 1, 1}) && !rltm_block[0] && stage_state[STAGE_RLTM].retry_ms > mono_ms());
+    stage_state[STAGE_RLTM].retry_ms = mono_ms();
+    isp_trace_at(10200);
     text = file_text(test_isp_log);
-    assert(module_sets.size() == 3 && module_sets[2] == 0x12ffffULL && !rltm_held && module_key == 0x12ffffULL);
-    assert(has(text, "RLTM restored (00000000): modules now 000000000012ffff (00000000)"));
-    isp_next_ms = 0;
-    isp_trace();
-    assert(module_sets.size() == 3);  /* once on, left alone */
-    /* Still off when the trace can no longer be written, or after the minute:
-     * turned back on all the same. */
-    for (const uint64_t back : {uint64_t(0), uint64_t(ISP_TRACE_MS)}) {
-        rltm_held = true;
-        module_key &= ~(1ULL << 15);
-        char saved_path[sizeof(test_isp_log)];
-        memcpy(saved_path, test_isp_log, sizeof(saved_path));
-        if (!back) snprintf(test_isp_log, sizeof(test_isp_log), "/nonexistent/isp.log");
-        isp_start_ms -= back;
-        isp_next_ms = 0;
-        isp_trace();
-        isp_start_ms += back;
-        memcpy(test_isp_log, saved_path, sizeof(saved_path));
-        assert(!rltm_held && (module_key & (1ULL << 15)) && module_sets.back() == module_key);
-    }
-    const size_t sets = module_sets.size();
-    /* The query blocks are only read. */
+    assert(rltm.enables == enables({0, 1, 1, 1}) && rltm_block[0] == 1 && !stage_state[STAGE_RLTM].off &&
+           !stage_state[STAGE_RLTM].retry_ms);
+    assert(occurrences(text, "s RLTM back on refused, retrying (80070215)") == 2 &&
+           has(text, "s RLTM back on (00000000): enable reads 1, modules 0000000007fef3de\n"));
+
+    /* 14 s: RLTM's block written back unchanged; 20 s: RLTM off for 0.4 s. */
+    isp_trace_at(14100);
+    assert(rltm.enables == enables({0, 1, 1, 1, 1}) && rltm_block[0] == 1);
+    isp_trace_at(20100);
+    assert(rltm.enables.back() == 0 && !rltm_block[0]);
+    isp_trace_at(20300);
+    assert(rltm.enables.size() == 6);
+    isp_trace_at(20500);
+    text = file_text(test_isp_log);
+    assert(rltm.enables == enables({0, 1, 1, 1, 1, 0, 1}) && rltm_block[0] == 1);
+    assert(has(text, "s RLTM written back unchanged (00000000): enable reads 1, modules 0000000007fef3de\n") &&
+           occurrences(text, "s RLTM off (00000000): enable reads 0") == 2);
+
+    /* The late snapshot: RLTM's and Dehaze's enables changed since 2 s, as
+     * RLTM adapts; the others keep their values. */
+    rltm_block[0x1234] = 0x99;
+    rltm_block[0x1235] = 0x98;
+    rltm_block[60000] = 0x01;
+    isp_trace_at(45100);
+    text = file_text(test_isp_log);
+    assert(has(text, "changed 00000-00000, was:") && has(text, "changed 01234-01235, was:") &&
+           has(text, "changed 0ea60-0ea60, was:"));
+    assert(has(text, "  4 bytes changed since 2.0s") && has(text, "  1 bytes changed since 2.0s") &&
+           has(text, "  0 bytes changed since 2.0s"));
+
+    /* 50 s RLTM, 53 s Dehaze, off for a second; Dehaze's off accepted and
+     * ignored by the library, turned back on all the same. */
+    dehaze.ignores = true;
+    for (const uint64_t at : {50100, 50500, 51100, 53100, 53500, 54100}) isp_trace_at(at);
+    text = file_text(test_isp_log);
+    assert(rltm.enables == enables({0, 1, 1, 1, 1, 0, 1, 0, 1}) && rltm_block[0] == 1);
+    assert(dehaze.enables == enables({0, 1, 0, 1}) && dehaze_block[0] == 1 && !stage_state[STAGE_DEHAZE].off);
+    assert(has(text, "s Dehaze off (00000000): enable reads 1, modules"));
+    /* The query blocks are only read, the module switches never written. */
     for (const auto &m : isp_mocks) assert(!strstr(m.name, "Set"));
+    assert(module_sets.empty());
     /* After the minute nothing more is read, or written. */
-    const unsigned calls = isp_find("AX_ISP_IQ_GetAeStatus")->calls;
-    isp_start_ms -= ISP_TRACE_MS;
+    const unsigned calls = isp_find("AX_ISP_IQ_GetAeStatus")->calls, rltm_reads = isp_find(rltm.get)->calls;
     isp_next_ms = 0;
-    isp_trace();
-    assert(isp_find("AX_ISP_IQ_GetAeStatus")->calls == calls && module_sets.size() == sets);
+    isp_trace_at(ISP_TRACE_MS + 1000U);
+    assert(isp_find("AX_ISP_IQ_GetAeStatus")->calls == calls && isp_find(rltm.get)->calls == rltm_reads);
+    assert(rltm.enables.size() == 9 && dehaze.enables.size() == 4);
     for (auto &b : isp_blocks) {
         free(b.bytes);
         free(b.written);
@@ -954,28 +1045,75 @@ static void test_isp_trace()
     }
     unlink(test_isp_log);
 
-    /* RLTM already off, switches unreadable, or no switch functions: the
-     * test is skipped, nothing written. */
-    const struct { uint64_t key; int get; bool missing; const char *note; } skips[] = {
-        {0x7fffULL, 0, false, "RLTM test skipped: modules 0000000000007fff have RLTM off"},
-        {0xffffULL, NOT_PERMITTED, false, "RLTM test skipped: no module switches (80070215)"},
-        {0xffffULL, 0, true, "RLTM test skipped: no module switches (ffffffa1)"},
-    };
-    for (const auto &skip : skips) {
-        module_key = skip.key;
-        module_get_result = skip.get;
-        modules_missing = skip.missing;
-        module_sets.clear();
-        isp_start_ms = isp_next_ms = 0;
-        isp_snapshots = 0;
-        rltm_held = false;
+    /* No trace file: the test runs all the same, and a refused "back on" is
+     * still tried until accepted. */
+    char saved_path[sizeof(test_isp_log)];
+    memcpy(saved_path, test_isp_log, sizeof(saved_path));
+    snprintf(test_isp_log, sizeof(test_isp_log), "/nonexistent/isp.log");
+    isp_trace_reset();
+    isp_trace();
+    assert(rltm.enables == enables({0}) && dehaze.enables == enables({0}));
+    isp_trace_at(4100);
+    rltm.results = {NOT_PERMITTED};
+    isp_trace_at(8100);
+    assert(dehaze.enables == enables({0, 1}) && rltm.enables == enables({0, 1}) && stage_state[STAGE_RLTM].off);
+    stage_state[STAGE_RLTM].retry_ms = mono_ms();
+    isp_trace_at(9100);
+    assert(rltm.enables == enables({0, 1, 1}) && rltm_block[0] == 1 && !stage_state[STAGE_RLTM].off);
+    memcpy(test_isp_log, saved_path, sizeof(saved_path));
+
+    /* A call that comes late, after the minute: both stages back on; the
+     * offs and the rewrite long past skipped, not run back to back. */
+    isp_trace_reset();
+    isp_trace();
+    isp_trace_at(ISP_TRACE_MS + 1000U);
+    assert(rltm.enables == enables({0, 1}) && dehaze.enables == enables({0, 1}));
+    assert(rltm_block[0] == 1 && dehaze_block[0] == 1 && !stage_state[STAGE_RLTM].off && !stage_state[STAGE_DEHAZE].off);
+    /* Late within the minute: logged as skipped. */
+    isp_trace_reset();
+    isp_trace();
+    isp_trace_at(8100);
+    isp_trace_at(17000);
+    text = file_text(test_isp_log);
+    assert(rltm.enables == enables({0, 1}) && has(text, "s RLTM written back unchanged, due at 14.0s, skipped: late\n"));
+    isp_trace_at(20100);
+    assert(rltm.enables == enables({0, 1, 0}));
+    for (auto &b : isp_blocks) {
+        free(b.bytes);
+        free(b.written);
+        b = {b.query, NULL, NULL, 0};
+    }
+    unlink(test_isp_log);
+
+    /* Stages left alone, at the start and after: an enable that reads 0, a
+     * missing write, a block that cannot be read at the start. */
+    for (unsigned which = 0; which < 3; which++) {
+        isp_trace_reset();
+        if (which == 0) rltm_block[0] = 0;
+        if (which == 1) dehaze.missing = true;
+        if (which == 2) isp_find(rltm.get)->result = NOT_PERMITTED;
         isp_trace();
+        isp_find(rltm.get)->result = 0;
+        for (const uint64_t at : {4100, 8100, 14100, 20100, 20500, 50100, 51100, 53100, 54100}) isp_trace_at(at);
         text = file_text(test_isp_log);
-        assert(has(text, skip.note) && module_sets.empty() && !rltm_held);
+        if (which == 0)
+            assert(has(text, "  0.00s RLTM left alone: its enable reads 0\n") && rltm.enables.empty() &&
+                   dehaze.enables == enables({0, 1, 0, 1}));
+        if (which == 1)
+            assert(has(text, "  0.00s Dehaze left alone: AX_ISP_IQ_GetDehazeParam or AX_ISP_IQ_SetDehazeParam missing\n") &&
+                   dehaze.enables.empty() && rltm.enables == enables({0, 1, 1, 0, 1, 0, 1}));
+        if (which == 2)
+            assert(has(text, "  0.00s RLTM left alone: its block is unread (80070215)\n") && rltm.enables.empty() &&
+                   !stage_state[STAGE_RLTM].tested);
+        for (auto &b : isp_blocks) {
+            free(b.bytes);
+            free(b.written);
+            b = {b.query, NULL, NULL, 0};
+        }
         unlink(test_isp_log);
     }
-    module_get_result = 0;
-    modules_missing = false;
+    isp_trace_reset();
+    assert(module_sets.empty());
 }
 
 static void test_luma_stats()
@@ -1363,7 +1501,8 @@ int main(void)
     test_zoom_stream();
     static_assert(APCAM_SOC_STOP_MC == 80000 && APCAM_SOC_START_MAX_MC == 75000, "the Z2-Mini's SoC limits");
     puts("PASS Z2-Mini capture: clock-change waits, cached tracking read, thermal frames, encoder and frame spacing, "
-         "4K at 15 fps, 4K and thermal photos, the ISP start-up trace with RLTM off for its first seconds, brightness statistics, "
+         "4K at 15 fps, 4K and thermal photos, the ISP start-up trace with RLTM and Dehaze switched through their own settings, "
+         "brightness statistics and lines, "
          "zoom crops, requests, failures and the zoomed live stream");
     return 0;
 }

@@ -380,16 +380,15 @@ static union {
 } ae_status_block;
 
 #if APCAM_ISP_STARTUP_TRACE
-/* The first minute of the picture, for the washed-out start, in
- * ISP_TRACE_PATH (/tmp starts empty each boot). Exposure and gain settle
- * within a second; the picture still darkens for half a minute after, and of
- * the stages after AE only the tone mapping (RLTM) changed its parameters
- * meanwhile. Recorded: the ISP library's version and AE blocks once AE
- * answers; the AE and AWB status, the module switches and RLTM's curve once a
- * second for a minute; and at ISP_EARLY_MS and ISP_LATE_MS the parameters of
- * the stages after AE that could brighten the picture, with what changed
- * between. The one write: RLTM's module switch is off for the first
- * RLTM_HOLD_MS, then on again (rltm_hold, rltm_release). */
+/* The first minute of the picture, for the milky start, in ISP_TRACE_PATH
+ * (/tmp starts empty each boot). Exposure and gain settle within a second;
+ * the picture is then bright and flat and takes 40-50 s to clear, while AE's
+ * own brightness stays the same: a stage after AE's statistics adapts slowly.
+ * Recorded: the ISP library's version and AE blocks at the start; the
+ * picture's brightness five times a second, and the AE and AWB status, the
+ * module switches and RLTM's curve once a second, for a minute; and at
+ * ISP_EARLY_MS and ISP_LATE_MS the parameters of the stages after AE, with
+ * what changed between. The writes: the stage test (isp_stage_steps). */
 #ifndef ISP_TRACE_PATH
 #define ISP_TRACE_PATH "/tmp/z2mini-isp.log"
 #endif
@@ -413,73 +412,148 @@ struct isp_block {
     size_t size;
 };
 static struct isp_block isp_blocks[] = {
-    {"AX_ISP_IQ_GetBlcParam", NULL, NULL, 0},    {"AX_ISP_IQ_GetRltmParam", NULL, NULL, 0},
-    {"AX_ISP_IQ_GetDehazeParam", NULL, NULL, 0}, {"AX_ISP_IQ_GetGammaParam", NULL, NULL, 0},
-    {"AX_ISP_IQ_GetNpuParam", NULL, NULL, 0},    {"AX_ISP_IQ_GetYcprocParam", NULL, NULL, 0},
-    {"AX_ISP_IQ_GetWbGainParam", NULL, NULL, 0}, {"AX_ISP_IQ_GetAwbParam", NULL, NULL, 0},
+    {"AX_ISP_IQ_GetBlcParam", NULL, NULL, 0},    {"AX_ISP_IQ_GetGblParam", NULL, NULL, 0},
+    {"AX_ISP_IQ_GetRltmParam", NULL, NULL, 0},   {"AX_ISP_IQ_GetDehazeParam", NULL, NULL, 0},
+    {"AX_ISP_IQ_GetGammaParam", NULL, NULL, 0},  {"AX_ISP_IQ_GetNpuParam", NULL, NULL, 0},
+    {"AX_ISP_IQ_GetYcprocParam", NULL, NULL, 0}, {"AX_ISP_IQ_GetWbGainParam", NULL, NULL, 0},
+    {"AX_ISP_IQ_GetAwbParam", NULL, NULL, 0},
 };
-static uint64_t isp_start_ms, isp_next_ms;
+static uint64_t isp_start_ms, isp_next_ms, isp_luma_shown_ms;
 static unsigned isp_snapshots;
 
-/* RLTM held off at start-up: if the milky picture is RLTM's, it is gone for
- * those seconds; how the picture comes back after says whether RLTM's state
- * ran on meanwhile. Only the RLTM bit of the module switches is changed, each
- * time on the switches as read just before; turning it back on is retried
- * each second until accepted. */
-#define RLTM_HOLD_MS 10000U
+/* The latest tracking sample's brightness (report_luma), for the trace's
+ * lines five times a second: written by the live stream's encode thread,
+ * read by exposure_poll. ms 0: none yet. */
+static pthread_mutex_t luma_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint64_t ms; double mean; unsigned p10, p90; } luma_latest;
+
+/* Which stage keeps the start milky: RLTM (tone mapping) or Dehaze. The
+ * module switches cannot show it: this library accepts a write to them and
+ * keeps them as they were (RLTM's bit stayed on through the last test). Each
+ * stage is switched instead through its own parameter block, whose first byte
+ * is its enable (public headers; it reads 1 on the camera): the block is read,
+ * that byte alone is changed, and the block is written back. Both are off
+ * from the start, before AE's first step, so the first seconds show the
+ * picture without them; Dehaze comes back at 4 s and RLTM at 8 s, long after
+ * AE has settled; RLTM's block is written back unchanged at 14 s, and RLTM is
+ * off for 0.4 s at 20 s, to see whether either resets it; at 50 s RLTM and at
+ * 53 s Dehaze are off for a second, to compare their effect on the settled
+ * picture. A stage whose enable does not read 1 at the start is left alone.
+ * Turning a stage back on is retried each second until accepted, whether or
+ * not the trace can be written, and after the minute. */
+enum { STAGE_RLTM, STAGE_DEHAZE, STAGE_COUNT };
+enum stage_action { STAGE_OFF, STAGE_ON, STAGE_SAME };
+static const struct { const char *name, *get, *set; } isp_stages[STAGE_COUNT] = {
+    {"RLTM", "AX_ISP_IQ_GetRltmParam", "AX_ISP_IQ_SetRltmParam"},
+    {"Dehaze", "AX_ISP_IQ_GetDehazeParam", "AX_ISP_IQ_SetDehazeParam"},
+};
+static const struct { uint32_t at_ms; uint8_t stage, action; } isp_steps[] = {
+    {0, STAGE_RLTM, STAGE_OFF},       {0, STAGE_DEHAZE, STAGE_OFF},      {4000, STAGE_DEHAZE, STAGE_ON},
+    {8000, STAGE_RLTM, STAGE_ON},     {14000, STAGE_RLTM, STAGE_SAME},   {20000, STAGE_RLTM, STAGE_OFF},
+    {20400, STAGE_RLTM, STAGE_ON},    {50000, STAGE_RLTM, STAGE_OFF},    {51000, STAGE_RLTM, STAGE_ON},
+    {53000, STAGE_DEHAZE, STAGE_OFF}, {54000, STAGE_DEHAZE, STAGE_ON},
+};
+#define ISP_STEPS (sizeof(isp_steps) / sizeof(isp_steps[0]))
+#define STAGE_RETRY_MS 1000U
+#define STAGE_LATE_MS 2000U
+/* A stage's enable at the start was not 1: not tested. */
+#define STAGE_LEFT_ALONE 1
+static unsigned isp_steps_done;
+/* tested: its enable read 1 at the start; off: switched off and not yet back
+ * on; retry_ms: when a refused "back on" is tried again (0: none due). */
+static struct { bool tested, off; uint64_t retry_ms; } stage_state[STAGE_COUNT];
+static const char *const stage_action_names[] = {"off", "back on", "written back unchanged"};
 typedef AX_S32 (*isp_module_fn)(AX_U8, AX_MODULE_CTRL_T *);
-static AX_MODULE_CTRL_T rltm_saved;
-static bool rltm_held;
-static isp_module_fn isp_module(const char *name)
+
+/* Read a stage's block, change its enable as asked (nothing for STAGE_SAME),
+ * write it back: 0 or the library's error, STAGE_LEFT_ALONE if first and the
+ * enable does not read 1. *was_on: first, and the enable read 1 before the
+ * write. *enable: the enable read back afterwards, -1 if unread. */
+static int stage_write(unsigned stage, enum stage_action action, bool first, bool *was_on, int *enable)
 {
-    return reinterpret_cast<isp_module_fn>(dlsym(RTLD_DEFAULT, name));
+    const auto get = reinterpret_cast<isp_query_fn>(dlsym(RTLD_DEFAULT, isp_stages[stage].get));
+    const auto set = reinterpret_cast<isp_query_fn>(dlsym(RTLD_DEFAULT, isp_stages[stage].set));
+    *was_on = false;
+    *enable = -1;
+    if (!get || !set) return -ENOTSUP;
+    memset(isp_second, 0, sizeof(isp_second));
+    int result = get(0, isp_second);
+    if (result) return result;
+    if (first) {
+        if (isp_second[0] != 1) {
+            *enable = isp_second[0];
+            return STAGE_LEFT_ALONE;
+        }
+        *was_on = true;
+    }
+    if (action != STAGE_SAME) isp_second[0] = action == STAGE_ON ? 1 : 0;
+    result = set(0, isp_second);
+    memset(isp_second, 0, sizeof(isp_second));
+    if (!get(0, isp_second)) *enable = isp_second[0];
+    return result;
 }
-/* What a module-switch write returned, and the switches read back (no
- * trace file: nothing). */
-static void isp_module_log(FILE *f, double seconds, const char *what, int result)
+/* One write, its outcome kept and logged (no trace file: not logged). */
+static void stage_do(FILE *f, unsigned stage, enum stage_action action, bool first, uint64_t now, double seconds)
 {
+    auto &st = stage_state[stage];
+    bool was_on;
+    int enable;
+    const int result = stage_write(stage, action, first, &was_on, &enable);
+    if (first) st.tested = was_on;
+    if (action == STAGE_OFF && !result) st.off = true;
+    if (action == STAGE_ON) {
+        st.off = result != 0;
+        st.retry_ms = st.off ? now + STAGE_RETRY_MS : 0;
+    }
     if (!f) return;
-    const isp_module_fn get = isp_module("AX_ISP_GetModuleControl");
-    AX_MODULE_CTRL_T now;
-    memset(&now, 0, sizeof(now));
-    const int read = get ? get(0, &now) : -ENOTSUP;
-    fprintf(f, "%5.1fs RLTM %s (%08x): modules now %016llx (%08x)\n", seconds, what, (unsigned)result,
-            (unsigned long long)now.u64Key, (unsigned)read);
-}
-static void rltm_hold(FILE *f)
-{
-    const isp_module_fn get = isp_module("AX_ISP_GetModuleControl"), set = isp_module("AX_ISP_SetModuleControl");
-    AX_MODULE_CTRL_T key;
-    memset(&key, 0, sizeof(key));
-    int result = get && set ? get(0, &key) : -ENOTSUP;
-    if (result) {
-        fprintf(f, "RLTM test skipped: no module switches (%08x)\n", (unsigned)result);
+    const char *name = isp_stages[stage].name;
+    if (result == STAGE_LEFT_ALONE) {
+        fprintf(f, "%6.2fs %s left alone: its enable reads %d\n", seconds, name, enable);
         return;
     }
-    if (!key.bitEnableRLTM) {
-        fprintf(f, "RLTM test skipped: modules %016llx have RLTM off\n", (unsigned long long)key.u64Key);
+    if (result == -ENOTSUP) {
+        fprintf(f, "%6.2fs %s left alone: %s or %s missing\n", seconds, name, isp_stages[stage].get,
+                isp_stages[stage].set);
         return;
     }
-    rltm_saved = key;
-    AX_MODULE_CTRL_T off = key;
-    off.bitEnableRLTM = 0;
-    result = set(0, &off);
-    rltm_held = result == 0;
-    fprintf(f, "RLTM off for %u s from start-up: modules were %016llx\n", RLTM_HOLD_MS / 1000U,
-            (unsigned long long)key.u64Key);
-    isp_module_log(f, 0.0, "off", result);
+    if (first && !was_on) {
+        fprintf(f, "%6.2fs %s left alone: its block is unread (%08x)\n", seconds, name, (unsigned)result);
+        return;
+    }
+    /* The module switches after the write, to learn this library's bits. */
+    const isp_module_fn get = reinterpret_cast<isp_module_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_GetModuleControl"));
+    AX_MODULE_CTRL_T modules;
+    memset(&modules, 0, sizeof(modules));
+    char switches[40] = "";
+    if (get && !get(0, &modules))
+        snprintf(switches, sizeof(switches), ", modules %016llx", (unsigned long long)modules.u64Key);
+    fprintf(f, "%6.2fs %s %s%s (%08x): enable reads %d%s\n", seconds, name, stage_action_names[action],
+            action == STAGE_ON && result ? " refused, retrying" : "", (unsigned)result, enable, switches);
 }
-static void rltm_release(FILE *f, double seconds)
+/* The steps due by now, then any refused "back on" that is due again. */
+static void isp_stage_steps(FILE *f, uint64_t now, uint64_t elapsed)
 {
-    const isp_module_fn get = isp_module("AX_ISP_GetModuleControl"), set = isp_module("AX_ISP_SetModuleControl");
-    AX_MODULE_CTRL_T key;
-    memset(&key, 0, sizeof(key));
-    /* The other switches as they are now; as saved if they cannot be read. */
-    if (!get || get(0, &key)) key = rltm_saved;
-    key.bitEnableRLTM = rltm_saved.bitEnableRLTM;
-    const int result = set ? set(0, &key) : -ENOTSUP;
-    rltm_held = result != 0;
-    isp_module_log(f, seconds, rltm_held ? "restore failed, retrying" : "restored", result);
+    while (isp_steps_done < ISP_STEPS && elapsed >= isp_steps[isp_steps_done].at_ms) {
+        const auto &step = isp_steps[isp_steps_done++];
+        const bool first = step.at_ms == 0;
+        const auto &st = stage_state[step.stage];
+        if (!first && !st.tested) continue;
+        /* Back on only after an accepted off; off again only once back on. */
+        if (step.action == STAGE_ON && !st.off) continue;
+        if (step.action != STAGE_ON && st.off) continue;
+        /* Off, or written back, only near its time: steps that a late call
+         * finds long past would only flash the picture. Back on always. */
+        if (step.action != STAGE_ON && elapsed > step.at_ms + STAGE_LATE_MS) {
+            if (f)
+                fprintf(f, "%6.2fs %s %s, due at %.1fs, skipped: late\n", elapsed / 1000.0,
+                        isp_stages[step.stage].name, stage_action_names[step.action], step.at_ms / 1000.0);
+            continue;
+        }
+        stage_do(f, step.stage, (enum stage_action)step.action, first, now, elapsed / 1000.0);
+    }
+    for (unsigned s = 0; s < STAGE_COUNT; s++)
+        if (stage_state[s].off && stage_state[s].retry_ms && now >= stage_state[s].retry_ms)
+            stage_do(f, s, STAGE_ON, false, now, elapsed / 1000.0);
 }
 /* RLTM's first bytes (switches), the U16 that falls as the picture darkens,
  * and points along its curve. */
@@ -603,6 +677,17 @@ static void isp_status(FILE *f, const char *name, const char *label, size_t byte
         fprintf(f, " %08x", (unsigned)word);
     }
 }
+/* The newest brightness sample not yet shown, on the trace's clock. */
+static void isp_luma_line(FILE *f)
+{
+    pthread_mutex_lock(&luma_lock);
+    const auto sample = luma_latest;
+    pthread_mutex_unlock(&luma_lock);
+    if (!sample.ms || sample.ms == isp_luma_shown_ms) return;
+    isp_luma_shown_ms = sample.ms;
+    fprintf(f, "%6.2fs luma %.1f p10 %u p90 %u\n", ((double)sample.ms - (double)isp_start_ms) / 1000.0, sample.mean,
+            sample.p10, sample.p90);
+}
 /* Called from exposure_poll, five times a second. */
 static void isp_trace(void)
 {
@@ -611,8 +696,11 @@ static void isp_trace(void)
     if (!isp_start_ms) {
         isp_start_ms = isp_next_ms = now;
         f = fopen(ISP_TRACE_PATH, "w");
+        if (f) fprintf(f, "Z2-Mini ISP start-up trace; times from the capture helper's start\n");
+        /* The stage test starts first, before AE's first step, whether or
+         * not the trace can be written. */
+        isp_stage_steps(f, now, 0);
         if (!f) return;
-        fprintf(f, "Z2-Mini ISP start-up trace: read only; times from the capture helper's start\n");
         int result;
         const size_t version = isp_read("AX_ISP_GetVersion", &result);
         fprintf(f, "AX_ISP_GetVersion text:");
@@ -628,45 +716,30 @@ static void isp_trace(void)
         const size_t ae = isp_read("AX_ISP_IQ_GetAeParam", &result);
         fprintf(f, "AX_ISP_IQ_GetAeParam: %zu bytes (%08x)\n", ae, (unsigned)result);
         isp_dump(f, isp_first, NULL, 0, ae < ISP_DUMP_BYTES ? ae : ISP_DUMP_BYTES);
-        rltm_hold(f);
         fclose(f);
     }
     const uint64_t elapsed = now - isp_start_ms;
-    /* RLTM goes back on, once a second until accepted, whether or not the
-     * trace can still be written. */
-    const bool release = rltm_held && elapsed >= RLTM_HOLD_MS && now >= isp_next_ms;
-    if (elapsed > ISP_TRACE_MS + 1000U) {
-        if (release) {
-            isp_next_ms = now + 1000U;
-            rltm_release(NULL, elapsed / 1000.0);
-        }
-        return;
-    }
+    /* The trace for a minute; the stage test's steps and retries without a
+     * trace file too, and after the minute. */
+    f = elapsed <= ISP_TRACE_MS ? fopen(ISP_TRACE_PATH, "a") : NULL;
+    isp_stage_steps(f, now, elapsed);
+    if (!f) return;
     const bool snapshot = (isp_snapshots == 0 && elapsed >= ISP_EARLY_MS) ||
                           (isp_snapshots == 1 && elapsed >= ISP_LATE_MS);
-    if (!snapshot && now < isp_next_ms) return;
-    f = fopen(ISP_TRACE_PATH, "a");
-    if (!f) {
-        if (release) {
-            isp_next_ms = now + 1000U;
-            rltm_release(NULL, elapsed / 1000.0);
-        }
-        return;
-    }
     if (snapshot) isp_snapshot(f, isp_snapshots++ == 0, elapsed / 1000.0);
-    if (now >= isp_next_ms && elapsed <= ISP_TRACE_MS) {
+    if (now >= isp_next_ms) {
         isp_next_ms = now + 1000U;
-        if (release) rltm_release(f, elapsed / 1000.0);
         fprintf(f, "%5.1fs", elapsed / 1000.0);
         isp_status(f, "AX_ISP_IQ_GetAeStatus", "ae", 112);
         isp_status(f, "AX_ISP_IQ_GetAwbStatus", "awb", 64);
-        const isp_module_fn get = isp_module("AX_ISP_GetModuleControl");
+        const isp_module_fn get = reinterpret_cast<isp_module_fn>(dlsym(RTLD_DEFAULT, "AX_ISP_GetModuleControl"));
         AX_MODULE_CTRL_T modules;
         memset(&modules, 0, sizeof(modules));
         if (get && !get(0, &modules)) fprintf(f, " mod %016llx", (unsigned long long)modules.u64Key);
         isp_rltm_sample(f);
         fputc('\n', f);
     }
+    isp_luma_line(f);
     fclose(f);
 }
 #endif
@@ -1166,17 +1239,30 @@ static void luma_stats(const uint8_t *luma, size_t n, double *mean, unsigned *p1
 }
 static uint64_t luma_start_ms, luma_next_ms;
 /* The live picture's brightness from the tracking samples (video levels
- * 0-255), each second for the helper's first minute, then each minute. */
+ * 0-255): each sample's kept for the ISP trace (luma_latest) through its
+ * minute and a little after, and printed each second for the helper's first
+ * minute, then each minute. */
 static void report_luma(const uint8_t *luma, size_t n)
 {
     const uint64_t now = mono_ms();
     if (!luma_start_ms) luma_start_ms = luma_next_ms = now;
-    if (!n || now < luma_next_ms) return;
+    if (!n) return;
     const uint64_t elapsed = now - luma_start_ms;
-    luma_next_ms = now + (elapsed < 60000U ? 1000U : 60000U);
+    const bool trace = elapsed <= ISP_TRACE_MS + 5000U, print = now >= luma_next_ms;
+    if (!trace && !print) return;
     double mean;
     unsigned p10, p90;
     luma_stats(luma, n, &mean, &p10, &p90);
+    if (trace) {
+        pthread_mutex_lock(&luma_lock);
+        luma_latest.ms = now;
+        luma_latest.mean = mean;
+        luma_latest.p10 = p10;
+        luma_latest.p90 = p90;
+        pthread_mutex_unlock(&luma_lock);
+    }
+    if (!print) return;
+    luma_next_ms = now + (elapsed < 60000U ? 1000U : 60000U);
     printf("luma: %.1fs mean %.1f p10 %u p90 %u\n", elapsed / 1000.0, mean, p10, p90);
 }
 #endif

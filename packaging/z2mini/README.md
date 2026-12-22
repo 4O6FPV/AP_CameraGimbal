@@ -102,17 +102,26 @@ Install, check and recover the camera with the numbered steps in
   headers' offset (0080ef) stopped the capture helper, and the guarded write
   of 314ad7 never applied (two reads of the AE block differ in bytes the
   library does not write). That write is gone. The helper records the first
-  minute in `/tmp/z2mini-isp.log`: the ISP library's version and AE block,
-  the AE and AWB status, the module switches and the tone mapper's (RLTM)
-  curve each second, and at 2 s and 45 s the parameter blocks of the stages
-  after AE that could brighten the picture (BLC, RLTM, dehaze, gamma, NPU, YC
-  processing, white balance), with what changed between. Of those, only
-  RLTM's changed in that half minute: its curve and limits, while AE stood
-  still. To test it as the cause, this build turns RLTM's module switch
-  (`AX_ISP_SetModuleControl`) off for the first 10 seconds and then on again,
-  changing no other switch: if the milky picture is RLTM's, it is gone for
-  those seconds. The live picture's brightness is logged each second for the
-  first minute (`luma:` lines in `/tmp/camera-app.log`).
+  minute in `/tmp/z2mini-isp.log`: the ISP library's version and AE block;
+  the picture's brightness five times a second; the AE and AWB status, the
+  module switches and the tone mapper's (RLTM) curve each second; and at 2 s
+  and 45 s the parameter blocks of the stages after AE (BLC, global black
+  level, RLTM, dehaze, gamma, NPU, YC processing, white balance), with what
+  changed between. The last build tried RLTM's module switch
+  (`AX_ISP_SetModuleControl`): the library accepts the write and keeps the
+  switches as they were (`07fef3de` before and after), so RLTM never went
+  off. The milky start begins as AE steps up, about 1 s in, and clears over
+  40-50 s while AE stands still; the shadows keep the scene's colour, not the
+  blue or pink a black level error would give. This build switches RLTM and
+  dehaze through their own parameter blocks instead
+  (`AX_ISP_IQ_SetRltmParam`, `AX_ISP_IQ_SetDehazeParam`), changing only each
+  block's first byte, its enable: both off from the start, dehaze back on at
+  4 s and RLTM at 8 s; RLTM's block written back unchanged at 14 s and RLTM
+  off for 0.4 s at 20 s; RLTM off for a second at 50 s and dehaze at 53 s.
+  Each step and the enable read back are in the log. Turning a stage back on
+  is retried each second until accepted. The live picture's brightness is
+  also logged each second for the first minute (`luma:` lines in
+  `/tmp/camera-app.log`).
 - The **Photos** page takes photos and starts and stops recording through
   camera-app's local control channel, as on the C11 and C13. Its MAVLink
   answers wait for a flight controller's heartbeat (`system_id = 0`), and a
