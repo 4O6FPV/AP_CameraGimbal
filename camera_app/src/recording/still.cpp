@@ -9,6 +9,7 @@
 #include "camera_app/metadata.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
@@ -138,5 +139,79 @@ int ca_still_write_jpeg(const char *root, char suffix,
         path[0] = '\0';
         errno = saved_errno;
     }
+    return result;
+}
+
+/* Photos are a few megabytes; a file this large was not written here. */
+#define REDATE_MAX_BYTES (64U << 20)
+
+int ca_still_redate_jpeg(const char *root, char suffix, const char *old_path,
+                         const struct timespec *old_time, const struct timespec *new_time,
+                         const ca_metadata *metadata, char *path, size_t path_size)
+{
+    uint8_t segments[CA_METADATA_SEGMENTS_MAX];
+    unsigned char *data = NULL;
+    size_t length = 0, segments_length;
+    struct stat st;
+    int result = -1, saved_errno;
+    int fd;
+
+    if (root == NULL || old_path == NULL || old_time == NULL || new_time == NULL ||
+        metadata == NULL || path == NULL || path_size == 0U) {
+        errno = EINVAL;
+        return -1;
+    }
+    path[0] = '\0';
+    fd = open(old_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) < 0) goto done;
+    if (!S_ISREG(st.st_mode) || st.st_size < 4 || (uint64_t)st.st_size > REDATE_MAX_BYTES) {
+        errno = EILSEQ;
+        goto done;
+    }
+    data = (unsigned char *)malloc((size_t)st.st_size);
+    if (data == NULL) goto done;
+    while (length < (size_t)st.st_size) {
+        ssize_t n = read(fd, data + length, (size_t)st.st_size - length);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n == 0) errno = EILSEQ;
+            goto done;
+        }
+        length += (size_t)n;
+    }
+    /* The segments written then, after SOI; the camera's own JPEG follows. */
+    segments_length = ca_metadata_jpeg_segments(metadata, old_time, segments, sizeof(segments));
+    if (segments_length == 0U || length < 4U + segments_length || data[0] != 0xffU || data[1] != 0xd8U ||
+        memcmp(data + 2, segments, segments_length) != 0) {
+        errno = EILSEQ;
+        goto done;
+    }
+    memmove(data + 2, data + 2 + segments_length, length - 2U - segments_length);
+    length -= segments_length;
+    if (ca_still_write_jpeg(root, suffix, data, length, new_time, path, path_size, metadata) < 0) goto done;
+    if (unlink(old_path) < 0) {
+        /* Never two copies of one photo. */
+        saved_errno = errno;
+        (void)unlink(path);
+        path[0] = '\0';
+        errno = saved_errno;
+        goto done;
+    }
+    {
+        char folder[PATH_MAX];
+        const char *slash = strrchr(old_path, '/');
+        if (slash != NULL && (size_t)(slash - old_path) < sizeof(folder)) {
+            memcpy(folder, old_path, (size_t)(slash - old_path));
+            folder[slash - old_path] = '\0';
+            (void)rmdir(folder); /* only when empty */
+        }
+    }
+    result = 0;
+done:
+    saved_errno = errno;
+    if (fd >= 0) (void)close(fd);
+    free(data);
+    errno = saved_errno;
     return result;
 }

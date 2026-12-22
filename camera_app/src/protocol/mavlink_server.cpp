@@ -1,4 +1,5 @@
 #include "camera_app/calibration.h"
+#include "camera_app/clock_source.h"
 #include "camera_app/terrain.h"
 #include <string>
 #ifndef _GNU_SOURCE
@@ -118,6 +119,18 @@ struct relayed_gcs {
 /* Without a heartbeat for this long, a ground station's session has ended. */
 #define RELAYED_GCS_GAP_MS 5000U
 #endif
+#if APCAM_HAVE_CLOCK_SOURCES
+struct clock_gcs {
+    uint8_t system, component;
+    uint64_t heartbeat_ms; /* 0: unused */
+};
+#define CLOCK_GCS_SLOTS 4U
+/* A ground station's time counts within this long of its last heartbeat. */
+#define CLOCK_GCS_HEARTBEAT_MS 5000U
+/* Clocks this close agree: the flight controller's time replaces another only
+ * beyond it, so link delays never step the clock. */
+#define CLOCK_AGREE_US INT64_C(2000000)
+#endif
 
 struct ca_mavlink_server {
     const bool *manual_control;
@@ -162,6 +175,14 @@ struct ca_mavlink_server {
     struct relayed_gcs relayed_gcs[RELAYED_GCS_SLOTS];
     uint32_t autopilot_gimbal; /* gimbal information the flight controller has; 0: unknown */
     char gimbal_note[512];
+#endif
+#if APCAM_HAVE_CLOCK_SOURCES
+    /* Ground stations heard (a heartbeat of type GCS, on any route), whose
+     * SYSTEM_TIME may set the clock; and whether the flight controller's time
+     * set it, which a ground station's then does not replace. */
+    struct clock_gcs clock_gcs[CLOCK_GCS_SLOTS];
+    bool clock_from_autopilot;
+    uint64_t clock_failure_logged_ms;
 #endif
     unsigned rtsp_port;
     mavlink_status_t encode_status;
@@ -2417,13 +2438,99 @@ static void handle_attitude(struct ca_mavlink_server *server,
                           yaw_rate, sample_ms, false, reset);
 }
 
+#if APCAM_HAVE_CLOCK_SOURCES
+/* A ground station heard within CLOCK_GCS_HEARTBEAT_MS, relayed by the flight
+ * controller or connected directly. */
+static bool heard_clock_gcs(const struct ca_mavlink_server *server, const mavlink_message_t *message)
+{
+    const uint64_t now = monotonic_ms();
+    for (const auto &gcs : server->clock_gcs)
+        if (gcs.heartbeat_ms && gcs.system == message->sysid && gcs.component == message->compid &&
+            now - gcs.heartbeat_ms <= CLOCK_GCS_HEARTBEAT_MS) return true;
+    return false;
+}
+
+static void heard_heartbeat_for_clock(struct ca_mavlink_server *server, const mavlink_message_t *message)
+{
+    if (message->len < 5U || mavlink_msg_heartbeat_get_type(message) != MAV_TYPE_GCS) return;
+    /* Its own slot, else the one heard longest ago (or never). */
+    struct clock_gcs *slot = &server->clock_gcs[0];
+    for (auto &gcs : server->clock_gcs) {
+        if (gcs.heartbeat_ms && gcs.system == message->sysid && gcs.component == message->compid) {
+            slot = &gcs;
+            break;
+        }
+        if (gcs.heartbeat_ms < slot->heartbeat_ms) slot = &gcs;
+    }
+    *slot = {message->sysid, message->compid, monotonic_ms()};
+}
+#endif
+
 static void handle_system_time(struct ca_mavlink_server *server,
                                const mavlink_message_t *message)
 {
-    /* Adopt the autopilot's UTC date if ours predates 1 September 2026 UTC. */
 #ifdef CAMERA_APP_ZT30_RAM
     (void)server;(void)message;return;
+#elif APCAM_HAVE_CLOCK_SOURCES
+    /* The camera keeps no time at power-off. The flight controller's UTC (its
+     * GPS time) sets a clock still unset, and replaces one that differs by
+     * more than CLOCK_AGREE_US, from wherever it came. A ground station's
+     * (QGroundControl sends it on connecting, Mission Planner on Actions,
+     * System_Time) does the same, except to a clock the flight controller's
+     * time set. */
+    const bool autopilot = message->sysid == server->autopilot_system_id &&
+                           message->compid == server->autopilot_component_id;
+    if (!autopilot && !heard_clock_gcs(server, message)) return;
+    mavlink_system_time_t time;
+    mavlink_msg_system_time_decode(message, &time);
+    const uint64_t unix_us = time.time_unix_usec;
+    if (unix_us < (uint64_t)CA_CLOCK_EARLIEST_VALID * UINT64_C(1000000) ||
+        unix_us > (uint64_t)INT64_MAX) return;
+    struct timespec now, wanted;
+    if (clock_gettime(CLOCK_REALTIME, &now) < 0) return;
+    const bool unset = !ca_clock_valid(now.tv_sec);
+    const int64_t difference_us = (int64_t)unix_us -
+        ((int64_t)now.tv_sec * INT64_C(1000000) + (int64_t)(now.tv_nsec / 1000L));
+    if (!unset && ((difference_us <= CLOCK_AGREE_US && difference_us >= -CLOCK_AGREE_US) ||
+                   (!autopilot && server->clock_from_autopilot))) return;
+#if defined(CAMERA_APP_HOST) || defined(CAMERA_APP_SITL)
+    /* On a computer, the clock is not the camera's to set: only where a test
+     * gives camera-app a clock of its own (tests/fake_clock.c). */
+    static const bool may_set = [] {
+        const char *value = getenv("CAMERA_APP_SET_CLOCK");
+        return value && !strcmp(value, "1");
+    }();
+    if (!may_set) {
+        if (!server->clock_failure_logged_ms) {
+            server->clock_failure_logged_ms = monotonic_ms() | 1U;
+            ca_log("system time from MAVLink not set: this is not a camera");
+        }
+        return;
+    }
+#endif
+    wanted.tv_sec = (time_t)(unix_us / UINT64_C(1000000));
+    wanted.tv_nsec = (long)(unix_us % UINT64_C(1000000)) * 1000L;
+    const char *sender = autopilot ? "flight controller" : "ground station";
+    if (clock_settime(CLOCK_REALTIME, &wanted) == 0) {
+        server->clock_from_autopilot = autopilot;
+        ca_clock_source_note(autopilot ? CA_CLOCK_FLIGHT_CONTROLLER : CA_CLOCK_GROUND_STATION);
+        if (unset)
+            ca_log("system time set from MAVLink SYSTEM_TIME epoch_us=%llu (%s %u/%u)",
+                   (unsigned long long)unix_us, sender, message->sysid, message->compid);
+        else
+            ca_log("system time corrected by %+.3f s from MAVLink SYSTEM_TIME epoch_us=%llu (%s %u/%u)",
+                   (double)difference_us * 1e-6, (unsigned long long)unix_us, sender, message->sysid,
+                   message->compid);
+    } else {
+        /* Once a minute at most: the next SYSTEM_TIME tries again. */
+        const uint64_t at = monotonic_ms();
+        if (!server->clock_failure_logged_ms || at - server->clock_failure_logged_ms >= 60000U) {
+            server->clock_failure_logged_ms = at;
+            ca_log("system time setting from MAVLink failed: %s", strerror(errno));
+        }
+    }
 #else
+    /* Adopt the autopilot's UTC date if ours predates 1 September 2026 UTC. */
     const time_t earliest_valid_time = 1788220800;
     mavlink_system_time_t time;
     uint64_t unix_us;
@@ -3485,6 +3592,9 @@ static void process_message(struct ca_mavlink_server *server,
     survey_message(server,message);
 #if APCAM_MAVLINK_QUIET_REPEATS
     if (message->msgid == MAVLINK_MSG_ID_HEARTBEAT) heard_relayed_gcs(server, route, message);
+#endif
+#if APCAM_HAVE_CLOCK_SOURCES
+    if (message->msgid == MAVLINK_MSG_ID_HEARTBEAT) heard_heartbeat_for_clock(server, message);
 #endif
     if (message->msgid == MAVLINK_MSG_ID_HEARTBEAT) update_binlog(server, true);
     if (message->msgid == MAVLINK_MSG_ID_FILE_TRANSFER_PROTOCOL) {

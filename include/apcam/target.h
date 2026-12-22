@@ -200,6 +200,20 @@
 #ifndef APCAM_HAVE_RECORDING_CAMERA
 #define APCAM_HAVE_RECORDING_CAMERA 0
 #endif
+/* A camera without a clock battery: its clock comes from the flight
+ * controller, from a ground station heard through it (MAVLink SYSTEM_TIME) or
+ * from the browser at login, the flight controller's time wins when they
+ * differ by more than 2 s, and the Status page says which set it. Otherwise
+ * only the flight controller's time is taken, by a clock still unset. */
+#ifndef APCAM_HAVE_CLOCK_SOURCES
+#define APCAM_HAVE_CLOCK_SOURCES 0
+#endif
+/* Recordings are named by local date and time like photos, and the photos
+ * and recordings of this start saved while the clock was unset take the
+ * dates they should have had once it is set. */
+#ifndef APCAM_HAVE_DATED_FILES
+#define APCAM_HAVE_DATED_FILES 0
+#endif
 /* /video2 always carries the thermal lens: there is no thermal/main swap. */
 #ifndef APCAM_STREAM2_THERMAL
 #define APCAM_STREAM2_THERMAL 0

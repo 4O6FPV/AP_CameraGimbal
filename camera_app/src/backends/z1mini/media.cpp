@@ -15,6 +15,8 @@
 #include "camera_app/video_metadata.h"
 #include "camera_app/video_fov.h"
 #include "camera_app/log.h"
+#include "camera_app/clock_source.h"
+#include "camera_app/early_files.h"
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -95,6 +97,10 @@ struct APC_Media_Z1Mini_State {
     uint64_t pts_offset, thermal_pts_offset, last_pts[3];
     struct ca_exposure exposure;
     ca_tracking_frame tracking;
+    /* Photos and recordings saved while the clock was unset, re-dated once it
+     * is set; early_recording: the open recording's number there, or 0. */
+    struct ca_early_files *early = nullptr;
+    unsigned early_recording = 0;
 
     APC_Media_Z1Mini *owner = nullptr;
 };
@@ -132,6 +138,9 @@ public:
         pthread_mutex_unlock(&_state->lock); return frame.timestamp_ms!=0;
     }
     void recording_settings(const struct ca_config *settings) override;
+#if APCAM_HAVE_DATED_FILES
+    void periodic(uint64_t) override { if (_state) ca_early_files_periodic(_state->early); }
+#endif
     int set_recording(bool active) override;
     bool recording() const override;
     const char * recording_path() const override;
@@ -389,6 +398,28 @@ static void *receiver(void *opaque)
     }
     return NULL;
 }
+#if APCAM_HAVE_DATED_FILES
+/* One of a recording's files under a new name (re-dating, ca_early_files): an
+ * open file through its writer, which then names later parts after it. */
+static int rename_early_recording(void *opaque, const char *from, const char *to, const struct timespec *ended)
+{
+    auto *m = static_cast<struct APC_Media_Z1Mini_State *>(opaque);
+    pthread_mutex_lock(&m->lock);
+    struct ca_mp4 *writer = NULL;
+    if (m->mp4 && !strcmp(m->path, from)) writer = m->mp4;
+    else if (m->thermal_mp4 && ((m->thermal_path[0] && !strcmp(m->thermal_path, from)) ||
+                                (!m->mp4 && !strcmp(m->path, from)))) writer = m->thermal_mp4;
+    const int result = writer ? ca_mp4_rename(writer, to) : ca_mp4_rename_files(from, to, 0, ended);
+    const int saved = errno;
+    if (result == 0) {
+        if (!strcmp(m->path, from)) snprintf(m->path, sizeof(m->path), "%s", to);
+        if (!strcmp(m->thermal_path, from)) snprintf(m->thermal_path, sizeof(m->thermal_path), "%s", to);
+    }
+    pthread_mutex_unlock(&m->lock);
+    errno = saved;
+    return result;
+}
+#endif
 int APC_Media_Z1Mini::init(const struct ca_media_config *c)
 {
     if (!c || !c->backend || strcmp(c->backend, APCAM_NAME) ||
@@ -417,6 +448,10 @@ int APC_Media_Z1Mini::init(const struct ca_media_config *c)
     atomic_store(&m->zoom.desired, CA_Z1_ZOOM_NONE);
     atomic_store(&m->zoom.applied, CA_Z1_ZOOM_NONE);
     pthread_mutex_init(&m->lock, NULL);
+#if APCAM_HAVE_DATED_FILES
+    m->early = ca_early_files_create(rename_early_recording, m);
+    if (!m->early) ca_log("files saved before the clock is set will keep their dates: %s", strerror(errno));
+#endif
     pthread_mutex_init(&m->photo_lock, NULL);
     pthread_mutex_init(&m->photo_reply_lock, NULL);
     {
@@ -483,12 +518,23 @@ int APC_Media_Z1Mini::set_recording(bool active)
         const bool rgb = camera != CA_RECORD_THERMAL, thermal = camera != CA_RECORD_RGB;
         if (!rgb && !atomic_load(&m->thermal_seen)) { errno = ENODATA; result = -1; goto done; }
         if (ca_mkdir_p_mounted(m->config.record_root, 0755) < 0) { result = -1; goto done; }
-        struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
         char base[PATH_MAX];
+#if APCAM_HAVE_DATED_FILES
+        /* Named like photos, by local date and time: _C the RGB camera, _I the
+         * thermal camera. */
+        struct ca_clock_pair started;
+        ca_clock_pair_now(&started);
+        const struct timespec now = started.realtime;
+        int n = ca_recording_base(base, sizeof(base), m->config.record_root, &now) < 0 ? -1 : (int)strlen(base);
+        int rgb_n = snprintf(m->path, sizeof(m->path), "%s%s.%s", base, rgb ? "_C" : "_I",
+                             ca_video_recording_extension());
+#else
+        struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
         int n = snprintf(base, sizeof(base), "%s/Z1_%lld_%09ld", m->config.record_root, (long long)now.tv_sec,
                          now.tv_nsec);
         int rgb_n = snprintf(m->path, sizeof(m->path), "%s%s.%s", base, rgb ? "" : "_I",
                              ca_video_recording_extension());
+#endif
         int thermal_n = rgb && thermal ? snprintf(m->thermal_path, sizeof(m->thermal_path), "%s_I.%s", base,
                                                   ca_video_recording_extension())
                                        : 0;
@@ -525,11 +571,27 @@ int APC_Media_Z1Mini::set_recording(bool active)
 #endif
         atomic_store(&m->recording, true);
         ca_log("Z1 recording started: %s%s%s", m->path, m->thermal_path[0] ? " and " : "", m->thermal_path);
+#if APCAM_HAVE_DATED_FILES
+        m->early_recording = 0;
+        if (!ca_clock_valid(now.tv_sec)) {
+            const char *const paths[2] = {m->path, m->thermal_path};
+            m->early_recording = ca_early_files_recording(m->early, m->config.record_root, base, paths,
+                                                          m->thermal_path[0] ? 2U : 1U, &started);
+        }
+#endif
     } else {
         result = m->mp4 ? ca_mp4_close(m->mp4) : 0;
         m->mp4 = NULL;
         if (close_thermal_recording(m) < 0) result = -1;
         atomic_store(&m->recording, false);
+#if APCAM_HAVE_DATED_FILES
+        if (m->early_recording) {
+            struct ca_clock_pair ended;
+            ca_clock_pair_now(&ended);
+            ca_early_files_recording_ended(m->early, m->early_recording, &ended);
+            m->early_recording = 0;
+        }
+#endif
     }
 done:
     pthread_mutex_unlock(&m->lock); return result;
@@ -643,7 +705,13 @@ int APC_Media_Z1Mini::capture_photo(enum ca_photo_scope s)
         return -1;
     }
     struct timespec captured_at;
+#if APCAM_HAVE_DATED_FILES
+    struct ca_clock_pair taken;
+    ca_clock_pair_now(&taken);
+    captured_at = taken.realtime;
+#else
     clock_gettime(CLOCK_REALTIME, &captured_at);
+#endif
     struct ca_metadata pose;
     ca_metadata_snapshot(&pose);
     pthread_mutex_lock(&m->photo_reply_lock);
@@ -684,6 +752,11 @@ int APC_Media_Z1Mini::capture_photo(enum ca_photo_scope s)
                                     photos[slot].size, &captured_at, path, sizeof(path), &calibrated) == 0) {
                 saved++;
                 ca_log("Photo saved: %s (%zu bytes)", path, photos[slot].size);
+#if APCAM_HAVE_DATED_FILES
+                if (!ca_clock_valid(captured_at.tv_sec))
+                    ca_early_files_photo(m->early, m->config.capture_root, slot ? 'I' : 'C', path, &taken,
+                                         &calibrated);
+#endif
             } else {
                 failure = errno;
                 ca_log("Photo not saved: %s: %s", name,
@@ -727,6 +800,10 @@ void APC_Media_Z1Mini::shutdown()
 {
     auto *m = _state;
     if (!m) return;
+#if APCAM_HAVE_DATED_FILES
+    ca_early_files_destroy(m->early);
+    m->early = nullptr;
+#endif
     atomic_store(&m->stop, true);
     if (m->started) pthread_join(m->thread, NULL);
     if (m->mp4) (void)ca_mp4_close(m->mp4);

@@ -46,6 +46,11 @@
 #define APCAM_HAVE_THERMAL_VIDEO 1
 /* Recordings keep the RGB camera, the thermal camera or both (REC_CAMERA). */
 #define APCAM_HAVE_RECORDING_CAMERA 1
+/* Its clock chip has no battery: the time is kept over a restart but lost at
+ * power-off, so it comes from the flight controller, a ground station or the
+ * browser, and files saved before it arrived are re-dated. */
+#define APCAM_HAVE_CLOCK_SOURCES 1
+#define APCAM_HAVE_DATED_FILES 1
 #define APCAM_HAVE_THERMAL_PALETTE 0
 #define APCAM_STREAM2_THERMAL 1
 #define APCAM_HAVE_LIDAR 0

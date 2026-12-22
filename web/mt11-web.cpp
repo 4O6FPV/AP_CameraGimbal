@@ -128,6 +128,9 @@
 #else
 #define WEB_LOGIN_TIME_SYNC 0
 #endif
+/* Status names what set the camera's clock (camera-app tracks it), and the
+ * web server tells camera-app when it set the clock from a browser. */
+#define WEB_CLOCK_SOURCES APCAM_HAVE_CLOCK_SOURCES
 #if APCAM_HAVE_THERMAL
 #define TARGET_TEXT(mt11, a8) mt11
 #else
@@ -2988,6 +2991,10 @@ done:
     return ok;
 }
 
+#if WEB_CLOCK_SOURCES
+static void note_browser_clock(void);
+#endif
+
 #if WEB_LOGIN_TIME_SYNC
 /* Whether the camera's clock is still unset since power-up: before
  * 1 September 2026 UTC, the date camera-app also requires before it takes the
@@ -3014,9 +3021,12 @@ static void sync_time_at_login(const APC_HTTPRequest *request, const char *peer)
     free(value);
     if (!sent || !camera_clock_unset()) return;
     char error[256];
-    if (sync_time_from_browser(request, error, sizeof(error)))
+    if (sync_time_from_browser(request, error, sizeof(error))) {
         log_message("camera time synchronized from browser at login by %s", peer);
-    else
+#if WEB_CLOCK_SOURCES
+        note_browser_clock();
+#endif
+    } else
         log_message("browser time at login not used for %s: %s", peer, error);
 }
 #endif
@@ -3777,7 +3787,9 @@ static bool send_local_command(const apcam_manual_packet &packet, apcam_manual_p
     // MT11 optical zoom and focus moves are synchronous and can exceed one
     // second. Renewals can queue behind them on the camera's control loop.
     const struct timeval timeout = packet.action == APCAM_GET_LIVE_STATUS ||
-                                   packet.action == APCAM_GET_RECORDING_STATUS ? timeval{0, 300000} : timeval{5, 0};
+                                   packet.action == APCAM_GET_RECORDING_STATUS ||
+                                   packet.action == APCAM_GET_CLOCK_STATUS ||
+                                   packet.action == APCAM_CLOCK_FROM_BROWSER ? timeval{0, 300000} : timeval{5, 0};
     APC_FileDescriptor socket_fd(socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0));
     int fd=socket_fd.get();
     if (fd<0 || setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout))<0 ||
@@ -3791,6 +3803,43 @@ static bool send_local_command(const apcam_manual_packet &packet, apcam_manual_p
     }
     return true;
 }
+
+#if WEB_CLOCK_SOURCES
+/* camera-app tracks where the clock came from; a browser's time arrives here. */
+static void note_browser_clock(void)
+{
+    const apcam_manual_packet note{.magic=APCAM_MANUAL_MAGIC, .action=APCAM_CLOCK_FROM_BROWSER};
+    apcam_manual_packet reply{};
+    char error[128];
+    if (!send_local_command(note, reply, error, sizeof(error)) || reply.result != 0)
+        log_message("camera-app not told the clock came from a browser: %s",
+                    reply.result != 0 ? strerror(-reply.result) : error);
+}
+
+/* What set the camera's clock, for Status; NULL while camera-app does not
+ * answer and the clock is set. */
+static const char *clock_source_text(void)
+{
+#if WEB_LOGIN_TIME_SYNC
+    if (camera_clock_unset()) return T(S_CLOCK_UNSET);
+#else
+    if (time(NULL) < (time_t)1788220800) return T(S_CLOCK_UNSET);
+#endif
+    const apcam_manual_packet query{.magic=APCAM_MANUAL_MAGIC, .action=APCAM_GET_CLOCK_STATUS};
+    apcam_manual_packet reply{};
+    char error[128];
+    if (!send_local_command(query, reply, error, sizeof(error)) || reply.result != 0) return NULL;
+    switch (reply.clock.source) {
+    case 0: return T(S_CLOCK_UNSET);
+    case 1: return T(S_CLOCK_KEPT);
+    case 2: return T(S_CLOCK_FLIGHT_CONTROLLER);
+    case 3: return T(S_CLOCK_GROUND_STATION);
+    case 4: return T(S_CLOCK_BROWSER);
+    case 5: return T(S_CLOCK_OTHER);
+    }
+    return NULL;
+}
+#endif
 
 static bool send_live_control(const APC_HTTPRequest *request, char *error,
                               size_t error_size, char acquired[33])
@@ -5435,6 +5484,10 @@ static char *render_page(const char *message, bool message_is_error, size_t *pag
     page.appendf("<tr><th>%s</th><td>", T(S_STATUS_WEB_SERVICE));
     page.appendf(T(S_STATUS_WEB_PID_RSS), (long)getpid(), web_rss);
     webroot.render(page, "status-time.html", {T(S_STATUS_TIME), now_text, csrf_token, T(S_STATUS_SYNC)});
+#if WEB_CLOCK_SOURCES
+    if (const char *source = clock_source_text())
+        page.appendf("<tr><th>%s</th><td id=clock-source>%s</td></tr>", T(S_STATUS_CLOCK_SOURCE), source);
+#endif
     page.appendf("<tr><th>%s</th><td>%s</td></tr>", T(S_STATUS_UPTIME), uptime_text);
 #if APCAM_TARGET == APCAM_TARGET_A8
     {
@@ -8726,6 +8779,9 @@ static void handle_request(int fd, const char *peer)
         } else if (strcmp(request.path, "/time/sync") == 0) {
             if (sync_time_from_browser(&request, error, sizeof(error))) {
                 log_message("camera time synchronized from browser by %s", peer);
+#if WEB_CLOCK_SOURCES
+                note_browser_clock();
+#endif
                 send_page(fd, T(S_TIME_SYNCED), false);
             } else {
                 log_message("browser time synchronization failed for %s: %s",

@@ -24,7 +24,12 @@ enum apcam_manual_action {
     APCAM_MANUAL_STOP,
     /* The recording state, which needs no lease: whoever started it (the web,
      * MAVLink or automatic recording). */
-    APCAM_GET_RECORDING_STATUS
+    APCAM_GET_RECORDING_STATUS,
+    /* Where the camera's clock came from (clock.source: enum ca_clock_source),
+     * and the web server's note that it set the clock from a browser. Neither
+     * needs a lease. */
+    APCAM_GET_CLOCK_STATUS,
+    APCAM_CLOCK_FROM_BROWSER
 };
 #define APCAM_RECORDING_ACTIVE 1U /* a recording is open */
 #define APCAM_RECORDING_SAVING 2U /* stopped, its files still closing */
@@ -36,6 +41,7 @@ struct apcam_manual_packet {
         /* APCAM_GET_RECORDING_STATUS replies: APCAM_RECORDING_* flags, and the
          * milliseconds since the recording started. */
         struct { uint32_t flags, elapsed_ms, reserved[2]; } recording;
+        struct { uint32_t source, reserved[3]; } clock;
     };
     float value;
     union { int32_t result; uint32_t sequence; }; // reply result or request motion sequence

@@ -3,6 +3,7 @@
 #endif
 #include "camera_app/manual_control.h"
 #include "camera_app/backend.h"
+#include "camera_app/clock_source.h"
 #include "camera_app/media.h"
 #include "camera_app/mavlink_server.h"
 #include "camera_app/log.h"
@@ -77,6 +78,19 @@ static int command(struct ca_manual_control *c, struct apcam_manual_packet *p)
         p->value = 0;
         return 0;
     }
+#if APCAM_HAVE_CLOCK_SOURCES
+    if (p->action == APCAM_GET_CLOCK_STATUS) {
+        p->clock = {};
+        p->clock.source = (uint32_t)ca_clock_source_get();
+        p->value = 0;
+        return 0;
+    }
+    if (p->action == APCAM_CLOCK_FROM_BROWSER) {
+        ca_clock_source_note(CA_CLOCK_BROWSER);
+        ca_log("camera clock set from a browser by the web server");
+        return 0;
+    }
+#endif
     if (ca_mavlink_server_survey_owns_gimbal(c->mavlink) &&
         (p->action == APCAM_MANUAL_ACQUIRE || p->action == APCAM_MANUAL_CENTER ||
          (p->action >= APCAM_MANUAL_LEFT && p->action <= APCAM_MANUAL_DOWN))) return -EBUSY;

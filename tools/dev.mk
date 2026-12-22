@@ -182,6 +182,7 @@ z2mini-thermal-dump-test:
 z2mini-test: z1mini-test-headers z2mini-thermal-dump-test
 	$(MAKE) -C camera_app z2mini-capture-test Z1MINI_AX_SDK_INCLUDE='$(Z1MINI_AX_SDK_INCLUDE)'
 	$(MAKE) -C camera_app z2mini-uart2-test
+	$(MAKE) -C camera_app z2mini-clock-test
 	+python3 tests/test_z1mini.py --model z2mini
 	+python3 web/tests/test_z1mini_upgrade.py --model z2mini
 	python3 tests/test_z1mini_4k.py --model z2mini
@@ -194,6 +195,7 @@ z2mini-test: z1mini-test-headers z2mini-thermal-dump-test
 	python3 tests/test_z2mini_zoom.py
 	python3 tests/test_z2mini_record.py
 	python3 tests/test_z2mini_mavlink_info.py
+	python3 tests/test_z2mini_time.py
 
 .PHONY: z1mini-overlay-test
 z1mini-overlay-test:

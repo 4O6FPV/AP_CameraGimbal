@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #ifdef __APPLE__
 #include <sys/mount.h>
 #else
@@ -721,6 +722,70 @@ fail:;
     free(path);
     errno = saved_errno;
     return -1;
+}
+
+/* A recording's part: path itself for the first, then <stem>_partNNNN<extension>
+ * as roll_file names it. */
+static char *part_path(const char *path, unsigned part)
+{
+    if (part <= 1U) return strdup(path);
+    const char *slash = strrchr(path, '/');
+    const char *extension = strrchr(path, '.');
+    if (!extension || (slash && extension < slash)) extension = path + strlen(path);
+    const size_t stem = (size_t)(extension - path);
+    char *result = NULL;
+    if (stem > INT_MAX || asprintf(&result, "%.*s_part%04u%s", (int)stem, path, part, extension) < 0) return NULL;
+    return result;
+}
+
+int ca_mp4_rename_files(const char *from, const char *to, unsigned parts, const struct timespec *modified)
+{
+    if (!from || !to || !*from || !*to) { errno = EINVAL; return -1; }
+    for (unsigned part = 1; parts == 0U || part <= parts; part++) {
+        char *old_name = part_path(from, part), *new_name = part_path(to, part);
+        int result = old_name && new_name ? 0 : -1;
+        /* rename() would replace a file of that name. */
+        if (result == 0 && access(new_name, F_OK) == 0) { errno = EEXIST; result = -1; }
+        if (result == 0) result = rename(old_name, new_name);
+        const int saved_errno = errno;
+        if (result == 0 && modified) {
+            const struct timespec times[2] = {*modified, *modified};
+            (void)utimensat(AT_FDCWD, new_name, times, 0);
+        }
+        free(old_name);
+        free(new_name);
+        if (result == 0) continue;
+        /* The first file must be there; after it, the parts that exist. */
+        if (saved_errno == ENOENT && part > 1U) {
+            if (parts == 0U) break;
+            continue;
+        }
+        for (unsigned back = 1; back < part; back++) {
+            char *a = part_path(to, back), *b = part_path(from, back);
+            if (a && b && access(a, F_OK) == 0) (void)rename(a, b);
+            free(a);
+            free(b);
+        }
+        errno = saved_errno;
+        return -1;
+    }
+    return 0;
+}
+
+int ca_mp4_rename(struct ca_mp4 *writer, const char *path)
+{
+    if (!writer || !path) { errno = EINVAL; return -1; }
+    char *copy = strdup(path);
+    if (!copy) return -1;
+    if (ca_mp4_rename_files(writer->path, path, writer->part, NULL) < 0) {
+        const int saved_errno = errno;
+        free(copy);
+        errno = saved_errno;
+        return -1;
+    }
+    free(writer->path);
+    writer->path = copy;
+    return 0;
 }
 
 int ca_mp4_open(struct ca_mp4 **result, const char *path,

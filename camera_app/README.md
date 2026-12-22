@@ -211,6 +211,18 @@ selected flight controller and uses it to correct any camera date earlier than
 ignored, allowing it to acquire valid GPS time after startup. A camera clock
 already at or after that date is left unchanged.
 
+The Z2-Mini (`APCAM_HAVE_CLOCK_SOURCES`), whose clock chip has no battery,
+also takes `SYSTEM_TIME` from a ground station whose heartbeat it heard in
+the last 5 seconds, relayed by the flight controller or connected directly
+(QGroundControl sends it on connecting, Mission Planner on its
+`System_Time` action), unless the flight controller's time set the clock;
+and the flight controller's time replaces a valid clock more than 2 s away.
+The local command `APCAM_GET_CLOCK_STATUS` reports what set the clock for the
+web Status page. Host and SITL builds set no clock unless
+`CAMERA_APP_SET_CLOCK=1`. With `APCAM_HAVE_DATED_FILES`, recordings are named
+by local date and time like photos, and the photos and recordings of this
+power-on saved while the clock was unset are re-dated once it is set.
+
 MT11, A8 and ZR10 also request time from a connected UniGCS client using
 private command `0x91` once per second while the camera clock is invalid.
 UniGCS sends local calendar time, so the camera's configured timezone must

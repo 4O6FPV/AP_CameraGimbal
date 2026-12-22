@@ -466,6 +466,13 @@ enum string_id {
     S_STATUS_WEB_PID_RSS,
     S_STATUS_TIME,
     S_STATUS_SYNC,
+    S_STATUS_CLOCK_SOURCE,
+    S_CLOCK_UNSET,
+    S_CLOCK_KEPT,
+    S_CLOCK_FLIGHT_CONTROLLER,
+    S_CLOCK_GROUND_STATION,
+    S_CLOCK_BROWSER,
+    S_CLOCK_OTHER,
     S_STATUS_UPTIME,
     S_STATUS_UPTIME_FORMAT,
     S_STATUS_CPU,
@@ -1310,6 +1317,13 @@ static constexpr Translations translations = [] {
     result[S_STATUS_WEB_PID_RSS] = {"PID %ld, RSS %ld KiB", "PID %ld，RSS %ld KiB", "PID %ld、RSS %ld KiB"};
     result[S_STATUS_TIME] = {"Time", "时间", "時刻"};
     result[S_STATUS_SYNC] = {"Sync", "同步", "同期"};
+    result[S_STATUS_CLOCK_SOURCE] = {"Time set by", "时间来源", "時刻の設定元"};
+    result[S_CLOCK_UNSET] = {"Not set yet. The flight controller sets it once its GPS has a fix, a ground station sets it through the flight controller, and your browser sets it when you log in.", "尚未设置。飞控在 GPS 定位后设置时间，地面站可经飞控设置，您登录时浏览器也会设置。", "未設定です。GPS が測位するとフライトコントローラーが、フライトコントローラー経由で地上局が、ログイン時にはブラウザーが設定します。"};
+    result[S_CLOCK_KEPT] = {"The camera's own clock, kept over a restart", "相机自身的时钟（重启后保留）", "カメラ自身の時計（再起動後も保持）"};
+    result[S_CLOCK_FLIGHT_CONTROLLER] = {"The flight controller", "飞控", "フライトコントローラー"};
+    result[S_CLOCK_GROUND_STATION] = {"A ground station", "地面站", "地上局"};
+    result[S_CLOCK_BROWSER] = {"Your browser", "您的浏览器", "お使いのブラウザー"};
+    result[S_CLOCK_OTHER] = {"Set on the camera", "在相机上设置", "カメラ上で設定"};
     result[S_STATUS_UPTIME] = {"Uptime", "运行时间", "稼働時間"};
     result[S_STATUS_UPTIME_FORMAT] = {"%u d %02u:%02u:%02u", "%u 天 %02u:%02u:%02u", "%u 日 %02u:%02u:%02u"};
     result[S_STATUS_CPU] = {"CPU", "CPU", "CPU"};

@@ -105,7 +105,12 @@ After two minutes open `http://192.168.144.108/` and log in as
    recording saves two files with one name, the thermal one (640x480)
    ending `_I`; at **Thermal camera**, the thermal file alone.
 7. After a power cycle, logging in sets the camera's clock: **Status** shows
-   the right time without **Sync**.
+   the right time without **Sync**, and **Time set by** shows **Your
+   browser**. With Mission Planner connected to the flight controller and no
+   login yet, **Actions**, `System_Time`, **Do Action** sets it instead
+   (**A ground station**); with a GPS fix, **The flight controller**. A
+   recording that started by itself before then is renamed to the date and
+   time it started.
 8. Inverted mounting (**Parameters**, then restart the camera app) gives
    upright video and correct pan and tilt.
 9. A flight controller moves the gimbal, connected by Ethernet (MAVLink on

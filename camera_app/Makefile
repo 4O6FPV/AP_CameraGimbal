@@ -186,7 +186,7 @@ MEDIA_LIBS := $(VENDOR_LIB_DIR)/libss_mpi.a $(VENDOR_LIB_DIR)/libsecurec.a \
 MISB_SOURCES := src/protocol/calibration.cpp src/recording/misb.cpp src/recording/misb_ts.cpp
 COMMON_SOURCES := $(if $(XFROBOT_GCU),src/protocol/xfrobot_server.cpp) src/main.cpp \
 	src/config.cpp \
-	src/log.cpp src/recording/binlog.cpp src/recording/system_stats.cpp src/protocol/manual_control.cpp \
+	src/log.cpp src/clock_source.cpp src/recording/binlog.cpp src/recording/system_stats.cpp src/protocol/manual_control.cpp \
 	src/media/autofocus.cpp src/media/media.cpp src/media/overlay.cpp src/media/tracking.cpp \
 	src/protocol/mavlink.cpp \
 	src/protocol/mavlink_server.cpp src/protocol/camera_definition.cpp src/protocol/camera_ftp.cpp \
@@ -202,7 +202,7 @@ COMMON_SOURCES := $(if $(XFROBOT_GCU),src/protocol/xfrobot_server.cpp) src/main.
 	src/protocol/private_uart.cpp \
 	src/recording/recorder_state.cpp \
 	src/recording/raw_thermal.cpp src/streaming/thermal_stream.cpp \
-	src/recording/still.cpp \
+	src/recording/still.cpp src/recording/early_files.cpp \
 	src/recording/metadata.cpp \
 	src/recording/video_metadata.cpp $(MISB_SOURCES) \
 	$(CONTROL_DIR)/control.cpp \
@@ -470,6 +470,29 @@ $(MAVLINK_TEST_TARGET): tests/test_mavlink.cpp src/protocol/mavlink.cpp \
                         $(MAVLINK_DEPS)
 	$(call progress,Linking $@)
 	$(HOST_CXX) $(CPPFLAGS) $(APP_CXXFLAGS) -o $@ $(filter %.cpp,$^) -lm
+
+# Z2-Mini clock rules and re-dating (APCAM_HAVE_CLOCK_SOURCES, APCAM_HAVE_DATED_FILES).
+Z2MINI_TEST_CPPFLAGS = -Ibuild -I../include -DAPCAM_TARGET=APCAM_TARGET_Z2_MINI -Iinclude -Isrc/backends/z1mini $(MAVLINK_CPPFLAGS)
+build/tests/test_early_files: tests/test_early_files.cpp src/recording/early_files.cpp src/recording/still.cpp \
+		src/recording/metadata.cpp src/protocol/calibration.cpp $(APCAM_HEADERS)
+	mkdir -p build/tests
+	$(call progress,Linking $@)
+	$(HOST_CXX) $(Z2MINI_TEST_CPPFLAGS) $(APP_CXXFLAGS) -o $@ $(filter %.cpp,$^) -lpthread -lm
+build/tests/test_mavlink_time_z2mini: tests/test_mavlink_time_z2mini.cpp src/protocol/mavlink_server.cpp \
+		src/protocol/mavlink.cpp $(MAVLINK_DEPS)
+	mkdir -p build/tests
+	$(call progress,Linking $@)
+	$(HOST_CXX) $(Z2MINI_TEST_CPPFLAGS) $(APP_CXXFLAGS) -ffunction-sections -fdata-sections \
+		-Wl,--gc-sections -o $@ $< src/protocol/mavlink.cpp -lm
+build/tests/test_clock_source: tests/test_clock_source.cpp src/clock_source.cpp $(APCAM_HEADERS)
+	mkdir -p build/tests
+	$(call progress,Linking $@)
+	$(HOST_CXX) $(Z2MINI_TEST_CPPFLAGS) $(APP_CXXFLAGS) -o $@ $< -lpthread
+.PHONY: z2mini-clock-test
+z2mini-clock-test: build/tests/test_early_files build/tests/test_mavlink_time_z2mini build/tests/test_clock_source
+	./build/tests/test_clock_source
+	./build/tests/test_early_files
+	./build/tests/test_mavlink_time_z2mini
 
 tests/test_mavlink_time: tests/test_mavlink_time.cpp src/protocol/mavlink_server.cpp \
                         src/protocol/mavlink.cpp $(MAVLINK_DEPS)

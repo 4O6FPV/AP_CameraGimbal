@@ -56,10 +56,34 @@ Install, check and recover the camera with the numbered steps in
   thermal one ending `_I`. A thermal-only recording starts once thermal video
   is running; beside an RGB recording, the thermal file is removed if no
   thermal video came. A change applies from the next recording.
-- The camera keeps no time while off. A login on the web pages sets its clock
-  from the browser's when the clock has not been set since power-up (before
-  1 September 2026); otherwise camera-app takes the flight controller's GPS
-  time (`SYSTEM_TIME`), and **Sync** on the Status page sets it at any time.
+- The camera keeps no time while off: its clock chip has no battery, so the
+  time survives a restart but not a power-off (the system writes the clock to
+  the chip every minute, and every start after a power-off began in 1970). The
+  time comes from, in order of trust:
+  - the flight controller's `SYSTEM_TIME` (its GPS time; camera-app asks for
+    it once a second): it sets a clock not set since power-up (before 1
+    September 2026) and replaces one more than 2 s away;
+  - a ground station's `SYSTEM_TIME`, relayed by the flight controller or
+    sent to the camera directly, from a component whose heartbeat says it is
+    a ground station: QGroundControl sends it on connecting, Mission Planner
+    on Flight Data, Actions, `System_Time`, Do Action. It sets the clock the
+    same way, unless the flight controller's time set it;
+  - the browser: a login sets the clock when it is not set, and **Sync** on
+    the Status page sets it at any time.
+  **Status** shows what set it (**Time set by**). Host and SITL builds never
+  set the computer's clock (a test gives camera-app a clock of its own with
+  `CAMERA_APP_SET_CLOCK=1` and `tests/fake_clock.c`).
+- Recordings are named like photos, by local date and time:
+  `2026-12-22_00-39-58_879_C.ts` from the RGB camera, `..._I.ts` from the
+  thermal camera. Photos and recordings saved while the clock was unset (an
+  automatic recording that started before the GPS had a fix) are re-dated in
+  the background once the clock is set in the same power-on: photos get the
+  name, day folder, EXIF and XMP dates and file time of when they were taken;
+  recordings, even one still recording, the name of when they started (with
+  their `_partNNNN` continuations) and, once ended, the file time of their
+  end. The per-frame UTC times in a recording's own telemetry (MISB KLV) from
+  before the clock was set are left as recorded. Files from an earlier
+  power-on that never got the time keep their 1970 dates.
 - The colour camera's lens has a fixed focus (6 mm, f/1.0): there is no focus
   motor (the ISP's continuous autofocus has no parameters, and the lens
   driver does not open), so close objects are soft whatever the software

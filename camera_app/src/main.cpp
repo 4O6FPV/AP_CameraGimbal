@@ -19,6 +19,7 @@
 #include "camera_app/manual_control.h"
 #include "camera_app/config.h"
 #include "camera_app/calibration.h"
+#include "camera_app/clock_source.h"
 #include "camera_app/video_metadata.h"
 #ifdef CAMERA_APP_ZT30_DEV
 #include "apcam/APC_ZT30_Config.h"
@@ -428,6 +429,9 @@ int APC_CameraApp::run(int argc, char **argv)
            ca_video_resolution_name(app_config.recording_resolution),
            app_config.position_targeting ? 1U : 0U,
            mavlink_tcp_port, mavlink_udp_port);
+#if APCAM_HAVE_CLOCK_SOURCES
+    ca_clock_source_init();
+#endif
 
     _started = true;
     install_signal_handlers();
@@ -759,6 +763,9 @@ int APC_CameraApp::run(int argc, char **argv)
             return result;
         }
         ca_backend_periodic(_backend);
+#if APCAM_HAVE_CLOCK_SOURCES
+        ca_clock_source_periodic();
+#endif
         ca_media_periodic(_media);
         ca_mavlink_server_periodic(_mavlink_server);
 #if APCAM_HAVE_SIYI

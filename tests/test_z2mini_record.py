@@ -254,9 +254,11 @@ with tempfile.TemporaryDirectory(prefix='z2mini-record-') as directory:
         status, body = page(webport, '/photo/capture', {'csrf': '0' * 64})
         assert status == 403 and len(list(captures.glob('*/*.jpg'))) == len(before) + 2, (status, body)
 
-        # RGB, the default: one file, the RGB camera's.
+        # RGB, the default: one file, the RGB camera's, named by date and time
+        # like the photos (the host's clock is set).
         files = record(webport, csrf)
-        assert len(files) == 1 and not files[0].name.endswith('_I.ts'), files
+        assert len(files) == 1 and files[0].name.endswith('_C.ts'), files
+        assert re.fullmatch(r'20\d\d-\d\d-\d\d_\d\d-\d\d-\d\d_\d{3}_C\.ts', files[0].name), files
         assert video_size(files[0]) == (1920, 1080), files
 
         # Both, saved while camera-app runs: from the next recording, two files
@@ -264,7 +266,7 @@ with tempfile.TemporaryDirectory(prefix='z2mini-record-') as directory:
         write_config('both')
         time.sleep(1.5)
         files = record(webport, csrf)
-        assert len(files) == 2 and files[0].stem + '_I' == files[1].stem, files
+        assert len(files) == 2 and files[0].name.endswith('_C.ts') and files[1].name == files[0].name[:-5] + '_I.ts', files
         assert video_size(files[0]) == (1920, 1080) and video_size(files[1]) == (640, 480), files
         assert f'Z1 recording started: {files[0]} and {files[1]}' in log(), log()[-2000:]
 

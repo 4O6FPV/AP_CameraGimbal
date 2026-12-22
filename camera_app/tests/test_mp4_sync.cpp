@@ -199,6 +199,54 @@ int main(int argc, char **argv)
     hold_first_only = false;
     unsetenv("CAMERA_APP_RECORD_SEGMENT_BYTES");
 
+    /* Re-dating renames an open recording: the parts it has go to the new
+     * name, and later parts take it. Closed, the files move with the time
+     * given; a name already taken moves nothing. */
+    {
+        fat = true;
+        hold_sync = false;
+        assert(setenv("CAMERA_APP_RECORD_SEGMENT_BYTES", "65536", 1) == 0);
+        char dated[256], dated2[256], dated3[256], moved[256], moved2[256], moved3[256], part3_old[256];
+        snprintf(dated, sizeof(dated), "%s/2026-12-21_19-22-05_678_C.mp4", directory);
+        snprintf(dated2, sizeof(dated2), "%s/2026-12-21_19-22-05_678_C_part0002.mp4", directory);
+        snprintf(dated3, sizeof(dated3), "%s/2026-12-21_19-22-05_678_C_part0003.mp4", directory);
+        snprintf(moved, sizeof(moved), "%s/moved.mp4", directory);
+        snprintf(moved2, sizeof(moved2), "%s/moved_part0002.mp4", directory);
+        snprintf(moved3, sizeof(moved3), "%s/moved_part0003.mp4", directory);
+        snprintf(part3_old, sizeof(part3_old), "%s/video_part0003.mp4", directory);
+        assert(ca_mp4_open(&writer, path, 320, 240, 10) == 0);
+        for (unsigned i = 0; i < 1000 && access(part2, F_OK) < 0; i++)
+            assert(ca_mp4_write_video(writer, data, frame_length, 0, true, fov(88)) == 0);
+        assert(access(part2, F_OK) == 0 && access(part3_old, F_OK) < 0);
+        assert(ca_mp4_rename(writer, dated) == 0);
+        assert(access(path, F_OK) < 0 && access(part2, F_OK) < 0);
+        assert(access(dated, F_OK) == 0 && access(dated2, F_OK) == 0);
+        for (unsigned i = 0; i < 1000 && access(dated3, F_OK) < 0; i++)
+            assert(ca_mp4_write_video(writer, data, frame_length, 0, true, fov(88)) == 0);
+        assert(access(dated3, F_OK) == 0 && access(part3_old, F_OK) < 0);
+        assert(ca_mp4_close(writer) == 0);
+        const struct timespec ended = {1797900000, 250000000};
+        assert(ca_mp4_rename_files(dated, moved, 0, &ended) == 0);
+        const char *const moved_files[] = {moved, moved2, moved3};
+        for (const char *name : moved_files) {
+            assert(stat(name, &st) == 0 && st.st_size > 0);
+            assert(st.st_mtim.tv_sec == ended.tv_sec && st.st_mtim.tv_nsec == ended.tv_nsec);
+        }
+        assert(access(dated, F_OK) < 0 && access(dated2, F_OK) < 0 && access(dated3, F_OK) < 0);
+        int taken = open(dated2, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+        assert(taken >= 0);
+        close(taken);
+        errno = 0;
+        assert(ca_mp4_rename_files(moved, dated, 0, NULL) < 0 && errno == EEXIST);
+        assert(access(moved, F_OK) == 0 && access(moved2, F_OK) == 0 && access(moved3, F_OK) == 0 &&
+               access(dated, F_OK) < 0);
+        errno = 0;
+        assert(ca_mp4_rename_files(path, dated, 0, NULL) < 0 && errno == ENOENT);
+        unlink(moved); unlink(moved2); unlink(moved3); unlink(dated2);
+        fat = false;
+        unsetenv("CAMERA_APP_RECORD_SEGMENT_BYTES");
+    }
+
     /* A card that stalls for longer than the limit costs frames, not the
      * recording: the producer never waits and writing resumes at an IDR. */
     hold_sync = true;
@@ -295,6 +343,6 @@ int main(int argc, char **argv)
     unlink(path);
     rmdir(directory);
     free(data);
-    puts("PASS blocked background sync: frame progress, bounded requests, download locks, stall drops, close and I/O failure");
+    puts("PASS blocked background sync: frame progress, bounded requests, download locks, stall drops, close and I/O failure; renaming a recording and its parts");
     return 0;
 }
