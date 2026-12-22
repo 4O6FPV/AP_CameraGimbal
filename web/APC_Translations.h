@@ -570,6 +570,7 @@ enum string_id {
     S_LIVE_PTZ,
     S_LIVE_ENABLE_MANUAL,
     S_LIVE_MANUAL_NOTICE,
+    S_LIVE_MANUAL_NOTICE_SHARED,
     S_LIVE_CENTRE,
     S_LIVE_RATE,
     S_LIVE_ZOOM,
@@ -1430,6 +1431,9 @@ static constexpr Translations translations = [] {
     result[S_LIVE_PTZ] = {"Pan, tilt and zoom", "水平转动、俯仰与变焦", "パン・チルト・ズーム"};
     result[S_LIVE_ENABLE_MANUAL] = {"Enable manual gimbal control", "启用手动云台控制", "ジンバルの手動操作を有効にする"};
     result[S_LIVE_MANUAL_NOTICE] = {"Manual control temporarily blocks other gimbal commands and pauses ROI tracking. It clears on camera app restart or reboot, and expires if this page disconnects. Direction buttons send bounded 180 ms pulses and always issue a stop.", "手动控制会暂时阻止其他云台命令并暂停 ROI 跟踪。重启相机应用或相机后将清除，页面断开连接后会过期。方向按钮发送限定为 180 ms 的脉冲，并且始终会随后发送停止命令。", "手動操作中は他のジンバルコマンドと ROI 追跡を一時停止します。アプリやカメラの再起動、ページの切断で解除されます。方向ボタンは 180 ms に制限したパルスを送り、必ず停止コマンドを送信します。"};
+    result[S_LIVE_MANUAL_NOTICE_SHARED] = {"Manual control keeps the gimbal while the flight controller only holds its aim; a flight controller command that moves the gimbal takes it back. Zoom works without manual control. Control clears on camera app restart or reboot, and expires if this page disconnects. Direction buttons send bounded 180 ms pulses and always issue a stop.",
+                                           "飞控仅保持原指向时，手动控制保持不变；飞控发出转动云台的命令时会收回控制。变焦无需启用手动控制。重启相机应用或相机后控制将清除，页面断开连接后会过期。方向按钮发送限定为 180 ms 的脉冲，并且始终会随后发送停止命令。",
+                                           "フライトコントローラーが向きを保持しているだけなら手動操作は続きます。ジンバルを動かすコマンドが届くと、操作はフライトコントローラーに戻ります。ズームは手動操作なしで使えます。アプリやカメラの再起動、ページの切断で解除されます。方向ボタンは 180 ms に制限したパルスを送り、必ず停止コマンドを送信します。"};
     result[S_LIVE_CENTRE] = {"Centre", "回中", "センター"};
     result[S_LIVE_RATE] = {"Command rate", "控制速率", "操作速度"};
     result[S_LIVE_ZOOM] = {"Zoom", "变焦", "ズーム"};

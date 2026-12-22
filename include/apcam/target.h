@@ -300,4 +300,11 @@
 #ifndef APCAM_MAVLINK_ENDS_MANUAL
 #define APCAM_MAVLINK_ENDS_MANUAL 0
 #endif
+/* 1: the Live page zooms without manual gimbal control, for cameras whose
+ * zoom moves no gimbal and needs no lens time (digital zoom): any live view
+ * may zoom, with the lease or without. 0: zoom needs the lease, like pan and
+ * tilt. */
+#ifndef APCAM_ZOOM_WITHOUT_MANUAL
+#define APCAM_ZOOM_WITHOUT_MANUAL 0
+#endif
 #endif

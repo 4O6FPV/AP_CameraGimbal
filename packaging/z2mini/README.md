@@ -30,9 +30,14 @@ Install, check and recover the camera with the numbered steps in
   JPEG encoder only when one is asked for. On one Z2-Mini a capture from
   Mission Planner, through the flight controller, saved both JPEGs.
 - Digital zoom to 8x on the live 1080p stream (`/video1` and the Live page),
-  from the Live page's **Zoom** slider (with manual control enabled), MAVLink
-  (`MAV_CMD_SET_CAMERA_ZOOM`: range, step and continuous; the `CAM_ZOOM`
-  camera parameter) or a ground station's zoom buttons. The capture helper
+  from the Live page's **Zoom** slider, MAVLink (`MAV_CMD_SET_CAMERA_ZOOM`:
+  range, step and continuous, as ArduPilot's `RCx_OPTION` 167 sends; the
+  `CAM_ZOOM` camera parameter) or a ground station's zoom buttons. Zoom moves
+  no gimbal, so none of these needs **Enable manual gimbal control**: the
+  slider works with the box unticked while the flight controller aims, and
+  MAVLink zoom works whether the box is ticked or not. The slider follows a
+  zoom from anywhere, and the newest request wins: a slider move stops a
+  continuous MAVLink zoom. The capture helper
   scales the middle of each 4K frame to 1080p with the AX620A's IVPS engine
   (`AX_IVPS_CropResize`), so up to 2x it loses no detail; at 8x it is 480 x
   270 sensor pixels. 1080p recordings record what Live shows; 4K recordings

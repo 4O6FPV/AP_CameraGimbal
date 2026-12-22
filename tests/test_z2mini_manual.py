@@ -89,6 +89,8 @@ fixture.taken = true;
 await wait(() => !enable.checked);
 assert(status.textContent === 'TAKEN', 'status ' + status.textContent);
 assert(right.disabled, 'arrows still enabled');
+// Zoom needs no manual control: its slider stays on.
+assert(!document.getElementById('live-zoom').disabled, 'zoom slider disabled after the takeover');
 assert(fixture.posts.includes('release 0123456789abcdef0123456789abcdef'), 'no release ' + fixture.posts);
 assert(!window.errors.length, window.errors.join('; '));
 """
@@ -110,7 +112,7 @@ def browser_check(page, script, root):
                                         throw new Error('condition timed out'); };
       try { CHECKS; out.textContent = 'PASS'; } catch (error) { out.textContent = 'FAIL ' + error.stack; }
     })();</script>""".replace('CHECKS', BROWSER_CHECKS)
-    inline = f'<script data-csrf="test" data-zoom-async="1" data-hevc="0">{script}</script>'
+    inline = f'<script data-csrf="test" data-zoom-async="1" data-hevc="0" data-zoom-free="1">{script}</script>'
     document = document.replace('</body>', '<script>' + BROWSER_SETUP + '</script>' + inline + result + '</body>')
     fixture = root/'live.html'
     fixture.write_text(document)
@@ -256,6 +258,9 @@ with tempfile.TemporaryDirectory(prefix='z2mini-manual-') as directory:
                 time.sleep(.05)
         assert status == 200, live
         csrf = re.search(r'data-csrf="([0-9a-f]+)"', live)[1]
+        # The note under the box says what takes control back, and that zoom needs none.
+        assert ('Manual control keeps the gimbal while the flight controller only holds its aim; a flight controller '
+                'command that moves the gimbal takes it back. Zoom works without manual control.') in live, live
 
         # The flight controller holds 30 degrees down; the gimbal goes there.
         hold(1.5, attitude(-30))

@@ -91,6 +91,18 @@ static int command(struct ca_manual_control *c, struct apcam_manual_packet *p)
         return 0;
     }
 #endif
+#if APCAM_ZOOM_WITHOUT_MANUAL
+    /* Digital zoom moves no gimbal: any live view zooms, with the lease or
+     * without, while the flight controller or the browser aims. */
+    if (p->action == APCAM_MANUAL_ZOOM) {
+        if (!isfinite(p->value) || p->value < 1 || p->value > APCAM_ZOOM_CONTROL_MAX)
+            return -EINVAL;
+        c->executing = true;
+        const int result = ca_backend_set_zoom(c->backend, p->value);
+        c->executing = false;
+        return result ? -EIO : 0;
+    }
+#endif
     if (ca_mavlink_server_survey_owns_gimbal(c->mavlink) &&
         (p->action == APCAM_MANUAL_ACQUIRE || p->action == APCAM_MANUAL_CENTER ||
          (p->action >= APCAM_MANUAL_LEFT && p->action <= APCAM_MANUAL_DOWN))) return -EBUSY;

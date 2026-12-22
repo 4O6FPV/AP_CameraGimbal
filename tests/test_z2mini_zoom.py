@@ -3,9 +3,11 @@
 fake native helper that speaks the zoom protocol (see native.h), the web
 server and MAVLink.
 
-The web Live page offers the zoom slider up to 8x; a zoom from it, or from a
-ground station's MAV_CMD_SET_CAMERA_ZOOM (range, step or continuous), reaches
-the helper as one request at a time and shows once the helper has applied it.
+The web Live page offers the zoom slider up to 8x, with manual gimbal control
+or without (digital zoom moves no gimbal; pan and tilt still need it); a zoom
+from it, or from a ground station's MAV_CMD_SET_CAMERA_ZOOM (range, step or
+continuous, with the browser's manual control held or not), reaches the
+helper as one request at a time and shows once the helper has applied it.
 A helper that cannot zoom turns zoom off; one that ends while zoomed leaves it
 off. The Photos and Live pages show the record button red while recording,
 with the recording's time, whoever started it; Live also takes photos."""
@@ -100,6 +102,11 @@ window.fetch = async (url, options = {}) => {
     if (fixture.photoFails) return {ok: false, status: 503, text: async () => 'No microSD card'};
     return {ok: true, text: async () => 'Photo captured and saved to the microSD card'};
   }
+  if (url === '/live/control') {
+    fixture.posts.push(options.body.get('action') + ' ' + options.body.get('value') + ' ' + options.body.get('lease'));
+    fixture.zoom = Number(options.body.get('value'));
+    return {ok: true, status: 200, text: async () => 'Command sent'};
+  }
   if (url === '/record/start' || url === '/record/stop') {
     fixture.posts.push(url + ' ' + options.body.get('csrf'));
     fixture.recording = url === '/record/start';
@@ -121,6 +128,17 @@ assert(button.getAttribute('formaction') === '/sensors/record/stop', 'form actio
 await wait(() => state.textContent === 'REC 01:04');
 // live.js runs beside it: the zoom from its own poll.
 await wait(() => document.getElementById('live-zoom-value').textContent === '2.5x');
+// Its zoom slider works with manual gimbal control off, sent with no lease;
+// the arrows stay off.
+const zoomSlider = document.getElementById('live-zoom');
+assert(!document.getElementById('manual-enable').checked && !zoomSlider.disabled, 'zoom slider disabled');
+assert(document.querySelector('[data-direction=right]').disabled, 'arrows enabled without manual control');
+zoomSlider.value = '4'; zoomSlider.dispatchEvent(new Event('input'));
+await wait(() => fixture.posts.includes('zoom 4.0 '));
+await sleep(600);
+assert(document.getElementById('live-zoom-value').textContent === '4.0x', 'zoom ' + document.getElementById('live-zoom-value').textContent);
+assert(document.getElementById('control-status').textContent === 'Command sent', document.getElementById('control-status').textContent);
+fixture.posts.length = 0;
 button.click();
 await wait(() => badge.hidden && button.textContent === 'Start recording' && !button.classList.contains('danger'));
 assert(fixture.posts.join() === '/record/stop test', 'posts ' + fixture.posts.join());
@@ -160,7 +178,8 @@ def browser_check(page, scripts, root):
                                         throw new Error('condition timed out'); };
       try { CHECKS; out.textContent = 'PASS'; } catch (error) { out.textContent = 'FAIL ' + error.stack; }
     })();</script>""".replace('CHECKS', BROWSER_CHECKS)
-    inline = ''.join(f'<script data-csrf="test" data-zoom-async="1" data-hevc="0">{script}</script>' for script in scripts)
+    inline = ''.join(f'<script data-csrf="test" data-zoom-async="1" data-hevc="0" data-zoom-free="1">{script}</script>'
+                     for script in scripts)
     document = document.replace('</body>', '<script>' + BROWSER_SETUP + '</script>' + inline + result + '</body>')
     fixture = root/'live.html'
     fixture.write_text(document)
@@ -327,6 +346,8 @@ with tempfile.TemporaryDirectory(prefix='z2mini-zoom-') as directory:
         # The zoom slider, to 8x, sent as it moves; nothing hides it.
         assert re.search(r'id=live-zoom type=range min=1 max=8 step=\.1', live), live
         assert 'data-zoom-async="1"' in live and '.zoom-row:has(#live-zoom){display:none}' not in live, live
+        # It zooms without manual gimbal control, and says so under the box.
+        assert 'data-zoom-free="1"' in live and 'Zoom works without manual control.' in live, live
         # The REC badge on the picture, and the record button under it.
         assert '<div class=live-frame><video id=live-video' in live and 'data-record-badge hidden' in live, live
         assert 'class="record-toggle" formaction=/sensors/record/start' in live and '/record.js' in live, live
@@ -341,24 +362,40 @@ with tempfile.TemporaryDirectory(prefix='z2mini-zoom-') as directory:
         browser_check(live, [script, live_script], root)
         assert live_zoom() == 1.0
 
-        # From the web: 2.5x needs the manual-control lease, like pan and tilt.
+        # From the web: zoom needs no manual control, with no lease or a stale
+        # one; pan, tilt and centre still need it.
+        for action, extra in [('right', {'value': '30', 'seq': '1'}), ('center', {'seq': '2'})]:
+            status, body = page('/live/control', {'csrf': csrf, 'action': action, 'lease': '', **extra})
+            assert status == 400 and 'Enable manual gimbal control first' in body, (action, status, body)
+        status, body = page('/live/control', {'csrf': csrf, 'action': 'zoom', 'value': '2', 'lease': ''})
+        assert status == 200, (status, body)
+        until(lambda: live_zoom() == 2.0, 'web zoom 2x with no lease')
+        assert asked() == [(1, 20)], asked()
         status, body = page('/live/control', {'csrf': csrf, 'action': 'zoom', 'value': '2.5', 'lease': '0' * 32})
-        assert status == 400 and asked() == [], (status, body, asked())
+        assert status == 200, (status, body)
+        until(lambda: live_zoom() == 2.5, 'web zoom 2.5x with a stale lease')
+        assert asked() == [(1, 20), (2, 25)], asked()
+        assert 'web manual gimbal control acquired' not in log(), log()[-2000:]
+        # With manual control taken, zoom works the same.
         status, lease = page('/live/control', {'csrf': csrf, 'action': 'acquire', 'lease': ''})
         assert status == 200 and re.fullmatch(r'[0-9a-f]{32}', lease), (status, lease)
-        status, body = page('/live/control', {'csrf': csrf, 'action': 'zoom', 'value': '2.5', 'lease': lease})
-        assert status == 200, (status, body)
-        until(lambda: live_zoom() == 2.5, 'web zoom 2.5x')
-        assert asked() == [(1, 25)], asked()
         # Beyond 8x is refused before it reaches the camera.
         status, body = page('/live/control', {'csrf': csrf, 'action': 'zoom', 'value': '8.5', 'lease': lease})
-        assert status == 400 and asked() == [(1, 25)], (status, body)
+        assert status == 400 and asked() == [(1, 20), (2, 25)], (status, body)
         # Quick slider moves: one request at a time, ending at the last.
         for value in ('3', '3.5', '4', '4.5', '5'):
             assert page('/live/control', {'csrf': csrf, 'action': 'zoom', 'value': value, 'lease': lease})[0] == 200
         until(lambda: live_zoom() == 5.0, 'web zoom 5x')
-        assert asked()[-1][1] == 50 and len(asked()) <= 6, asked()
+        assert asked()[-1][1] == 50 and len(asked()) <= 7, asked()
         assert [s for s, _ in asked()] == list(range(1, len(asked()) + 1)), asked()
+        # A ground station's zoom while the browser holds manual control: it
+        # zooms, and the browser keeps control.
+        assert command(mavport, mav.MAV_CMD_SET_CAMERA_ZOOM, mav.ZOOM_TYPE_STEP, 1) == mav.MAV_RESULT_ACCEPTED
+        until(lambda: live_zoom() == 5.1, 'MAVLink step with manual control held')
+        assert command(mavport, mav.MAV_CMD_SET_CAMERA_ZOOM, mav.ZOOM_TYPE_RANGE, 0) == mav.MAV_RESULT_ACCEPTED
+        until(lambda: live_zoom() == 1.0, 'MAVLink range 0% with manual control held')
+        assert page('/live/control', {'csrf': csrf, 'action': 'renew', 'lease': lease})[0] == 200
+        assert 'web manual gimbal control ended' not in log(), log()[-2000:]
         page('/live/control', {'csrf': csrf, 'action': 'release', 'lease': lease})
 
         # From a ground station: the camera says it zooms, and a range zoom to
@@ -380,6 +417,14 @@ with tempfile.TemporaryDirectory(prefix='z2mini-zoom-') as directory:
         values = [t for _, t in asked()]
         assert values[-1] == 10 and len(values) >= 8, values
         assert all(a >= b for a, b in zip(values[values.index(78):], values[values.index(78) + 1:])), values
+        # The newest wins: a slider move, with no manual control, stops a
+        # continuous zoom in where the slider put it.
+        assert command(mavport, mav.MAV_CMD_SET_CAMERA_ZOOM, mav.ZOOM_TYPE_CONTINUOUS, 1) == mav.MAV_RESULT_ACCEPTED
+        until(lambda: live_zoom() >= 1.5, 'continuous zoom in', wait=10)
+        assert page('/live/control', {'csrf': csrf, 'action': 'zoom', 'value': '3', 'lease': ''})[0] == 200
+        until(lambda: live_zoom() == 3.0, 'slider zoom over a continuous one')
+        time.sleep(1)
+        assert live_zoom() == 3.0 and asked()[-1][1] == 30, (live_zoom(), asked()[-4:])
 
         # Recording: the button and the time, from the page or MAVLink.
         assert get_json('/record/status.json') == {'recording': False, 'saving': False, 'elapsed_ms': 0}
@@ -469,5 +514,6 @@ with tempfile.TemporaryDirectory(prefix='z2mini-zoom-') as directory:
         server.terminate()
         server.wait(5)
 
-print('PASS Z2-Mini zoom and record button: web and MAVLink zoom (range, step, continuous) one request at a time, '
-      'zoom failure and a helper ending while zoomed, the record button and time from the page or MAVLink')
+print('PASS Z2-Mini zoom and record button: web zoom with or without manual control, MAVLink zoom (range, step, '
+      'continuous) with it held or not, one request at a time, zoom failure and a helper ending while zoomed, '
+      'the record button and time from the page or MAVLink')

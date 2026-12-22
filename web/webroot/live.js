@@ -143,9 +143,11 @@
   let lease = '', held = null, renewing = false, leaving = false;
   let zoomEditing = false, zoomPending = false, zoomWanted = null, zoomGeneration = 0;
   const asyncZoom = script.dataset.zoomAsync === '1';
+  // Digital zoom moves no gimbal: it needs no manual control.
+  const zoomFree = script.dataset.zoomFree === '1';
   zoomValue.textContent = '—';
   const controls = [...document.querySelectorAll('[data-direction]'), document.getElementById('live-center'), rate, zoom].filter(Boolean);
-  const refreshControls = () => { controls.forEach(control => { control.disabled = !lease; }); };
+  const refreshControls = () => { controls.forEach(control => { control.disabled = !lease && !(zoomFree && control === zoom); }); };
   enable.checked = false; refreshControls();
   let sequence = 0, outstanding = 0;
   const controlRequest = async (action, token, value, seq) => {
@@ -169,7 +171,7 @@
     } finally { window.clearTimeout(timeout); }
   };
   const dropControl = () => {
-    zoomWanted = null;
+    if (!zoomFree) zoomWanted = null;
     const previous = lease; lease = ''; held = null; enable.checked = false; refreshControls();
     if (previous) fetch('/live/control', {method: 'POST', keepalive: true,
       body: new URLSearchParams({csrf: script.dataset.csrf, action: 'release', lease: previous})}).catch(() => {});
@@ -184,7 +186,7 @@
         if (leaving) dropControl();
         else controlStatus.textContent = L.manualEnabled;
       } else {
-        zoomWanted = null;
+        if (!zoomFree) zoomWanted = null;
         const previous = lease; lease = ''; held = null; refreshControls();
         if (previous) await controlRequest('release', previous);
         controlStatus.textContent = L.manualDisabled;
@@ -205,12 +207,13 @@
   window.addEventListener('pagehide', () => { leaving = true; stopSoftware(); dropControl(); });
   window.addEventListener('pageshow', event => { leaving = false; if (event.persisted) start(); });
   const sendControl = async (action, value) => {
-    if (!lease) { controlStatus.textContent = L.enableFirst; return false; }
+    const free = zoomFree && action === 'zoom';
+    if (!lease && !free) { controlStatus.textContent = L.enableFirst; return false; }
     const previous = lease;
     try {
       const message = await controlRequest(action, previous, value, action === 'center' ? ++sequence : undefined);
       controlStatus.textContent = message || L.commandSent;
-      return lease === previous;
+      return free || lease === previous;
     } catch (error) {
       if (error.taken && lease === previous) dropControl();
       controlStatus.textContent = failure(error); return false;
@@ -278,7 +281,7 @@
     zoomPending = true;
     try {
       // Coalesce quick keyboard/slider changes while a physical move is busy.
-      while (zoomWanted !== null && lease) {
+      while (zoomWanted !== null && (lease || zoomFree)) {
         const wanted = zoomWanted; zoomWanted = null;
         if (!await sendControl('zoom', wanted)) { zoomWanted = null; break; }
       }

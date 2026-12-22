@@ -3881,7 +3881,9 @@ static bool send_live_control(const APC_HTTPRequest *request, char *error,
             snprintf(error,error_size,"%s",T(pulse ? S_E_RATE_RANGE : S_E_ZOOM_RANGE)); goto done;
         }
     }
-    if (packet.action!=APCAM_MANUAL_ACQUIRE) {
+    /* Digital zoom needs no lease: a page without manual control sends none. */
+    if (packet.action!=APCAM_MANUAL_ACQUIRE &&
+        !(APCAM_ZOOM_WITHOUT_MANUAL && packet.action==APCAM_MANUAL_ZOOM && (!lease || !*lease))) {
         if (!lease || strlen(lease)!=32 || strspn(lease,"0123456789abcdef")!=32) {
             snprintf(error,error_size,"%s",T(S_JS_ENABLE_FIRST)); goto done;
         }
@@ -3897,6 +3899,7 @@ static bool send_live_control(const APC_HTTPRequest *request, char *error,
         snprintf(error,error_size,"%s",reply.result==-EBUSY ? "Manual gimbal control is in use by another live view." :
                  reply.result==-EACCES ? "Manual control expired or the camera app restarted. Enable it again." :
                  *taken ? T(S_MANUAL_TAKEN_OVER) :
+                 packet.action==APCAM_MANUAL_ZOOM ? "Camera could not apply the zoom." :
                  "Camera could not apply manual control.");
         goto done;
     }
@@ -5797,8 +5800,8 @@ static char *render_live_page(size_t *page_len)
     record_control.appendf("</div><script src=/record.js data-csrf=\"%s\" defer></script>", csrf_token);
     if (!record_badge.valid() || !record_control.valid()) page.invalidate();
 #endif
-    webroot.render(page, "live-video.html", {T(S_LIVE_STREAM), T(S_LIVE_MAIN), secondary, T(S_LIVE_STARTING), hevc_help, T(S_LIVE_PTZ), T(S_LIVE_ENABLE_MANUAL), T(S_LIVE_MANUAL_NOTICE), T(S_LIVE_EXTERNAL), T(S_LIVE_EXTERNAL_HELP), APC_TemplateValue("%u", port_from_env("CAMERA_APP_RTSP_PORT", 8554)), record_badge.data(), record_control.data()});
-    webroot.render(page, "live-controls.html", {T(S_LIVE_CENTRE), T(S_LIVE_RATE), T(S_LIVE_ZOOM), APC_TemplateValue("%g", (double)APC_Camera::get_singleton().zoom_control_max()), T(S_LIVE_NO_COMMANDS), T(S_LIVE_ATTITUDE), T(S_LIVE_ATTITUDE_UNAVAILABLE), T(S_LIVE_YAW), T(S_LIVE_ROLL), T(S_LIVE_PITCH), T(S_LIVE_YAW), T(S_LIVE_ROLL_RATE), T(S_LIVE_PITCH_RATE), T(S_LIVE_YAW_RATE), T(S_LIVE_WAITING_GIMBAL), csrf_token, APCAM_TARGET == APCAM_TARGET_ZT30 || APCAM_TARGET == APCAM_TARGET_Z2_MINI ? "1" : "0", hevc_fallback ? "1" : "0"});
+    webroot.render(page, "live-video.html", {T(S_LIVE_STREAM), T(S_LIVE_MAIN), secondary, T(S_LIVE_STARTING), hevc_help, T(S_LIVE_PTZ), T(S_LIVE_ENABLE_MANUAL), T(APCAM_MAVLINK_ENDS_MANUAL && APCAM_ZOOM_WITHOUT_MANUAL ? S_LIVE_MANUAL_NOTICE_SHARED : S_LIVE_MANUAL_NOTICE), T(S_LIVE_EXTERNAL), T(S_LIVE_EXTERNAL_HELP), APC_TemplateValue("%u", port_from_env("CAMERA_APP_RTSP_PORT", 8554)), record_badge.data(), record_control.data()});
+    webroot.render(page, "live-controls.html", {T(S_LIVE_CENTRE), T(S_LIVE_RATE), T(S_LIVE_ZOOM), APC_TemplateValue("%g", (double)APC_Camera::get_singleton().zoom_control_max()), T(S_LIVE_NO_COMMANDS), T(S_LIVE_ATTITUDE), T(S_LIVE_ATTITUDE_UNAVAILABLE), T(S_LIVE_YAW), T(S_LIVE_ROLL), T(S_LIVE_PITCH), T(S_LIVE_YAW), T(S_LIVE_ROLL_RATE), T(S_LIVE_PITCH_RATE), T(S_LIVE_YAW_RATE), T(S_LIVE_WAITING_GIMBAL), csrf_token, APCAM_TARGET == APCAM_TARGET_ZT30 || APCAM_TARGET == APCAM_TARGET_Z2_MINI ? "1" : "0", hevc_fallback ? "1" : "0", APCAM_ZOOM_WITHOUT_MANUAL ? "1" : "0"});
 #if !APCAM_HAVE_ZOOM
     page.append("<style>.zoom-row:has(#live-zoom){display:none}</style>");
 #endif

@@ -1095,9 +1095,10 @@ build/c11/test_gimbal: tests/test_c11_gimbal.cpp src/backends/c11/control.cpp in
 	$(HOST_CXX) -Wall -Wextra -Werror -std=gnu++17 -DAPCAM_TARGET=APCAM_TARGET_C11 -I../include -Iinclude -o $@ $(filter %.cpp,$^) -lm
 
 .PHONY: manual-control-test
-manual-control-test: tests/test_manual_control build/c11/test_manual_control
+manual-control-test: tests/test_manual_control build/c11/test_manual_control build/z2mini-host/test_manual_control
 	./tests/test_manual_control
 	./build/c11/test_manual_control
+	./build/z2mini-host/test_manual_control
 
 .PHONY: mavlink-components-test
 mavlink-components-test: host
@@ -1110,6 +1111,11 @@ tests/test_manual_control: tests/test_manual_control.cpp src/protocol/manual_con
 build/c11/test_manual_control: tests/test_manual_control.cpp src/protocol/manual_control.cpp include/camera_app/manual_control.h ../include/apcam/manual_control.h
 	mkdir -p $(@D)
 	$(HOST_CXX) -Wall -Wextra -Werror -std=gnu++17 -Wno-missing-field-initializers -DAPCAM_TARGET=APCAM_TARGET_C11 -I../include -Iinclude -o $@ $< -lm
+
+# The Z2-Mini's digital zoom needs no lease (APCAM_ZOOM_WITHOUT_MANUAL).
+build/z2mini-host/test_manual_control: tests/test_manual_control.cpp src/protocol/manual_control.cpp include/camera_app/manual_control.h ../include/apcam/manual_control.h ../include/apcam/target_z2mini.h
+	mkdir -p $(@D)
+	$(HOST_CXX) -Wall -Wextra -Werror -std=gnu++17 -Wno-missing-field-initializers -DAPCAM_TARGET=APCAM_TARGET_Z2_MINI -I../include -Iinclude -o $@ $< -lm
 
 .PHONY: media-overlay-test
 media-overlay-test: build/host/tracking_dlib.o

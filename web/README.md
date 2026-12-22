@@ -140,7 +140,9 @@ Manual pan/tilt is disabled until explicitly enabled on the page. Each held
 direction request uses the selected 5--60 degrees/second command rate (30 by
 default) for 180 ms and the HTTP worker then sends three stop packets. This
 bounds motion even if the browser disconnects. Centre and 1.0x--10.0x zoom are
-one-shot operations. Optical moves may take several seconds; the control API
+one-shot operations. On the XFRobot Z2-Mini, whose zoom is digital, zoom needs
+no lease and its slider stays enabled with manual control off. Optical moves may
+take several seconds; the control API
 allows five seconds for their completion and queued lease renewals. Command
 rejection is reported without releasing a valid lease; failed renewal still
 disables manual control. Rapid zoom requests are coalesced to the newest value.

@@ -13,7 +13,11 @@ another mode), a valid ROI location or the start of tracking ends manual
 control and is carried out. The page's next request gets HTTP 409, and the page
 unticks the checkbox and says the flight controller has control. A setpoint
 that only holds the same target, as ArduPilot sends with the sticks at rest, is
-still ignored, and clearing an ROI leaves the page in control.
+still ignored, and clearing an ROI leaves the page in control. Its zoom is
+digital and moves no gimbal, so it needs no lease: the Live page's slider works
+with the checkbox unticked (the web server passes no lease and camera-app
+accepts the zoom from any live view), and MAVLink zoom works with it ticked or
+not.
 
 Untick the checkbox to release control. Closing or leaving the page also releases
 it; if the browser or connection disappears, the lease expires after five seconds.

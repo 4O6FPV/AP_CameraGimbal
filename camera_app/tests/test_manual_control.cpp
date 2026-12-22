@@ -30,11 +30,17 @@ int ca_backend_set_gimbal_neutral(struct ca_backend *b)
     (void)b;
     return 0;
 }
+static float zoomed;
+static unsigned zooms;
 int ca_backend_set_zoom(struct ca_backend *b, float z)
 {
     (void)b;
-    (void)z;
+#if !APCAM_ZOOM_WITHOUT_MANUAL
+    /* An optical zoom stops a pan/tilt pulse first. */
     assert(pitch_rate == 0 && yaw_rate == 0);
+#endif
+    zoomed = z;
+    zooms++;
     return 0;
 }
 void ca_mavlink_server_suspend_gimbal(struct ca_mavlink_server *s)
@@ -43,6 +49,11 @@ void ca_mavlink_server_suspend_gimbal(struct ca_mavlink_server *s)
     suspends++;
 }
 void ca_log(const char *format, ...) { (void)format; }
+#if APCAM_HAVE_CLOCK_SOURCES
+static enum ca_clock_source clock_source;
+void ca_clock_source_note(enum ca_clock_source source) { clock_source = source; }
+enum ca_clock_source ca_clock_source_get(void) { return clock_source; }
+#endif
 
 static ca_config settings{};
 static ca_photo_scope saved_scope;
@@ -114,6 +125,21 @@ int main(void)
     assert(state.result == 0 && state.recording.flags == APCAM_RECORDING_SAVING && !state.recording.elapsed_ms);
     files_open = false;
     assert(exchange(&c, fd, p).recording.flags == 0);
+    // Zoom with no lease: digital zoom needs none; an optical one does.
+    p.action = APCAM_MANUAL_ZOOM; p.value = 2.5f;
+#if APCAM_ZOOM_WITHOUT_MANUAL
+    survey_mode = true;
+    assert(exchange(&c, fd, p).result == 0 && zooms == 1 && zoomed == 2.5f && !c.active && suspends == 0);
+    survey_mode = false;
+    p.value = APCAM_ZOOM_CONTROL_MAX + .5f;
+    assert(exchange(&c, fd, p).result == -EINVAL && zooms == 1);
+    p.value = .5f;
+    assert(exchange(&c, fd, p).result == -EINVAL && zooms == 1);
+    p.value = 1;
+    assert(exchange(&c, fd, p).result == 0 && zooms == 2 && zoomed == 1);
+#else
+    assert(exchange(&c, fd, p).result == -EACCES && zooms == 0);
+#endif
     p.action = APCAM_MANUAL_ACQUIRE;
     survey_mode = true;
     assert(exchange(&c, fd, p).result == -EBUSY && !c.active && suspends == 0);
@@ -136,7 +162,16 @@ int main(void)
     p.action = APCAM_MANUAL_RIGHT;
     assert(exchange(&c, fd, p).result == 0 && yaw_rate > .5f);
     p.action = APCAM_MANUAL_ZOOM; p.value = APCAM_ZOOM_CONTROL_MAX;
+#if APCAM_ZOOM_WITHOUT_MANUAL
+    // A digital zoom leaves the pulse running, and its stop due.
+    assert(exchange(&c, fd, p).result == 0 && yaw_rate > .5f && c.stop_ms != 0 && c.active);
+    assert(zoomed == APCAM_ZOOM_CONTROL_MAX);
+    clock_ms += APCAM_MANUAL_PULSE_MS + 1;
+    ca_manual_control_update(&c);
+    assert(yaw_rate == 0 && !c.stop_ms && c.active);
+#else
     assert(exchange(&c, fd, p).result == 0 && yaw_rate == 0 && c.stop_ms == 0 && c.active);
+#endif
     p.action = APCAM_MANUAL_RIGHT; p.value = 30; p.sequence = 4;
     assert(exchange(&c, fd, p).result == 0 && yaw_rate > .5f);
     p.action = APCAM_MANUAL_STOP; p.sequence = 6;
@@ -179,6 +214,13 @@ int main(void)
     assert(exchange(&c, fd, p).result == -EOWNERDEAD);
     p.action = APCAM_MANUAL_RELEASE;
     assert(exchange(&c, fd, p).result == -EOWNERDEAD && !c.active);
+#if APCAM_ZOOM_WITHOUT_MANUAL
+    // Zoom still works from that browser, with its old lease.
+    const unsigned zooms_before = zooms;
+    struct apcam_manual_packet zoom = p;
+    zoom.action = APCAM_MANUAL_ZOOM; zoom.value = 4;
+    assert(exchange(&c, fd, zoom).result == 0 && zooms == zooms_before + 1 && zoomed == 4 && !c.active);
+#endif
     struct apcam_manual_packet stale = p;
     stale.token[0] ^= 1; stale.action = APCAM_MANUAL_RENEW;
     assert(exchange(&c, fd, stale).result == -EACCES);
@@ -197,6 +239,8 @@ int main(void)
     assert(exchange(&c, fd, p).result == -EACCES && !c.active);
     ca_manual_control_close(&c);
     close(fd);
-    puts("Manual control: recording state, ownership, renewal, bounded motion, expiry, release, restart and another controller's takeover passed");
+    puts(APCAM_ZOOM_WITHOUT_MANUAL ?
+         "Manual control: recording state, zoom without a lease, ownership, renewal, bounded motion, expiry, release, restart and another controller's takeover passed" :
+         "Manual control: recording state, ownership, renewal, bounded motion, expiry, release, restart and another controller's takeover passed");
     return 0;
 }

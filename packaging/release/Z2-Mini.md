@@ -96,10 +96,10 @@ After two minutes open `http://192.168.144.108/` and log in as
    **Start recording** there turns red, reads **Stop recording** and counts
    the time, which **Live** shows too, on the picture. After a photo,
    **Live** keeps playing and the gimbal keeps moving.
-5. On **Live**, with **Enable manual gimbal control** ticked, the **Zoom**
-   slider zooms the RGB picture up to 8x and back, as does a ground
-   station's zoom (`MAV_CMD_SET_CAMERA_ZOOM`); a 4K photo taken while zoomed
-   shows the whole picture. **Capture photo** on **Live** saves both photos
+5. On **Live**, with **Enable manual gimbal control** unticked or ticked, the
+   **Zoom** slider zooms the RGB picture up to 8x and back, as does a ground
+   station's zoom (`MAV_CMD_SET_CAMERA_ZOOM`), and the slider follows it; a
+   4K photo taken while zoomed shows the whole picture. **Capture photo** on **Live** saves both photos
    and the gimbal stays where it was aimed.
 6. With **Recording camera** (**Parameters**) at **Both cameras**, a
    recording saves two files with one name, the thermal one (640x480)
