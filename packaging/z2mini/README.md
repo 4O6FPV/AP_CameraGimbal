@@ -125,8 +125,9 @@ Install, check and recover the camera with the numbered steps in
   moved the picture by under one level either way. So the capture helper
   holds both off at start-up, changing only each block's first byte, and
   turns them on once the exposure has held within 6% for two AE polls
-  (0.4 s, from 0.6 s; at 3 s at the latest), before automatic recording
-  starts. After the exposure changes 1.5x or more, once AE has settled again
+  (0.4 s, from 0.6 s; at 3 s at the latest). Automatic recording starts
+  with the first frames, so its first second or so has the flatter picture
+  of tone mapping off, then the shadows lift once. After the exposure changes 1.5x or more, once AE has settled again
   (three polls), RLTM's settings are written back unchanged, at most every
   2 s, so it starts from the new picture instead of drifting to it for 10 s
   or more. Each step is logged (`tone:` lines in `/tmp/camera-app.log`). A
