@@ -251,12 +251,12 @@ with tempfile.TemporaryDirectory(prefix='z2mini-photo-') as directory:
     finally:
         stop(app, mcu)
 
-    # Photo scope "visible": only the 4K camera is asked for and saved.
+    # Photo scope "rgb": only the 4K camera is asked for and saved.
     (root/'asked.txt').unlink()
     before = photos()
-    app, mcu, mavport = start('visible', 'ok')
+    app, mcu, mavport = start('rgb', 'ok')
     try:
-        assert 'photo_scope=visible ' in (root/'app.log').read_text(), (root/'app.log').read_text()[-2000:]
+        assert 'photo_scope=rgb ' in (root/'app.log').read_text(), (root/'app.log').read_text()[-2000:]
         info = camera_information(mavport)
         assert (info.resolution_h, info.resolution_v) == (3840, 2160), info
         ack, captured, _ = capture(mavport, 6)
@@ -313,7 +313,7 @@ with tempfile.TemporaryDirectory(prefix='z2mini-photo-') as directory:
         # Parameters offers all three photo scopes.
         status, parameters = page('/parameters')
         assert status == 200, parameters
-        for value, label in (('all', 'All lenses'), ('visible', 'Visible only'), ('thermal', 'Thermal only')):
+        for value, label in (('all', 'All lenses'), ('rgb', 'RGB only'), ('thermal', 'Thermal only')):
             assert re.search(rf'<option value="?{value}"?[^>]*>{label}</option>', parameters), (value, parameters)
         # One record button: Start while not recording (red Stop while recording).
         for action in ('/sensors/capture', '/sensors/record/start'):
@@ -345,4 +345,4 @@ with tempfile.TemporaryDirectory(prefix='z2mini-photo-') as directory:
         stop(app, mcu)
 
 print('PASS Z2-Mini photos: 4K and thermal JPEGs with GPS, no-thermal fallback, timeout, thermal-only and '
-      'visible-only scopes, Photos page capture and recording without a flight controller')
+      'RGB-only scopes, Photos page capture and recording without a flight controller')

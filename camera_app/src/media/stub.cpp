@@ -1058,7 +1058,7 @@ static int capture_sitl_photo(struct APC_Media_SITL_State *media, enum ca_photo_
 {
     unsigned mask = media->has_thermal && scope == CA_PHOTO_SCOPE_THERMAL ? 4U :
                     (1U | (APCAM_HAVE_ZOOM_LENS ? 2U : 0U) |
-                     (media->has_thermal && scope != CA_PHOTO_SCOPE_VISIBLE ? 4U : 0U));
+                     (media->has_thermal && scope != CA_PHOTO_SCOPE_RGB ? 4U : 0U));
     if(survey) mask=1U << (survey->request.lens-1);
     if (ca_mkdir_p_mounted(media->capture_root, 0755) < 0) return -1;
     struct timespec deadline;
@@ -1116,7 +1116,7 @@ int APC_Media_SITL::capture_photo(enum ca_photo_scope scope)
 
     if (media == NULL || (scope != CA_PHOTO_SCOPE_THERMAL &&
                           scope != CA_PHOTO_SCOPE_ALL &&
-                          !(APCAM_HAVE_PHOTO_SCOPE_VISIBLE && scope == CA_PHOTO_SCOPE_VISIBLE))) {
+                          !(APCAM_HAVE_PHOTO_SCOPE_RGB && scope == CA_PHOTO_SCOPE_RGB))) {
         errno = EINVAL;
         return -1;
     }
@@ -1125,7 +1125,7 @@ int APC_Media_SITL::capture_photo(enum ca_photo_scope scope)
     if (source == NULL || media->capture_root == NULL) return 0;
     if (ca_mkdir_p_mounted(media->capture_root, 0755) < 0) return -1;
     first = scope == CA_PHOTO_SCOPE_THERMAL ? 2U : 0U;
-    const unsigned end = scope == CA_PHOTO_SCOPE_VISIBLE ? 2U : 3U;  /* visible: no thermal file */
+    const unsigned end = scope == CA_PHOTO_SCOPE_RGB ? 2U : 3U;  /* RGB: no thermal file */
     for (unsigned index = first; index < end; index++) {
         char path[4096];
         int input;

@@ -1373,9 +1373,9 @@ static void send_stream_information(struct ca_mavlink_server *server,
     info.hfov = (uint16_t)lroundf(stream_hfov(server, thermal));
     info.stream_id = (uint8_t)stream_id;
     put_text(info.name, sizeof(info.name), misb ?
-        (thermal ? "Thermal MISB KLV" : "Visible MISB KLV") :
-        (stream_id>base_stream_count() ? (thermal ? "Thermal APCG JSON" : "Visible APCG JSON") :
-                                       (thermal ? "Thermal" : "Visible")));
+        (thermal ? "Thermal MISB KLV" : APCAM_RGB_STREAM_NAME " MISB KLV") :
+        (stream_id>base_stream_count() ? (thermal ? "Thermal APCG JSON" : APCAM_RGB_STREAM_NAME " APCG JSON") :
+                                       (thermal ? "Thermal" : APCAM_RGB_STREAM_NAME)));
     char uri[160];
     int length = 0;
     // A configured URI (validated when loaded) replaces the one built here, on every route.

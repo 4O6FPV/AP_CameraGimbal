@@ -184,6 +184,12 @@ with tempfile.TemporaryDirectory(prefix='z2mini-info-') as directory:
         while not (note.exists() and re.fullmatch(r'[0-9a-f]{8}\n', note.read_text())) and time.monotonic() < written:
             time.sleep(.02)
         assert re.fullmatch(r'[0-9a-f]{8}\n', note.read_text()), note.read_text()
+        # Its streams are named as its pages name its cameras: RGB and Thermal.
+        got, acks = ask('fc', FC, mav.MAV_CMD_REQUEST_VIDEO_STREAM_INFORMATION, 100, 0)
+        names = {m.stream_id: m.name for m in information(got, 'VIDEO_STREAM_INFORMATION')}
+        assert acks == accepted and names.get(1, '').startswith('RGB ') and \
+            names.get(2, '').startswith('Thermal '), (names, acks)
+        assert not any('Visible' in name for name in names.values()), names
         for _ in range(2):
             infos, acks = gimbal_request('fc', FC)
             assert len(infos) == 1 and acks == accepted, (infos, acks)

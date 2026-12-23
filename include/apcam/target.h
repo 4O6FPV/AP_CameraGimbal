@@ -307,9 +307,13 @@
 #ifndef APCAM_ZOOM_WITHOUT_MANUAL
 #define APCAM_ZOOM_WITHOUT_MANUAL 0
 #endif
-/* 1: Photo capture scope also offers "visible", the RGB camera alone, beside
+/* 1: Photo capture scope also offers "rgb", the RGB camera alone, beside
  * "all" and "thermal". */
-#ifndef APCAM_HAVE_PHOTO_SCOPE_VISIBLE
-#define APCAM_HAVE_PHOTO_SCOPE_VISIBLE 0
+#ifndef APCAM_HAVE_PHOTO_SCOPE_RGB
+#define APCAM_HAVE_PHOTO_SCOPE_RGB 0
+#endif
+/* What MAVLink video stream information calls the RGB camera's streams. */
+#ifndef APCAM_RGB_STREAM_NAME
+#define APCAM_RGB_STREAM_NAME "Visible"
 #endif
 #endif

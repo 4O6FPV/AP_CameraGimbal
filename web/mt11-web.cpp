@@ -544,8 +544,8 @@ struct ini_update {
 static const struct option photo_scope_options[] = {
     {"thermal", S_OPT_SCOPE_THERMAL},
     {"all", S_OPT_SCOPE_ALL},
-#if APCAM_HAVE_PHOTO_SCOPE_VISIBLE
-    {"visible", S_OPT_SCOPE_VISIBLE},
+#if APCAM_HAVE_PHOTO_SCOPE_RGB
+    {"rgb", S_OPT_SCOPE_RGB},
 #endif
 };
 

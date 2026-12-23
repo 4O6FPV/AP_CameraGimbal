@@ -692,12 +692,12 @@ int APC_Media_Z1Mini::capture_photo(enum ca_photo_scope s)
 {
     auto *m = _state;
     if (!m || (s != CA_PHOTO_SCOPE_ALL && s != CA_PHOTO_SCOPE_THERMAL &&
-               !(APCAM_HAVE_PHOTO_SCOPE_VISIBLE && s == CA_PHOTO_SCOPE_VISIBLE))) { errno = EINVAL; return -1; }
+               !(APCAM_HAVE_PHOTO_SCOPE_RGB && s == CA_PHOTO_SCOPE_RGB))) { errno = EINVAL; return -1; }
     if (!APCAM_HAVE_PHOTO || !m->native) return unsupported();
     pthread_mutex_lock(&m->photo_lock);
     const unsigned supported = atomic_load(&m->photo.supported);
     const unsigned lenses = (s == CA_PHOTO_SCOPE_ALL ? CA_Z1_PHOTO_LENSES :
-                             s == CA_PHOTO_SCOPE_VISIBLE ? CA_Z1_PHOTO_COLOR : CA_Z1_PHOTO_THERMAL) & supported;
+                             s == CA_PHOTO_SCOPE_RGB ? CA_Z1_PHOTO_COLOR : CA_Z1_PHOTO_THERMAL) & supported;
     if (!lenses) {
         pthread_mutex_unlock(&m->photo_lock);
         /* No helper running (starting, or paused while the SoC cools), or none

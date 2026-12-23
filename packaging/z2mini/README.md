@@ -25,8 +25,8 @@ Install, check and recover the camera with the numbered steps in
   next 4K frame (`_C.jpg`, 3840 x 2160) and of the next thermal frame
   (`_I.jpg`, 640 x 480), with the vehicle's position in their EXIF GPS tags
   and the gimbal's attitude in XMP. **Photo capture scope**
-  (`capture.photo_scope`, MAVLink parameter `PHOTO_SCOPE`) at **Visible
-  only** (`visible`) saves the 4K one alone, and at **Thermal only**
+  (`capture.photo_scope`, MAVLink parameter `PHOTO_SCOPE`) at **RGB only**
+  (`rgb`) saves the 4K one alone, and at **Thermal only**
   (`thermal`) the thermal one; the default is **All lenses** (`all`).
   Photos come from the **Photos** page, MAVLink
   (`MAV_CMD_IMAGE_START_CAPTURE`, which ArduPilot's camera trigger sends) or

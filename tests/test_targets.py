@@ -103,7 +103,7 @@ z2_added = {'have_thermal_palette', 'have_thermal_video', 'stream2_thermal', 'ha
             'gimbal_pitch_max_inverted', 'mavlink_build_version', 'mavlink_quiet_repeats',
             'soc_stop_mc', 'soc_start_max_mc', 'soc_resume_mc', 'isp_startup_trace',
             'have_recording_camera', 'have_clock_sources', 'have_dated_files', 'tone_settle',
-            'mavlink_ends_manual', 'zoom_without_manual', 'have_photo_scope_visible'} | {
+            'mavlink_ends_manual', 'zoom_without_manual', 'have_photo_scope_rgb', 'rgb_stream_name'} | {
     'lens2_' + key for key in ('fov_h', 'height', 'name', 'optical_zoom_max', 'type', 'width')}
 assert set(z1) <= set(z2) and set(z2) - set(z1) == z2_added, set(z2) ^ set(z1)
 assert {key for key in z1 if z1[key] != z2[key]} == z2_only | z2_thermal, {key for key in z1 if z1[key] != z2[key]}
@@ -127,10 +127,10 @@ assert z2['have_recording_camera'] == 1 and all(not target.get('have_recording_c
 assert (z2['have_clock_sources'], z2['have_dated_files']) == (1, 1) and all(
     not target.get('have_clock_sources') and not target.get('have_dated_files')
     for name, target in TARGETS.items() if name != 'z2mini')
-assert (z2['tone_settle'], z2['mavlink_ends_manual'], z2['zoom_without_manual'], z2['have_photo_scope_visible']) == \
+assert (z2['tone_settle'], z2['mavlink_ends_manual'], z2['zoom_without_manual'], z2['have_photo_scope_rgb']) == \
     (1, 1, 1, 1) and all(
     not target.get('tone_settle') and not target.get('mavlink_ends_manual') and not target.get('zoom_without_manual')
-    and not target.get('have_photo_scope_visible') for name, target in TARGETS.items() if name != 'z2mini')
+    and not target.get('have_photo_scope_rgb') for name, target in TARGETS.items() if name != 'z2mini')
 print('PASS target compiler exports, profile defaults, orthogonal mappings and known calibration vectors')
 
 # The Windows packaged self-test must accept each native thermal geometry

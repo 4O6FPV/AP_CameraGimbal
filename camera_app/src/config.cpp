@@ -191,7 +191,7 @@ const char *ca_thermal_palette_name(enum ca_thermal_palette palette)
 
 const char *ca_photo_scope_name(enum ca_photo_scope scope)
 {
-    return scope == CA_PHOTO_SCOPE_ALL ? "all" : scope == CA_PHOTO_SCOPE_VISIBLE ? "visible" : "thermal";
+    return scope == CA_PHOTO_SCOPE_ALL ? "all" : scope == CA_PHOTO_SCOPE_RGB ? "rgb" : "thermal";
 }
 
 static int read_config(struct ca_config *config, FILE *file,

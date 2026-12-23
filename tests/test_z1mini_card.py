@@ -17,6 +17,9 @@ watch = re.search(r'^card_seen=\ncard_watch\(\)\n\{\n.*?^\}\n', service, re.S | 
 assert watch, 'card_watch is missing from service.sh'
 assert re.search(r'^\(while :; do card_watch; sleep 5; done\) 9>&- &\ncard_pid=\$!$', service, re.M)
 assert '"$fan_pid" "$card_pid"; do' in service, 'stop() leaves the card loop running'
+rename = re.search(r'^rename_photo_scope\(\)\n\{\n.*?^\}\n', service, re.S | re.M)
+assert rename, 'rename_photo_scope is missing from service.sh'
+assert '[ "$MODEL" != z2mini ] || rename_photo_scope "$CONFIG_ROOT/camera.ini"\n' in service
 
 with tempfile.TemporaryDirectory(prefix='z1mini-card-') as directory:
     root = Path(directory)
@@ -29,7 +32,7 @@ with tempfile.TemporaryDirectory(prefix='z1mini-card-') as directory:
     (fake / 'mount').chmod(0o755)
     (fake / 'sync').write_text('#!/bin/sh\necho sync >>"$SYNC_CALLS"\n')
     (fake / 'sync').chmod(0o755)
-    script = function + watch.group(0) + '''
+    script = function + watch.group(0) + rename.group(0) + '''
 card() { mkdir -p "$CARD_SYS/$1/device"; echo "$2" >"$CARD_SYS/$1/device/type"; }
 calls() { wc -l <"$MOUNT_CALLS" | tr -d ' '; }
 : >"$MOUNT_CALLS"; : >"$CARD_MOUNTS"
@@ -76,6 +79,17 @@ card_watch 2>>"$LOG"; [ "$(syncs)" = 5 ] || exit 27
 echo "/dev/mmcblk1p1 $CARD_MOUNT vfat rw 0 0" >>"$CARD_MOUNTS"
 card_watch 2>>"$LOG"
 [ "$(syncs)" = 6 ] && [ "$(grep -c ": vfat\\$" "$LOG")" = 2 ] || exit 28
+# The photo scope a December 2026 build saved as "visible" becomes "rgb"; nothing
+# else changes, and a file without it, or no file, is left alone.
+ini=$CARD_MOUNTS.ini
+printf '[capture]\nphoto_scope = visible\nresolution = video\n# photo_scope = visible\n' >"$ini"
+: >"$LOG"
+rename_photo_scope "$ini" 2>>"$LOG" || exit 30
+[ "$(cat "$ini")" = "$(printf '[capture]\nphoto_scope = rgb\nresolution = video\n# photo_scope = visible')" ] || exit 31
+[ "$(grep -c 'is now "rgb"' "$LOG")" = 1 ] || exit 32
+cp "$ini" "$ini.before"; rename_photo_scope "$ini" 2>>"$LOG" || exit 33
+cmp -s "$ini" "$ini.before" && [ "$(grep -c 'is now' "$LOG")" = 1 ] || exit 34
+rename_photo_scope "$ini.missing" 2>>"$LOG" && [ ! -e "$ini.missing" ] || exit 35
 '''
     env = {'PATH': f'{fake}:/usr/bin:/bin', 'CARD_MOUNT': str(root / 'mnt/mmc'),
            'CARD_SYS': str(root / 'sys/block'), 'CARD_DEV': str(root / 'dev'),
@@ -86,4 +100,4 @@ card_watch 2>>"$LOG"
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
 print('PASS Z1/Z2-Mini microSD: a card without a partition table is mounted once; '
       'partitioned cards and eMMC are left to the hotplug script; a mounted card is synced and its '
-      'filesystem named once')
+      'filesystem named once; a saved photo scope "visible" becomes "rgb"')

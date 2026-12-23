@@ -76,6 +76,14 @@ mount_whole_card()
     done
     whole_card=
 }
+# Build e8d70c (December 2026) saved the RGB-only photo scope as "visible";
+# it is "rgb" now, and camera-app refuses a value it does not know.
+rename_photo_scope()
+{
+    grep -q '^photo_scope[[:space:]]*=[[:space:]]*visible[[:space:]]*$' "$1" 2>/dev/null || return 0
+    sed -i 's/^\(photo_scope[[:space:]]*=[[:space:]]*\)visible[[:space:]]*$/\1rgb/' "$1" &&
+        echo 'Photo capture scope "visible" is now "rgb"' >&2
+}
 # The camera loses power without unmounting its card, so a card left marked "in
 # use" makes Windows offer to repair it. Every 5 s while a card is mounted, name
 # its filesystem once and sync it: the exFAT driver marks the card clean at a
@@ -216,6 +224,7 @@ else
     start_isp
 fi
 [ -e "$CONFIG_ROOT/camera.ini" ] || cp "$APP_ROOT/camera.ini.default" "$CONFIG_ROOT/camera.ini"
+[ "$MODEL" != z2mini ] || rename_photo_scope "$CONFIG_ROOT/camera.ini"
 [ -e "$CONFIG_ROOT/web.pass" ] || cp "$APP_ROOT/web.pass.default" "$CONFIG_ROOT/web.pass"
 export CAMERA_APP_CONFIG=$CONFIG_ROOT/camera.ini
 export CAMERA_APP_RECORD_ROOT=/mnt/mmc/DCIM/record
