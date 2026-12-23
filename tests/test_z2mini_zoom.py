@@ -10,7 +10,10 @@ continuous, with the browser's manual control held or not), reaches the
 helper as one request at a time and shows once the helper has applied it.
 A helper that cannot zoom turns zoom off; one that ends while zoomed leaves it
 off. The Photos and Live pages show the record button red while recording,
-with the recording's time, whoever started it; Live also takes photos."""
+with the recording's time, whoever started it; Live also takes photos. By
+default the camera does not record at start-up; with Automatic recording at
+While armed, the flight controller's arming starts a recording and disarming
+stops it."""
 import base64
 import html
 import http.client
@@ -205,9 +208,12 @@ with tempfile.TemporaryDirectory(prefix='z2mini-zoom-') as directory:
     records.mkdir()
     (root/'DCIM').mkdir()
 
-    def start(plan):
+    def start(plan, autorecord=None):
         config = root/'camera.ini'
         text = (ROOT/'packaging'/MODEL/'camera.ini').read_text()
+        assert '\nautorecord = false\n' in text, 'the camera records at start-up by default'
+        if autorecord:
+            text = text.replace('\nautorecord = false\n', f'\nautorecord = {autorecord}\n')
         mavport = port()
         text = text.replace('tcp_port = 16001', 'tcp_port = 0').replace('udp_port = 16001', f'udp_port = {mavport}')
         config.write_text(text)
@@ -471,6 +477,48 @@ with tempfile.TemporaryDirectory(prefix='z2mini-zoom-') as directory:
     status, sensors = page('/sensors')
     assert 'Recording state unavailable' in sensors, sensors
 
+    # Automatic recording at While armed: nothing at start-up; arming starts a
+    # recording and disarming stops it, and disarmed, one started by hand stops
+    # at the next heartbeat.
+    app, mcu, mavport = start('ok', autorecord='while_armed')
+    try:
+        def heartbeat(armed):
+            mode = mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED | (mav.MAV_MODE_FLAG_SAFETY_ARMED if armed else 0)
+            send(mav.MAVLink_heartbeat_message(mav.MAV_TYPE_QUADROTOR, mav.MAV_AUTOPILOT_ARDUPILOTMEGA, mode, 0,
+                                               mav.MAV_STATE_ACTIVE if armed else mav.MAV_STATE_STANDBY, 3), mavport)
+
+        def recording_while(armed, wait=6):
+            end = time.monotonic() + wait
+            while time.monotonic() < end:
+                heartbeat(armed)
+                if get_json('/record/status.json')['recording'] == armed:
+                    return
+                time.sleep(.2)
+            raise AssertionError(('recording', armed, log()[-3000:]))
+
+        before = {f for f in records.rglob('*') if f.is_file()}
+        for _ in range(5):
+            heartbeat(False)
+            time.sleep(.2)
+        assert get_json('/record/status.json')['recording'] is False
+        recording_while(True)
+        assert 'recording started: vehicle 1 armed' in log(), log()[-2000:]
+        for _ in range(8):
+            heartbeat(True)
+            time.sleep(.2)
+        assert get_json('/record/status.json')['recording'] is True
+        recording_while(False)
+        assert 'recording stopped: vehicle 1 disarmed' in log(), log()[-2000:]
+        made = [f for f in records.rglob('*') if f.is_file() and f not in before and f.stat().st_size > 0]
+        assert made, (sorted(records.rglob('*')), log()[-2000:])
+        status, live = page('/live')
+        csrf = re.search(r'data-csrf="([0-9a-f]+)"', live)[1]
+        status, body = page('/record/start', {'csrf': csrf})
+        assert status == 200 and body.strip() == 'Recording started', (status, body)
+        recording_while(False, wait=3)
+    finally:
+        stop(app, mcu)
+
     # A helper that cannot zoom: it says why, and zoom is off.
     logged = len(log())
     app, mcu, mavport = start('fail')
@@ -516,4 +564,5 @@ with tempfile.TemporaryDirectory(prefix='z2mini-zoom-') as directory:
 
 print('PASS Z2-Mini zoom and record button: web zoom with or without manual control, MAVLink zoom (range, step, '
       'continuous) with it held or not, one request at a time, zoom failure and a helper ending while zoomed, '
-      'the record button and time from the page or MAVLink')
+      'the record button and time from the page or MAVLink, no recording at start-up by default, and '
+      'While armed recording from arming to disarming')
