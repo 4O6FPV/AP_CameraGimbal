@@ -78,8 +78,12 @@ Install, check and recover the camera with the numbered steps in
   recording but its last few seconds, and repairing it or not loses nothing
   more. The supervisor also syncs the card every 5 s, so the exFAT driver
   marks an exFAT card clean within about 5 s of writing stopping: taken out
-  after the camera stopped recording (with ArduPilot's `CAM1_OPTIONS` 1,
-  recording stops at disarm), it needs no repair. Linux marks a FAT32 card in
+  after the camera stopped recording, it needs no repair. With **Automatic
+  recording** (`recording.autorecord`) at **While Armed**, recording runs from
+  arming to disarming (it follows the flight controller's heartbeat, and
+  while disarmed it also stops a recording started by hand); the default,
+  **Disabled**, records only when asked. On one Z2-Mini in December 2026, an
+  exFAT card taken out 10 s after recording stopped needed no repair. Linux marks a FAT32 card in
   use from mount to unmount, so Windows offers to repair one after every
   power-off; format the card exFAT to avoid that. `z2mini-service.log` names
   the card's filesystem.
