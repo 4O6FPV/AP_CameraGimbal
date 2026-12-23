@@ -16,8 +16,9 @@ Install, check and recover the camera with the numbered steps in
 - On one Z2-Mini (XFRobot's standard `z2mini.gcu` build), installation, live
   video, gimbal control, inverted mounting, a power cycle, thermal video,
   1080p recording to a microSD card without a partition table and MAVLink to
-  a flight controller on UART2 work. 4K recording at 15 fps is not yet
-  verified there (see Cooling).
+  a flight controller on UART2 work. A 4K recording there in December 2026
+  was 3840 x 2160 at 15 fps and 12.3 Mbit/s; long ones need airflow (see
+  Cooling).
 - 4K recordings take every second sensor frame, 15 fps, at 12 Mbit/s: half
   the Z1-Mini's frame rate and bit rate. Live video stays at 30 fps.
 - Photos: each capture saves a JPEG of the next 4K frame (`_C.jpg`, 3840 x
@@ -71,6 +72,17 @@ Install, check and recover the camera with the numbered steps in
   thermal one ending `_I`. A thermal-only recording starts once thermal video
   is running; beside an RGB recording, the thermal file is removed if no
   thermal video came. A change applies from the next recording.
+- The camera loses power without unmounting its microSD card, and a card
+  left marked "in use" makes Windows offer to scan and repair it. Recordings
+  are synced to the card every 5 s, so after a power cut a card holds every
+  recording but its last few seconds, and repairing it or not loses nothing
+  more. The supervisor also syncs the card every 5 s, so the exFAT driver
+  marks an exFAT card clean within about 5 s of writing stopping: taken out
+  after the camera stopped recording (with ArduPilot's `CAM1_OPTIONS` 1,
+  recording stops at disarm), it needs no repair. Linux marks a FAT32 card in
+  use from mount to unmount, so Windows offers to repair one after every
+  power-off; format the card exFAT to avoid that. `z2mini-service.log` names
+  the card's filesystem.
 - The camera keeps no time while off: its clock chip has no battery, so the
   time survives a restart but not a power-off (the system writes the clock to
   the chip every minute, and every start after a power-off began in 1970). The

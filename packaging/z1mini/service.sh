@@ -18,6 +18,7 @@ app_pid=
 web_pid=
 log_pid=
 fan_pid=
+card_pid=
 native=false
 [ ! -x "$APP_ROOT/ax-capture" ] || native=true
 WEB_PORT=8080
@@ -74,6 +75,28 @@ mount_whole_card()
         return 0
     done
     whole_card=
+}
+# The camera loses power without unmounting its card, so a card left marked "in
+# use" makes Windows offer to repair it. Every 5 s while a card is mounted, name
+# its filesystem once and sync it: the exFAT driver marks the card clean at a
+# sync once nothing is being written (it is marked in use again by the next
+# write). Linux marks a FAT32 card in use from mount to unmount.
+card_seen=
+card_watch()
+{
+    line=$(awk -v m="$CARD_MOUNT" '$2 == m {print $1, $3; exit}' "$CARD_MOUNTS")
+    if [ -z "$line" ]; then
+        card_seen=
+        return 0
+    fi
+    if [ "$line" != "$card_seen" ]; then
+        card_seen=$line
+        echo "microSD card ${line% *} on $CARD_MOUNT: ${line#* }" >&2
+        case ${line#* } in
+            vfat|msdos) echo 'A FAT32 card stays marked in use while mounted, so Windows offers to repair it after every power-off; an exFAT card is marked clean within 5 s of writing stopping' >&2 ;;
+        esac
+    fi
+    sync
 }
 # XFRobot's application switches GPIO 75, a fan output, on at 60.0 C and off at
 # 55.0 C. The Z2-Mini has no fan inside (XFRobot's manual; its cooling kit has
@@ -163,7 +186,7 @@ stop()
 {
     trap '' INT TERM
     stop_child
-    for child in "$web_pid" "$log_pid" "$fan_pid"; do
+    for child in "$web_pid" "$log_pid" "$fan_pid" "$card_pid"; do
         [ -n "$child" ] && kill "$child" 2>/dev/null || true
     done
     rm -f /tmp/z1mini-service.pid "$STARTED"
@@ -218,6 +241,9 @@ if [ "$MODEL" = z2mini ]; then
     (while :; do fan_control; sleep 2; done) 9>&- &
     fan_pid=$!
 fi
+# Its own loop: a slow card can hold up a sync, but not the supervisor.
+(while :; do card_watch; sleep 5; done) 9>&- &
+card_pid=$!
 
 check_web()
 {
