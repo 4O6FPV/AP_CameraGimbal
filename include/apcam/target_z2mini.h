@@ -45,6 +45,8 @@
 /* Its zoom is digital (below): the Live page zooms with or without manual
  * gimbal control, while the flight controller aims. */
 #define APCAM_ZOOM_WITHOUT_MANUAL 1
+/* Photos: both cameras, the thermal one alone, or the RGB one alone. */
+#define APCAM_HAVE_PHOTO_SCOPE_VISIBLE 1
 /* Digital zoom to 8x on the live 1080p stream: the middle of the 4K picture,
  * scaled by the IVPS engine. Up to 2x it loses no detail. 4K recordings and
  * photos keep the whole picture. */

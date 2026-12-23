@@ -685,17 +685,19 @@ bool APC_Media_Z1Mini::thermal_range(struct ca_thermal_range *r)
 {
     auto *m = _state; (void)m; (void)r; return false; }
 /* A JPEG of the next 4K frame (file suffix C) and of the next thermal frame
- * (suffix I), or the thermal one alone, tagged with the pose and time of the
+ * (suffix I), or one of them alone, tagged with the pose and time of the
  * request. Succeeds if every lens asked for was saved, a thermal core that sends
  * no frames aside. */
 int APC_Media_Z1Mini::capture_photo(enum ca_photo_scope s)
 {
     auto *m = _state;
-    if (!m || (s != CA_PHOTO_SCOPE_ALL && s != CA_PHOTO_SCOPE_THERMAL)) { errno = EINVAL; return -1; }
+    if (!m || (s != CA_PHOTO_SCOPE_ALL && s != CA_PHOTO_SCOPE_THERMAL &&
+               !(APCAM_HAVE_PHOTO_SCOPE_VISIBLE && s == CA_PHOTO_SCOPE_VISIBLE))) { errno = EINVAL; return -1; }
     if (!APCAM_HAVE_PHOTO || !m->native) return unsupported();
     pthread_mutex_lock(&m->photo_lock);
     const unsigned supported = atomic_load(&m->photo.supported);
-    const unsigned lenses = (s == CA_PHOTO_SCOPE_ALL ? CA_Z1_PHOTO_LENSES : CA_Z1_PHOTO_THERMAL) & supported;
+    const unsigned lenses = (s == CA_PHOTO_SCOPE_ALL ? CA_Z1_PHOTO_LENSES :
+                             s == CA_PHOTO_SCOPE_VISIBLE ? CA_Z1_PHOTO_COLOR : CA_Z1_PHOTO_THERMAL) & supported;
     if (!lenses) {
         pthread_mutex_unlock(&m->photo_lock);
         /* No helper running (starting, or paused while the SoC cools), or none

@@ -179,6 +179,10 @@ with tempfile.TemporaryDirectory(prefix='z2mini-info-') as directory:
         announced = information(got, 'GIMBAL_DEVICE_INFORMATION')
         assert len(announced) == 1, [m.get_type() for m in got]
         check_gimbal(announced[0], (-110, 100))
+        # The note is written just after the announcement is sent.
+        written = time.monotonic() + 2
+        while not (note.exists() and re.fullmatch(r'[0-9a-f]{8}\n', note.read_text())) and time.monotonic() < written:
+            time.sleep(.02)
         assert re.fullmatch(r'[0-9a-f]{8}\n', note.read_text()), note.read_text()
         for _ in range(2):
             infos, acks = gimbal_request('fc', FC)

@@ -251,6 +251,22 @@ with tempfile.TemporaryDirectory(prefix='z2mini-photo-') as directory:
     finally:
         stop(app, mcu)
 
+    # Photo scope "visible": only the 4K camera is asked for and saved.
+    (root/'asked.txt').unlink()
+    before = photos()
+    app, mcu, mavport = start('visible', 'ok')
+    try:
+        assert 'photo_scope=visible ' in (root/'app.log').read_text(), (root/'app.log').read_text()[-2000:]
+        info = camera_information(mavport)
+        assert (info.resolution_h, info.resolution_v) == (3840, 2160), info
+        ack, captured, _ = capture(mavport, 6)
+        assert ack == mav.MAV_RESULT_ACCEPTED and captured.capture_result == 1, (ack, captured)
+        new = [f for f in photos() if f not in before]
+        assert len(new) == 1 and new[0].name.endswith('_C.jpg'), new
+        assert asked()[0][1:] == ['1', 'ok'], asked()
+    finally:
+        stop(app, mcu)
+
     # The Photos page on the bench: no flight controller has been heard, so
     # camera-app is silent on MAVLink, and the page must not depend on it.
     web = root/(MODEL + '-web')
@@ -294,6 +310,11 @@ with tempfile.TemporaryDirectory(prefix='z2mini-photo-') as directory:
                 assert time.monotonic() < end, (root/'web.log').read_text()
                 time.sleep(.05)
         assert status == 200, sensors
+        # Parameters offers all three photo scopes.
+        status, parameters = page('/parameters')
+        assert status == 200, parameters
+        for value, label in (('all', 'All lenses'), ('visible', 'Visible only'), ('thermal', 'Thermal only')):
+            assert re.search(rf'<option value="?{value}"?[^>]*>{label}</option>', parameters), (value, parameters)
         # One record button: Start while not recording (red Stop while recording).
         for action in ('/sensors/capture', '/sensors/record/start'):
             assert action in sensors, (action, sensors)
@@ -323,5 +344,5 @@ with tempfile.TemporaryDirectory(prefix='z2mini-photo-') as directory:
         server.wait(5)
         stop(app, mcu)
 
-print('PASS Z2-Mini photos: 4K and thermal JPEGs with GPS, no-thermal fallback, timeout, thermal-only scope, '
-      'Photos page capture and recording without a flight controller')
+print('PASS Z2-Mini photos: 4K and thermal JPEGs with GPS, no-thermal fallback, timeout, thermal-only and '
+      'visible-only scopes, Photos page capture and recording without a flight controller')

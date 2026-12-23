@@ -43,6 +43,9 @@ private:
     inline static constexpr ca_config_option photo_scope_options[] = {
         {"thermal", CA_PHOTO_SCOPE_THERMAL},
         {"all", CA_PHOTO_SCOPE_ALL},
+#if APCAM_HAVE_PHOTO_SCOPE_VISIBLE
+        {"visible", CA_PHOTO_SCOPE_VISIBLE},
+#endif
     };
 
 #if APCAM_HAVE_PHOTO_RESOLUTION

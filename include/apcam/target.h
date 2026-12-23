@@ -307,4 +307,9 @@
 #ifndef APCAM_ZOOM_WITHOUT_MANUAL
 #define APCAM_ZOOM_WITHOUT_MANUAL 0
 #endif
+/* 1: Photo capture scope also offers "visible", the RGB camera alone, beside
+ * "all" and "thermal". */
+#ifndef APCAM_HAVE_PHOTO_SCOPE_VISIBLE
+#define APCAM_HAVE_PHOTO_SCOPE_VISIBLE 0
+#endif
 #endif

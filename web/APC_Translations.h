@@ -90,6 +90,7 @@ enum string_id {
     S_OPT_WB_INCANDESCENT,
     S_OPT_SCOPE_THERMAL,
     S_OPT_SCOPE_ALL,
+    S_OPT_SCOPE_VISIBLE,
 #if APCAM_HAVE_PHOTO_RESOLUTION
     S_OPT_PHOTO_RES_VIDEO,
     S_OPT_PHOTO_RES_BINNED,
@@ -888,6 +889,7 @@ static constexpr Translations translations = [] {
     result[S_OPT_WB_INCANDESCENT] = {"Incandescent", "白炽灯", "白熱灯"};
     result[S_OPT_SCOPE_THERMAL] = {"Thermal only", "仅热成像", "サーマルのみ"};
     result[S_OPT_SCOPE_ALL] = {"All lenses", "全部镜头", "すべてのレンズ"};
+    result[S_OPT_SCOPE_VISIBLE] = {"Visible only", "仅可见光", "可視光のみ"};
 #if APCAM_HAVE_PHOTO_RESOLUTION
     result[S_OPT_PHOTO_RES_VIDEO] = {"Video frame (no pause)", "视频帧（不中断）", "動画フレーム（中断なし）"};
     result[S_OPT_PHOTO_RES_BINNED] = {"Binned sensor " APCAM_PHOTO_BINNED_NAME " (pauses video)", "传感器合并模式 " APCAM_PHOTO_BINNED_NAME "（暂停视频）", "ビニング " APCAM_PHOTO_BINNED_NAME "（動画を一時停止）"};
@@ -937,7 +939,9 @@ static constexpr Translations translations = [] {
     result[S_H_TIMEZONE] = {"Built-in IANA timezone name. GMT (UTC+0) is the default; daylight saving is automatic.", "内置 IANA 时区名称。默认为 GMT（UTC+0），自动应用夏令时。", "内蔵 IANA タイムゾーン名。デフォルトは GMT（UTC+0）で、夏時間は自動適用されます。"};
     result[S_P_PHOTO_SCOPE] = {"Photo capture scope", "拍照范围", "静止画の撮影範囲"};
 /* Cameras whose photos are JPEGs only: no radiometric plane. */
-#if APCAM_TARGET == APCAM_TARGET_C13 || APCAM_TARGET == APCAM_TARGET_Z2_MINI
+#if APCAM_HAVE_PHOTO_SCOPE_VISIBLE
+    result[S_H_PHOTO_SCOPE] = {"All lenses saves an RGB JPEG and a thermal-display JPEG. Visible only saves the RGB JPEG alone; Thermal only, the thermal-display JPEG alone.", "“全部镜头”保存一张 RGB 图像和一张热成像显示图像（JPEG）。“仅可见光”只保存 RGB 图像；“仅热成像”只保存热成像显示图像。", "「すべてのレンズ」は RGB 画像とサーマル表示画像を JPEG で保存します。「可視光のみ」は RGB 画像のみ、「サーマルのみ」はサーマル表示画像のみを保存します。"};
+#elif APCAM_TARGET == APCAM_TARGET_C13 || APCAM_TARGET == APCAM_TARGET_Z2_MINI
     result[S_H_PHOTO_SCOPE] = {"Thermal saves a thermal-display JPEG. All also saves an RGB JPEG.", "“仅热成像”保存一张热成像显示图像（JPEG）。“全部镜头”还会保存一张 RGB 图像（JPEG）。", "「サーマルのみ」はサーマル表示画像を JPEG で保存します。「すべてのレンズ」は RGB 画像も JPEG で保存します。"};
 #else
     result[S_H_PHOTO_SCOPE] = {"Thermal saves the radiometric plane only. All saves both visible lenses, the thermal display and the radiometric plane.", "“仅热成像”只保存辐射测温数据；“全部镜头”保存两个可见光镜头的图像、热成像显示图像和辐射测温数据。", "「サーマルのみ」は放射温度データのみを保存します。「すべてのレンズ」は 2 つの可視光レンズの画像、サーマル表示画像、放射温度データをすべて保存します。"};

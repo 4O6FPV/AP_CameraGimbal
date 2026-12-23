@@ -544,6 +544,9 @@ struct ini_update {
 static const struct option photo_scope_options[] = {
     {"thermal", S_OPT_SCOPE_THERMAL},
     {"all", S_OPT_SCOPE_ALL},
+#if APCAM_HAVE_PHOTO_SCOPE_VISIBLE
+    {"visible", S_OPT_SCOPE_VISIBLE},
+#endif
 };
 
 #if APCAM_HAVE_PHOTO_RESOLUTION
@@ -745,7 +748,7 @@ static const struct parameter replacement_parameters[] = {
     {"timezone", "general", "timezone", S_P_TIMEZONE, S_H_TIMEZONE,
      PARAM_TIMEZONE, 1, 127, 0, NULL, 0},
     {"photo_scope", "capture", "photo_scope", S_P_PHOTO_SCOPE, S_H_PHOTO_SCOPE,
-     PARAM_ENUM, 0, 0, 0, photo_scope_options, 2},
+     PARAM_ENUM, 0, 0, 0, photo_scope_options, sizeof(photo_scope_options) / sizeof(photo_scope_options[0])},
     {"orientation", "mount", "orientation", S_P_ORIENTATION, S_H_ORIENTATION,
      PARAM_ENUM, 0, 0, 0, orientation_options, sizeof(orientation_options)/sizeof(orientation_options[0])},
     {"uart_protocol", "uart", "protocol", S_P_UART_PROTOCOL,

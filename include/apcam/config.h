@@ -16,6 +16,8 @@
 enum ca_photo_scope {
     CA_PHOTO_SCOPE_THERMAL = 0,
     CA_PHOTO_SCOPE_ALL = 1,
+    /* The visible (RGB) camera alone, where APCAM_HAVE_PHOTO_SCOPE_VISIBLE. */
+    CA_PHOTO_SCOPE_VISIBLE = 2,
 };
 
 /* Which camera a recording keeps, on cameras with thermal video: the RGB
