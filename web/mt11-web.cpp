@@ -102,8 +102,8 @@
 #else
 #define FIRMWARE_NAME_PATTERNS FIRMWARE_PREFIX "*" FIRMWARE_SUFFIX
 #endif
-/* Z1-Mini: the web server verifies and installs the .gcu overlay itself, then reboots. */
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+/* XFRobot Z1/Z2-Mini: the web server verifies and installs the .gcu overlay itself, then reboots. */
+#if APCAM_XFROBOT_GCU
 #define WEB_INSTALLS_FIRMWARE 1
 #else
 #define WEB_INSTALLS_FIRMWARE 0
@@ -120,6 +120,24 @@
 #define WEB_UPGRADE_REBOOTS_JS "false"
 #endif
 #define DEFAULT_CAMERA_KIND CAMERA_REPLACEMENT
+/* A red record button that shows how long the camera has recorded, on the
+ * Photos and Live pages, through the local control channel. (The C11, which
+ * records through it too, keeps its two buttons.) */
+#if APCAM_TARGET == APCAM_TARGET_Z2_MINI
+#define WEB_HAVE_RECORD_CONTROL 1
+#else
+#define WEB_HAVE_RECORD_CONTROL 0
+#endif
+/* The Z2-Mini keeps no time while it is off: a login sets its clock from the
+ * browser's when the clock has not been set since power-up. */
+#if APCAM_TARGET == APCAM_TARGET_Z2_MINI
+#define WEB_LOGIN_TIME_SYNC 1
+#else
+#define WEB_LOGIN_TIME_SYNC 0
+#endif
+/* Status names what set the camera's clock (camera-app tracks it), and the
+ * web server tells camera-app when it set the clock from a browser. */
+#define WEB_CLOCK_SOURCES APCAM_HAVE_CLOCK_SOURCES
 #if APCAM_HAVE_THERMAL
 #define TARGET_TEXT(mt11, a8) mt11
 #else
@@ -227,7 +245,7 @@ static char session_epoch[65];
 
 #include "APC_StringBuffer.h"
 #include "APC_WebRoot.h"
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+#if APCAM_XFROBOT_GCU
 #include "APC_RecoveryPage.h"
 #endif
 static APC_WebRoot webroot;
@@ -533,6 +551,9 @@ struct ini_update {
 static const struct option photo_scope_options[] = {
     {"thermal", S_OPT_SCOPE_THERMAL},
     {"all", S_OPT_SCOPE_ALL},
+#if APCAM_HAVE_PHOTO_SCOPE_RGB
+    {"rgb", S_OPT_SCOPE_RGB},
+#endif
 };
 
 #if APCAM_HAVE_PHOTO_RESOLUTION
@@ -605,6 +626,13 @@ static const struct option sub_resolution_options[] = {
     {"1280x720", S_OPT_RES_720},
 #endif
 };
+#if APCAM_HAVE_RECORDING_CAMERA
+static const struct option recording_camera_options[] = {
+    {"rgb", S_OPT_RECORD_RGB},
+    {"thermal", S_OPT_RECORD_THERMAL},
+    {"both", S_OPT_RECORD_BOTH},
+};
+#endif
 static const struct option recording_resolution_options[] = {
 #if APCAM_RECORDING_RESOLUTIONS & APCAM_RES_MASK_2160P
     {"3840x2160", S_OPT_RES_4K},
@@ -731,7 +759,7 @@ static const struct parameter replacement_parameters[] = {
     {"timezone", "general", "timezone", S_P_TIMEZONE, S_H_TIMEZONE,
      PARAM_TIMEZONE, 1, 127, 0, NULL, 0},
     {"photo_scope", "capture", "photo_scope", S_P_PHOTO_SCOPE, S_H_PHOTO_SCOPE,
-     PARAM_ENUM, 0, 0, 0, photo_scope_options, 2},
+     PARAM_ENUM, 0, 0, 0, photo_scope_options, sizeof(photo_scope_options) / sizeof(photo_scope_options[0])},
     {"orientation", "mount", "orientation", S_P_ORIENTATION, S_H_ORIENTATION,
      PARAM_ENUM, 0, 0, 0, orientation_options, sizeof(orientation_options)/sizeof(orientation_options[0])},
     {"uart_protocol", "uart", "protocol", S_P_UART_PROTOCOL,
@@ -816,6 +844,11 @@ static const struct parameter replacement_parameters[] = {
      sizeof(recording_resolution_options) / sizeof(recording_resolution_options[0])},
     {"autorecord", "recording", "autorecord", S_P_AUTORECORD, S_H_AUTORECORD_APP,
      PARAM_ENUM, 0, 0, 0, autorecord_options, 3},
+#if APCAM_HAVE_RECORDING_CAMERA
+    {"recording_camera", "recording", "camera", S_P_RECORDING_CAMERA, S_H_RECORDING_CAMERA,
+     PARAM_ENUM, 0, 0, 0, recording_camera_options,
+     sizeof(recording_camera_options) / sizeof(recording_camera_options[0])},
+#endif
 #if APCAM_HAVE_PHOTO_RESOLUTION
     {"photo_resolution", "capture", "resolution", S_P_PHOTO_RESOLUTION, S_H_PHOTO_RESOLUTION,
      PARAM_ENUM, 0, 0, 0, photo_resolution_options, 3},
@@ -1067,6 +1100,9 @@ static const char *replacement_defaults[] = {
     "h265",
 #endif
     APCAM_RESOLUTION_NAME(APCAM_DEFAULT_RECORDING_RESOLUTION), "false",
+#if APCAM_HAVE_RECORDING_CAMERA
+    "rgb",
+#endif
 #if APCAM_HAVE_PHOTO_RESOLUTION
     "video",
 #endif
@@ -1234,7 +1270,7 @@ static unsigned port_from_env(const char *name, unsigned fallback)
 static unsigned live_video_port(void)
 {
     unsigned port = LIVE_VIDEO_PORT;
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+#if APCAM_XFROBOT_GCU
     unsigned rtsp = port_from_env("CAMERA_APP_RTSP_PORT", 8554);
     if (rtsp < 65535) port = rtsp + 1;
 #endif
@@ -3001,6 +3037,46 @@ done:
     return ok;
 }
 
+#if WEB_CLOCK_SOURCES
+static void note_browser_clock(void);
+#endif
+
+#if WEB_LOGIN_TIME_SYNC
+/* Whether the camera's clock is still unset since power-up: before
+ * 1 September 2026 UTC, the date camera-app also requires before it takes the
+ * autopilot's GPS time. A clock set by Sync, an earlier login or the
+ * autopilot is left alone. Tests give the camera's clock in
+ * MT11_WEB_TEST_CLOCK_S. */
+static bool camera_clock_unset(void)
+{
+    const time_t earliest_valid = 1788220800;
+#ifdef MT11_WEB_TEST
+    const char *clock = getenv("MT11_WEB_TEST_CLOCK_S");
+    if (clock != NULL && *clock != '\0') return strtoll(clock, NULL, 10) < (long long)earliest_valid;
+#endif
+    return time(NULL) < earliest_valid;
+}
+
+/* At login: the clock from the browser time the login form sent, if the
+ * camera has none. Never a reason to refuse the login. */
+static void sync_time_at_login(const APC_HTTPRequest *request, const char *peer)
+{
+    size_t length = 0;
+    char *value = form_value(request, "time_ms", &length);
+    const bool sent = value != NULL && length != 0U;
+    free(value);
+    if (!sent || !camera_clock_unset()) return;
+    char error[256];
+    if (sync_time_from_browser(request, error, sizeof(error))) {
+        log_message("camera time synchronized from browser at login by %s", peer);
+#if WEB_CLOCK_SOURCES
+        note_browser_clock();
+#endif
+    } else
+        log_message("browser time at login not used for %s: %s", peer, error);
+}
+#endif
+
 #if WEB_HAVE_SSH_KEYS
 static char *read_authorized_keys(size_t *length)
 {
@@ -3756,7 +3832,10 @@ static bool send_local_command(const apcam_manual_packet &packet, apcam_manual_p
     struct sockaddr_in address={.sin_family=AF_INET,.sin_port=htons(port),.sin_addr = { .s_addr = htonl(INADDR_LOOPBACK) }};
     // MT11 optical zoom and focus moves are synchronous and can exceed one
     // second. Renewals can queue behind them on the camera's control loop.
-    const struct timeval timeout = packet.action == APCAM_GET_LIVE_STATUS ? timeval{0, 300000} : timeval{5, 0};
+    const struct timeval timeout = packet.action == APCAM_GET_LIVE_STATUS ||
+                                   packet.action == APCAM_GET_RECORDING_STATUS ||
+                                   packet.action == APCAM_GET_CLOCK_STATUS ||
+                                   packet.action == APCAM_CLOCK_FROM_BROWSER ? timeval{0, 300000} : timeval{5, 0};
     APC_FileDescriptor socket_fd(socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0));
     int fd=socket_fd.get();
     if (fd<0 || setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout))<0 ||
@@ -3771,8 +3850,47 @@ static bool send_local_command(const apcam_manual_packet &packet, apcam_manual_p
     return true;
 }
 
+#if WEB_CLOCK_SOURCES
+/* camera-app tracks where the clock came from; a browser's time arrives here. */
+static void note_browser_clock(void)
+{
+    const apcam_manual_packet note{.magic=APCAM_MANUAL_MAGIC, .action=APCAM_CLOCK_FROM_BROWSER};
+    apcam_manual_packet reply{};
+    char error[128];
+    if (!send_local_command(note, reply, error, sizeof(error)) || reply.result != 0)
+        log_message("camera-app not told the clock came from a browser: %s",
+                    reply.result != 0 ? strerror(-reply.result) : error);
+}
+
+/* What set the camera's clock, for Status; NULL while camera-app does not
+ * answer and the clock is set. */
+static const char *clock_source_text(void)
+{
+#if WEB_LOGIN_TIME_SYNC
+    if (camera_clock_unset()) return T(S_CLOCK_UNSET);
+#else
+    if (time(NULL) < (time_t)1788220800) return T(S_CLOCK_UNSET);
+#endif
+    const apcam_manual_packet query{.magic=APCAM_MANUAL_MAGIC, .action=APCAM_GET_CLOCK_STATUS};
+    apcam_manual_packet reply{};
+    char error[128];
+    if (!send_local_command(query, reply, error, sizeof(error)) || reply.result != 0) return NULL;
+    switch (reply.clock.source) {
+    case 0: return T(S_CLOCK_UNSET);
+    case 1: return T(S_CLOCK_KEPT);
+    case 2: return T(S_CLOCK_FLIGHT_CONTROLLER);
+    case 3: return T(S_CLOCK_GROUND_STATION);
+    case 4: return T(S_CLOCK_BROWSER);
+    case 5: return T(S_CLOCK_OTHER);
+    }
+    return NULL;
+}
+#endif
+
+/* *taken: the request failed because another controller ended this
+ * browser's manual control (HTTP 409). */
 static bool send_live_control(const APC_HTTPRequest *request, char *error,
-                              size_t error_size, char acquired[33])
+                              size_t error_size, char acquired[33], bool *taken)
 {
     size_t n=0;
     char *action=form_value(request,"action",&n);
@@ -3781,6 +3899,7 @@ static bool send_live_control(const APC_HTTPRequest *request, char *error,
     struct apcam_manual_packet packet={.magic=APCAM_MANUAL_MAGIC};
     bool ok=false;
     acquired[0]='\0';
+    *taken=false;
     char *sequence=form_value(request,"seq",&n);
     const char *actions[]={"acquire","renew","release","left","right","up","down","center","zoom"};
     for (unsigned i=0; action && i<sizeof(actions)/sizeof(actions[0]); i++)
@@ -3808,7 +3927,9 @@ static bool send_live_control(const APC_HTTPRequest *request, char *error,
             snprintf(error,error_size,"%s",T(pulse ? S_E_RATE_RANGE : S_E_ZOOM_RANGE)); goto done;
         }
     }
-    if (packet.action!=APCAM_MANUAL_ACQUIRE) {
+    /* Digital zoom needs no lease: a page without manual control sends none. */
+    if (packet.action!=APCAM_MANUAL_ACQUIRE &&
+        !(APCAM_ZOOM_WITHOUT_MANUAL && packet.action==APCAM_MANUAL_ZOOM && (!lease || !*lease))) {
         if (!lease || strlen(lease)!=32 || strspn(lease,"0123456789abcdef")!=32) {
             snprintf(error,error_size,"%s",T(S_JS_ENABLE_FIRST)); goto done;
         }
@@ -3820,8 +3941,11 @@ static bool send_live_control(const APC_HTTPRequest *request, char *error,
     apcam_manual_packet reply{};
     if (!send_local_command(packet, reply, error, error_size)) goto done;
     if (reply.result) {
+        *taken=reply.result==-EOWNERDEAD;
         snprintf(error,error_size,"%s",reply.result==-EBUSY ? "Manual gimbal control is in use by another live view." :
                  reply.result==-EACCES ? "Manual control expired or the camera app restarted. Enable it again." :
+                 *taken ? T(S_MANUAL_TAKEN_OVER) :
+                 packet.action==APCAM_MANUAL_ZOOM ? "Camera could not apply the zoom." :
                  "Camera could not apply manual control.");
         goto done;
     }
@@ -4061,7 +4185,11 @@ static bool set_lidar_enabled(bool enabled, char *error, size_t error_size)
 }
 #endif
 
-#if APCAM_TARGET == APCAM_TARGET_C11 || APCAM_TARGET == APCAM_TARGET_C13
+/* The Z2-Mini's camera app answers MAVLink only once it has heard a flight
+ * controller, so its Photos page uses the local control channel, which works
+ * on the bench too. */
+#if APCAM_TARGET == APCAM_TARGET_C11 || APCAM_TARGET == APCAM_TARGET_C13 || \
+    APCAM_TARGET == APCAM_TARGET_Z2_MINI
 static bool local_capture(unsigned action, char *error, size_t error_size)
 {
     apcam_manual_packet packet{.magic=APCAM_MANUAL_MAGIC, .action=action}, reply{};
@@ -4072,6 +4200,17 @@ static bool local_capture(unsigned action, char *error, size_t error_size)
     const bool nfs = realpath(MEDIA_ROOT, media) && !strcmp(media, C13_NFS_ROOT);
     if (reply.result == -ENODEV && !nfs) snprintf(error, error_size, T(S_E_FW_MICROSD), strerror(ENODEV));
     else snprintf(error, error_size, "%s", strerror(-reply.result));
+#elif APCAM_TARGET == APCAM_TARGET_Z2_MINI
+    /* The camera log names the exact cause; the message, what was asked.
+     * EAGAIN: no video yet, or paused while the SoC cools, with camera-app
+     * running. */
+    const bool photo = action == APCAM_CAPTURE_PHOTO;
+    if (reply.result == -ENODEV) snprintf(error, error_size, T(S_E_FW_MICROSD), strerror(ENODEV));
+    else if (reply.result == -EAGAIN)
+        snprintf(error, error_size, "%s", T(photo ? S_E_NO_VIDEO_PHOTO : S_E_NO_VIDEO_RECORDING));
+    else if (reply.result == -ENODATA)
+        snprintf(error, error_size, "%s", T(photo ? S_E_NO_THERMAL_VIDEO : S_E_NO_THERMAL_RECORDING));
+    else snprintf(error, error_size, "%s", T(photo ? S_E_CAPTURE_FAILED : S_E_RECORD_FAILED));
 #else
     snprintf(error, error_size, "%s", T(S_E_CAPTURE_FAILED));
 #endif
@@ -4184,6 +4323,78 @@ static bool trigger_camera_photo(char *error, size_t error_size)
         return false;
     }
     return true;
+}
+#endif
+#if WEB_HAVE_RECORD_CONTROL
+/* What the camera app says of recording, whoever started it: the Photos page's
+ * button, MAVLink, or automatic recording. Unknown while it does not answer. */
+struct recording_state {
+    bool known, active, saving;
+    uint32_t elapsed_ms;
+};
+static recording_state read_recording_state(void)
+{
+    recording_state state{};
+    const apcam_manual_packet query{.magic=APCAM_MANUAL_MAGIC, .action=APCAM_GET_RECORDING_STATUS};
+    apcam_manual_packet reply{};
+    char error[128];
+    if (send_local_command(query, reply, error, sizeof(error)) && reply.result == 0) {
+        state.known = true;
+        state.active = (reply.recording.flags & APCAM_RECORDING_ACTIVE) != 0;
+        state.saving = !state.active && (reply.recording.flags & APCAM_RECORDING_SAVING) != 0;
+        state.elapsed_ms = state.active ? reply.recording.elapsed_ms : 0;
+    }
+    return state;
+}
+static void send_recording_json(int fd)
+{
+    const recording_state state = read_recording_state();
+    char json[160];
+    if (state.known)
+        snprintf(json, sizeof(json), "{\"recording\":%s,\"saving\":%s,\"elapsed_ms\":%u}\n",
+                 state.active ? "true" : "false", state.saving ? "true" : "false", (unsigned)state.elapsed_ms);
+    else
+        snprintf(json, sizeof(json), "{\"recording\":null,\"saving\":false,\"elapsed_ms\":0}\n");
+    send_response(fd, 200, "OK", "application/json; charset=utf-8", json, strlen(json),
+                  "Cache-Control: no-store\r\n");
+}
+/* m:ss, or h:mm:ss from an hour, as the script shows it. */
+static void format_recording_time(uint32_t elapsed_ms, char *text, size_t size)
+{
+    const unsigned seconds = elapsed_ms / 1000U;
+    if (seconds >= 3600U)
+        snprintf(text, size, "%u:%02u:%02u", seconds / 3600U, seconds / 60U % 60U, seconds % 60U);
+    else
+        snprintf(text, size, "%02u:%02u", seconds / 60U, seconds % 60U);
+}
+/* The record button, red while recording, with how long it has been: drawn as
+ * the camera app says now, and kept current by record.js. Without the script
+ * it is a form for the Photos page's record actions. */
+static void append_record_control(APC_StringBuffer *page)
+{
+    const recording_state state = read_recording_state();
+    char elapsed[32];
+    format_recording_time(state.elapsed_ms, elapsed, sizeof(elapsed));
+    page->appendf("<form method=post class=record-control data-record><input type=hidden name=csrf value=\"%s\">"
+                  "<button class=\"record-toggle%s\" formaction=/sensors/record/%s aria-pressed=%s%s>%s</button>"
+                  " <span class=\"record-state%s\" role=status>",
+                  csrf_token, state.active ? " danger" : "", state.active ? "stop" : "start",
+                  state.active ? "true" : "false", state.saving ? " disabled" : "",
+                  T(state.active ? S_SENSORS_RECORD_STOP : S_SENSORS_RECORD_START),
+                  state.active ? " recording" : "");
+    if (state.active) page->appendf("%s %s", T(S_RECORD_REC), elapsed);
+    else if (state.saving) page->append(T(S_RECORD_SAVING));
+    else if (!state.known) page->append(T(S_RECORD_UNKNOWN));
+    page->append("</span></form>");
+}
+/* Live's photo button: record.js takes the photo and says how it went, without
+ * leaving the page. Without the script it is the Photos page's capture form. */
+static void append_photo_control(APC_StringBuffer *page)
+{
+    page->appendf("<form method=post action=/sensors/capture class=photo-control data-photo>"
+                  "<input type=hidden name=csrf value=\"%s\"><button type=submit class=photo-button>%s</button>"
+                  " <span class=photo-state role=status></span></form>",
+                  csrf_token, T(S_SENSORS_CAPTURE));
 }
 #endif
 
@@ -5458,6 +5669,10 @@ static char *render_page(const char *message, bool message_is_error, size_t *pag
     page.appendf("<tr><th>%s</th><td>", T(S_STATUS_WEB_SERVICE));
     page.appendf(T(S_STATUS_WEB_PID_RSS), (long)getpid(), web_rss);
     webroot.render(page, "status-time.html", {T(S_STATUS_TIME), now_text, csrf_token, T(S_STATUS_SYNC)});
+#if WEB_CLOCK_SOURCES
+    if (const char *source = clock_source_text())
+        page.appendf("<tr><th>%s</th><td id=clock-source>%s</td></tr>", T(S_STATUS_CLOCK_SOURCE), source);
+#endif
     page.appendf("<tr><th>%s</th><td>%s</td></tr>", T(S_STATUS_UPTIME), uptime_text);
 #if APCAM_TARGET == APCAM_TARGET_A8
     {
@@ -5657,8 +5872,16 @@ static char *render_sensors_page(const char *message, bool message_is_error,
 #if WEB_HAVE_THERMAL
     webroot.render(page, "sensors-values.html", {T(S_SENSORS_LIVE), T(S_SENSORS_LIDAR), T(S_LOADING), T(S_ENABLE), T(S_SENSORS_MIN), T(S_LOADING), T(S_SENSORS_MAX), T(S_LOADING), T(S_SENSORS_CPU), T(S_LOADING), T(S_SENSORS_UPDATING), T(S_SENSORS_LASER_NOTICE)});
 #endif
+#if APCAM_HAVE_PHOTO
     webroot.render(page, "sensors-capture.html", {T(S_SENSORS_SHUTTER), T(S_SENSORS_SHUTTER_TEXT), csrf_token, T(S_SENSORS_CAPTURE)});
-#if APCAM_TARGET == APCAM_TARGET_C11
+#else
+    /* No photos to take: say so, rather than offer a button that always fails. */
+    page.appendf("<section class=card><h2>%s</h2><p>%s</p>", T(S_SENSORS_SHUTTER), T(S_SENSORS_VIDEO_ONLY));
+#endif
+#if WEB_HAVE_RECORD_CONTROL
+    append_record_control(&page);
+    page.appendf("<p><a href=\"/files?path=%s/DCIM/record\">%s</a></p>", MEDIA_ROOT, T(S_SENSORS_BROWSE_REC));
+#elif APCAM_TARGET == APCAM_TARGET_C11
     page.appendf("<form method=post><input type=hidden name=csrf value=\"%s\">"
                  "<button formaction=/sensors/record/start>%s</button> "
                  "<button formaction=/sensors/record/stop>%s</button></form>"
@@ -5666,7 +5889,7 @@ static char *render_sensors_page(const char *message, bool message_is_error,
                  csrf_token, T(S_SENSORS_RECORD_START), T(S_SENSORS_RECORD_STOP),
                  MEDIA_ROOT, T(S_SENSORS_BROWSE_REC));
 #endif
-#if APCAM_HAVE_THERMAL_VIDEO
+#if APCAM_HAVE_THERMAL_VIDEO && APCAM_HAVE_PHOTO
     page.appendf("<p class=muted>%s</p>", T(S_SENSORS_SCOPE_NOTE));
 #endif
     page.appendf("</section></div><section class=card><h2>%s</h2>", T(S_SENSORS_RECENT));
@@ -5707,6 +5930,9 @@ static char *render_sensors_page(const char *message, bool message_is_error,
 #if WEB_HAVE_THERMAL
     page.appendf("<script src=/sensors.js data-csrf=\"%s\" defer></script>", csrf_token);
 #endif
+#if WEB_HAVE_RECORD_CONTROL
+    page.appendf("<script src=/record.js data-csrf=\"%s\" defer></script>", csrf_token);
+#endif
     page.append("</body></html>");
     *page_len = page.size();
     return page.release();
@@ -5736,11 +5962,23 @@ static char *render_live_page(size_t *page_len)
     /* The second stream is only offered when the target has one. */
     char secondary[160] = "";
     if (APCAM_NUM_STREAMS >= 2)
-        snprintf(secondary, sizeof(secondary), "<option value=1>%s</option>", T(S_LIVE_SECONDARY));
+        snprintf(secondary, sizeof(secondary), "<option value=1>%s</option>",
+                 T(APCAM_STREAM2_THERMAL ? S_LIVE_THERMAL : S_LIVE_SECONDARY));
     const bool hevc_fallback = APC_WebRoot::known_asset("hevc-worker.js");
     const char *hevc_help = hevc_fallback ? T(S_LIVE_HELP) : "";
-    webroot.render(page, "live-video.html", {T(S_LIVE_STREAM), T(S_LIVE_MAIN), secondary, T(S_LIVE_STARTING), hevc_help, T(S_LIVE_PTZ), T(S_LIVE_ENABLE_MANUAL), T(S_LIVE_MANUAL_NOTICE), T(S_LIVE_EXTERNAL), T(S_LIVE_EXTERNAL_HELP), APC_TemplateValue("%u", port_from_env("CAMERA_APP_RTSP_PORT", 8554))});
-    webroot.render(page, "live-controls.html", {T(S_LIVE_CENTRE), T(S_LIVE_RATE), T(S_LIVE_ZOOM), APC_TemplateValue("%g", (double)APC_Camera::get_singleton().zoom_control_max()), T(S_LIVE_NO_COMMANDS), T(S_LIVE_ATTITUDE), T(S_LIVE_ATTITUDE_UNAVAILABLE), T(S_LIVE_YAW), T(S_LIVE_ROLL), T(S_LIVE_PITCH), T(S_LIVE_YAW), T(S_LIVE_ROLL_RATE), T(S_LIVE_PITCH_RATE), T(S_LIVE_YAW_RATE), T(S_LIVE_WAITING_GIMBAL), csrf_token, APCAM_TARGET == APCAM_TARGET_ZT30 ? "1" : "0", hevc_fallback ? "1" : "0"});
+    /* The REC badge on the picture; the record and photo buttons under it, so
+     * a photo needs no other page (leaving this one hands the gimbal back). */
+    APC_StringBuffer record_badge, record_control;
+#if WEB_HAVE_RECORD_CONTROL
+    record_badge.appendf("<span class=rec-badge data-record-badge hidden>%s</span>", T(S_RECORD_REC));
+    record_control.append("<div class=live-actions>");
+    append_record_control(&record_control);
+    append_photo_control(&record_control);
+    record_control.appendf("</div><script src=/record.js data-csrf=\"%s\" defer></script>", csrf_token);
+    if (!record_badge.valid() || !record_control.valid()) page.invalidate();
+#endif
+    webroot.render(page, "live-video.html", {T(S_LIVE_STREAM), T(S_LIVE_MAIN), secondary, T(S_LIVE_STARTING), hevc_help, T(S_LIVE_PTZ), T(S_LIVE_ENABLE_MANUAL), T(APCAM_MAVLINK_ENDS_MANUAL && APCAM_ZOOM_WITHOUT_MANUAL ? S_LIVE_MANUAL_NOTICE_SHARED : S_LIVE_MANUAL_NOTICE), T(S_LIVE_EXTERNAL), T(S_LIVE_EXTERNAL_HELP), APC_TemplateValue("%u", port_from_env("CAMERA_APP_RTSP_PORT", 8554)), record_badge.data(), record_control.data()});
+    webroot.render(page, "live-controls.html", {T(S_LIVE_CENTRE), T(S_LIVE_RATE), T(S_LIVE_ZOOM), APC_TemplateValue("%g", (double)APC_Camera::get_singleton().zoom_control_max()), T(S_LIVE_NO_COMMANDS), T(S_LIVE_ATTITUDE), T(S_LIVE_ATTITUDE_UNAVAILABLE), T(S_LIVE_YAW), T(S_LIVE_ROLL), T(S_LIVE_PITCH), T(S_LIVE_YAW), T(S_LIVE_ROLL_RATE), T(S_LIVE_PITCH_RATE), T(S_LIVE_YAW_RATE), T(S_LIVE_WAITING_GIMBAL), csrf_token, APCAM_TARGET == APCAM_TARGET_ZT30 || APCAM_TARGET == APCAM_TARGET_Z2_MINI ? "1" : "0", hevc_fallback ? "1" : "0", APCAM_ZOOM_WITHOUT_MANUAL ? "1" : "0"});
 #if !APCAM_HAVE_ZOOM
     page.append("<style>.zoom-row:has(#live-zoom){display:none}</style>");
 #endif
@@ -5943,6 +6181,13 @@ static char *render_parameter_page(const char *message, bool message_is_error,
                     const auto *lens=camera.lens(i);
                     const char *key=lens->type()==APC_Lens::Type::Thermal ? "thermal" :
                         i==1 || APCAM_TARGET==APCAM_TARGET_ZR10 ? "zoom" : "wide";
+                    /* Only lenses with calibration parameters (the Z2-Mini's
+                     * thermal lens has none). */
+                    bool calibrated=false;
+#define CAL_KEY(K, L, I) calibrated=calibrated || !strcmp(key, #L);
+                    APCAM_CAL_LENSES(CAL_KEY)
+#undef CAL_KEY
+                    if (!calibrated) continue;
                     double hfov=lens->get_FOV();
 #ifdef ZT30_WEB_DEV
                     if (lens->type()==APC_Lens::Type::Thermal) {
@@ -6355,7 +6600,7 @@ static bool send_missing_webroot_error(int fd)
 static char *render_login_page(const char *message, bool message_is_error,
                                size_t *page_len)
 {
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+#if APCAM_XFROBOT_GCU
     if (!webroot.available()) return APC_RecoveryPage::render(true, login_token, message, page_len);
 #endif
     APC_StringBuffer page;
@@ -6369,7 +6614,9 @@ static char *render_login_page(const char *message, bool message_is_error,
     page.appendf("</h1><div class=muted>%s</div></header>", T(S_LOGIN_SUBTITLE));
     append_logo(&page, "/");
     append_notice(&page, message, message_is_error);
-    webroot.render(page, "login-form.html", {login_token, T(S_LOGIN_USERNAME), T(S_LOGIN_PASSWORD), T(S_LANGUAGE)});
+    /* language.js fills login-time-ms with the browser's clock as the form is sent. */
+    webroot.render(page, "login-form.html", {login_token, T(S_LOGIN_USERNAME), T(S_LOGIN_PASSWORD), T(S_LANGUAGE),
+                                             WEB_LOGIN_TIME_SYNC ? "<input id=login-time-ms type=hidden name=time_ms>" : ""});
     append_language_select(&page, "lang-login");
     page.appendf("</div><button type=submit>%s</button></form><p class=help>", T(S_LOGIN_BUTTON));
     page.appendf(T(S_LOGIN_FIRST_TIME), PASSWORD_PATH);
@@ -6491,6 +6738,9 @@ static void handle_login(int fd, const APC_HTTPRequest *request, const char *pee
         goto done;
     }
     log_message("admin logged in from %s", peer);
+#if WEB_LOGIN_TIME_SYNC
+    sync_time_at_login(request, peer);
+#endif
     snprintf(headers + strlen(headers), sizeof(headers) - strlen(headers),
              "Set-Cookie: session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%u\r\n",
              session, SESSION_LIFETIME_SECONDS);
@@ -6725,7 +6975,11 @@ static void send_live_attitude_json(int fd)
     }
 #endif
 
-#if APCAM_TARGET == APCAM_TARGET_C11 || APCAM_TARGET == APCAM_TARGET_C13
+#if APCAM_TARGET == APCAM_TARGET_C11 || APCAM_TARGET == APCAM_TARGET_C13 || APCAM_TARGET == APCAM_TARGET_Z2_MINI
+    /* The zoom and the gimbal's joint angles, from the local channel, with or
+     * without a flight controller. On the Z2-Mini the angles go past straight
+     * down or up, which its MAVLink attitude, read as Euler angles, folds:
+     * -110 at yaw 0 would show as -70 with yaw and roll 180. */
     const apcam_manual_packet query{.magic=APCAM_MANUAL_MAGIC, .action=APCAM_GET_LIVE_STATUS};
     apcam_manual_packet reply{};
     char error[128];
@@ -6841,12 +7095,16 @@ static void send_asset(int fd, const char *name, const char *mime, const char *h
                                           !strcmp(name, "hevc-worker.js"));
 }
 
+/* A script that shares its page with another one passes block: its L is then
+ * its own, in a block, rather than a second global L, which would stop the
+ * later script from running at all. */
 static void send_script(int fd, const struct js_string *items, size_t count,
-                        const char *body)
+                        const char *body, bool block = false)
 {
     APC_StringBuffer script;
 
     script.reset();
+    if (block) script.append("{\n");
     script.append("const L = {");
     for (size_t i = 0; i < count; i++) {
         script.appendf("%s%s:'", i != 0 ? "," : "", items[i].key);
@@ -6854,7 +7112,7 @@ static void send_script(int fd, const struct js_string *items, size_t count,
         script.append("'");
     }
     script.append("};\n");
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+#if APCAM_XFROBOT_GCU
     if (strcmp(body, "upgrade.js") == 0 && !webroot.available()) {
         if (!script.append(apcam_recovery_upgrade_js)) {
             send_text_errorf(fd, 500, "Internal Server Error", S_OUT_OF_MEMORY);
@@ -6866,6 +7124,7 @@ static void send_script(int fd, const struct js_string *items, size_t count,
         send_text_error(fd, 503, "Service Unavailable", "Web asset unavailable\n", NULL);
         return;
     }
+    if (block) script.append("}\n");
     send_response(fd, 200, "OK", "application/javascript; charset=utf-8",
                   script.data(), script.size(), NULL);
     script.reset();
@@ -6915,6 +7174,20 @@ static void send_sensors_script(int fd)
     };
 
     send_script(fd, items, sizeof(items) / sizeof(items[0]), sensors_script);
+}
+#endif
+
+#if WEB_HAVE_RECORD_CONTROL
+static void send_record_script(int fd)
+{
+    const struct js_string items[] = {
+        {"start", T(S_SENSORS_RECORD_START)}, {"stop", T(S_SENSORS_RECORD_STOP)},
+        {"rec", T(S_RECORD_REC)}, {"saving", T(S_RECORD_SAVING)}, {"unknown", T(S_RECORD_UNKNOWN)},
+        {"failed", T(S_RECORD_FAILED)}, {"unknownError", T(S_JS_UNKNOWN_ERROR)},
+        {"photoSaved", T(S_PHOTO_CAPTURED)}, {"photoTaking", T(S_PHOTO_TAKING)}, {"photoFailed", T(S_PHOTO_FAILED)},
+    };
+    /* On the Live page beside live.js. */
+    send_script(fd, items, sizeof(items) / sizeof(items[0]), "record.js", true);
 }
 #endif
 
@@ -7112,6 +7385,8 @@ static bool receive_upload_body(int fd, const APC_HTTPRequest *request, int outp
 #include "APC_TerrainUpload.h"
 
 #if WEB_INSTALLS_FIRMWARE
+/* The overlay's web server executable: gcu/ap/z1mini-web or gcu/ap/z2mini-web. */
+#define GCU_WEB_BINARY APCAM_NAME "-web"
 /* The .gcu overlay is a ZIP of the gcu/ap and gcu/ipc files. It is checked before
  * extraction, unpacked next to GCU_ROOT, verified against its SHA256SUMS and
  * manifest, then exchanged with the running installation before a reboot. */
@@ -7198,7 +7473,7 @@ static bool gcu_entry_name_ok(const char *name, size_t length)
     if (memchr(name, 0, length)) return false;
     static const char *const allowed[] = {
         "gcu/ap/SHA256SUMS", "gcu/ap/manifest.json", "gcu/ap/service.sh",
-        "gcu/ap/camera-app", "gcu/ap/z1mini-web", "gcu/ap/ax-capture",
+        "gcu/ap/camera-app", "gcu/ap/" GCU_WEB_BINARY, "gcu/ap/ax-capture",
         "gcu/ap/camera.ini.default", "gcu/ap/web.pass.default", "gcu/ap/README.md",
         "gcu/ipc/run.sh", "gcu/ipc/camera_gcu.sh",
     };
@@ -7249,7 +7524,7 @@ static const char *check_gcu_package(int fd, size_t size, uint64_t *extracted,
 {
     static const char *const required[] = {
         "gcu/ap/SHA256SUMS", "gcu/ap/manifest.json", "gcu/ap/service.sh",
-        "gcu/ap/camera-app", "gcu/ap/z1mini-web", "gcu/ipc/run.sh", "gcu/ipc/camera_gcu.sh",
+        "gcu/ap/camera-app", "gcu/ap/" GCU_WEB_BINARY, "gcu/ipc/run.sh", "gcu/ipc/camera_gcu.sh",
     };
     static char missing[64];
     bool found[sizeof(required) / sizeof(required[0])] = {false};
@@ -7480,7 +7755,7 @@ static int install_gcu_package(const char *package, const struct gcu_package_ind
                                char *error, size_t error_size)
 {
     static const char *const executables[] = {
-        "ap/service.sh", "ap/camera-app", "ap/z1mini-web", "ap/ax-capture",
+        "ap/service.sh", "ap/camera-app", "ap/" GCU_WEB_BINARY, "ap/ax-capture",
         "ipc/run.sh", "ipc/camera_gcu.sh",
     };
     char stage[PATH_MAX];
@@ -8478,7 +8753,7 @@ static void handle_request(int fd, const char *peer)
         else if (WEB_HAVE_FIRMWARE_UPLOAD) handle_firmware_upload(fd, &request, peer);
         else send_text_errorf(fd, 404, "Not Found", S_NOT_FOUND);
     } else if (strcmp(request.method, "GET") == 0 && strcmp(request.path, "/") == 0) {
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+#if APCAM_XFROBOT_GCU
         if (!webroot.available()) {
             size_t length;
             char *page = APC_RecoveryPage::render(false, csrf_token, nullptr, &length);
@@ -8530,6 +8805,12 @@ static void handle_request(int fd, const char *peer)
         send_live_script(fd);
     } else if (strcmp(request.method, "GET") == 0 && strcmp(request.path, "/live/attitude.json") == 0) {
         send_live_attitude_json(fd);
+#if WEB_HAVE_RECORD_CONTROL
+    } else if (strcmp(request.method, "GET") == 0 && strcmp(request.path, "/record.js") == 0) {
+        send_record_script(fd);
+    } else if (strcmp(request.method, "GET") == 0 && strcmp(request.path, "/record/status.json") == 0) {
+        send_recording_json(fd);
+#endif
     } else if (strcmp(request.method, "GET") == 0 && strcmp(request.path, "/live/video1.mp4") == 0) {
         relay_live_video(fd, 0U);
     } else if (strcmp(request.method, "GET") == 0 && strcmp(request.path, "/live/video2.mp4") == 0 &&
@@ -8645,6 +8926,11 @@ static void handle_request(int fd, const char *peer)
                 || strcmp(request.path, "/sensors/record/start") == 0
                 || strcmp(request.path, "/sensors/record/stop") == 0
 #endif
+#if WEB_HAVE_RECORD_CONTROL
+                || strcmp(request.path, "/record/start") == 0
+                || strcmp(request.path, "/record/stop") == 0
+                || strcmp(request.path, "/photo/capture") == 0
+#endif
                 ) {
                 send_text_errorf(fd, 403, "Forbidden", S_CSRF_INVALID);
             } else if (strcmp(request.path, "/sensors/capture") == 0) {
@@ -8701,8 +8987,12 @@ static void handle_request(int fd, const char *peer)
             free(next);
         } else if (strcmp(request.path, "/live/control") == 0) {
             char acquired[33];
-            if (send_live_control(&request, error, sizeof(error), acquired)) {
+            bool taken;
+            if (send_live_control(&request, error, sizeof(error), acquired, &taken)) {
                 send_text_error(fd,200,"OK",acquired[0] ? acquired : T(S_COMMAND_SENT),NULL);
+            } else if (taken) {
+                /* The live page drops its lease and shows why. */
+                send_text_error(fd, 409, "Conflict", error, NULL);
             } else {
                 log_message("live gimbal control failed for %s: %s", peer,
                             error);
@@ -8730,13 +9020,35 @@ static void handle_request(int fd, const char *peer)
             }
             free(action);
 #endif
-#if APCAM_TARGET == APCAM_TARGET_C11 || APCAM_TARGET == APCAM_TARGET_C13
+#if APCAM_TARGET == APCAM_TARGET_C11 || APCAM_TARGET == APCAM_TARGET_C13 || \
+    APCAM_TARGET == APCAM_TARGET_Z2_MINI
         } else if (strcmp(request.path, "/sensors/record/start") == 0 ||
                    strcmp(request.path, "/sensors/record/stop") == 0) {
             bool start = strcmp(request.path, "/sensors/record/start") == 0;
             bool ok = local_capture(start ? APCAM_RECORD_START : APCAM_RECORD_STOP,
                                            error, sizeof(error));
             send_sensors_page(fd, ok ? T(start ? S_SENSORS_RECORD_STARTED : S_SENSORS_RECORD_STOPPED) : error, !ok);
+#endif
+#if WEB_HAVE_RECORD_CONTROL
+        } else if (strcmp(request.path, "/record/start") == 0 || strcmp(request.path, "/record/stop") == 0) {
+            /* The record button's script: the page stays, the answer is text. */
+            const bool start = strcmp(request.path, "/record/start") == 0;
+            if (local_capture(start ? APCAM_RECORD_START : APCAM_RECORD_STOP, error, sizeof(error))) {
+                log_message("recording %s from the web by %s", start ? "started" : "stopped", peer);
+                send_text_error(fd, 200, "OK", T(start ? S_SENSORS_RECORD_STARTED : S_SENSORS_RECORD_STOPPED), NULL);
+            } else {
+                log_message("web recording %s failed for %s: %s", start ? "start" : "stop", peer, error);
+                send_text_error(fd, 503, "Service Unavailable", error, NULL);
+            }
+        } else if (strcmp(request.path, "/photo/capture") == 0) {
+            /* The Live page's photo button: the page stays, the answer is text. */
+            if (trigger_camera_photo(error, sizeof(error))) {
+                log_message("photo captured from Live page by %s", peer);
+                send_text_error(fd, 200, "OK", T(S_PHOTO_CAPTURED), NULL);
+            } else {
+                log_message("Live-page photo capture failed for %s: %s", peer, error);
+                send_text_error(fd, 503, "Service Unavailable", error, NULL);
+            }
 #endif
         } else if (strcmp(request.path, "/sensors/capture") == 0) {
             if (trigger_camera_photo(error, sizeof(error))) {
@@ -8749,6 +9061,9 @@ static void handle_request(int fd, const char *peer)
         } else if (strcmp(request.path, "/time/sync") == 0) {
             if (sync_time_from_browser(&request, error, sizeof(error))) {
                 log_message("camera time synchronized from browser by %s", peer);
+#if WEB_CLOCK_SOURCES
+                note_browser_clock();
+#endif
                 send_page(fd, T(S_TIME_SYNCED), false);
             } else {
                 log_message("browser time synchronization failed for %s: %s",

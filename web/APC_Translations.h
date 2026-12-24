@@ -90,6 +90,7 @@ enum string_id {
     S_OPT_WB_INCANDESCENT,
     S_OPT_SCOPE_THERMAL,
     S_OPT_SCOPE_ALL,
+    S_OPT_SCOPE_RGB,
 #if APCAM_HAVE_PHOTO_RESOLUTION
     S_OPT_PHOTO_RES_VIDEO,
     S_OPT_PHOTO_RES_BINNED,
@@ -280,6 +281,11 @@ enum string_id {
     S_H_RAW_RECORD_FPS,
     S_P_AUTORECORD,
     S_H_AUTORECORD_APP,
+    S_P_RECORDING_CAMERA,
+    S_H_RECORDING_CAMERA,
+    S_OPT_RECORD_RGB,
+    S_OPT_RECORD_THERMAL,
+    S_OPT_RECORD_BOTH,
     S_P_RECORDING_CODEC,
     S_H_RECORDING_CODEC,
     S_P_RECORDING_RESOLUTION,
@@ -372,6 +378,11 @@ enum string_id {
     S_E_SEND_SHUTTER,
     S_E_SHUTTER_UNCONFIRMED,
     S_E_CAPTURE_FAILED,
+    S_E_NO_THERMAL_VIDEO,
+    S_E_NO_THERMAL_RECORDING,
+    S_E_NO_VIDEO_PHOTO,
+    S_E_NO_VIDEO_RECORDING,
+    S_E_RECORD_FAILED,
     S_E_APP_STOP,
     S_E_CANNOT_START,
     S_E_NOT_READY,
@@ -483,6 +494,13 @@ enum string_id {
     S_STATUS_WEB_PID_RSS,
     S_STATUS_TIME,
     S_STATUS_SYNC,
+    S_STATUS_CLOCK_SOURCE,
+    S_CLOCK_UNSET,
+    S_CLOCK_KEPT,
+    S_CLOCK_FLIGHT_CONTROLLER,
+    S_CLOCK_GROUND_STATION,
+    S_CLOCK_BROWSER,
+    S_CLOCK_OTHER,
     S_STATUS_UPTIME,
     S_STATUS_UPTIME_FORMAT,
     S_STATUS_CPU,
@@ -541,8 +559,15 @@ enum string_id {
     S_SENSORS_RECORD_STOP,
     S_SENSORS_RECORD_STARTED,
     S_SENSORS_RECORD_STOPPED,
+    S_RECORD_REC,
+    S_RECORD_SAVING,
+    S_RECORD_UNKNOWN,
+    S_RECORD_FAILED,
+    S_PHOTO_TAKING,
+    S_PHOTO_FAILED,
     S_SENSORS_BROWSE_REC,
     S_SENSORS_SCOPE_NOTE,
+    S_SENSORS_VIDEO_ONLY,
     S_SENSORS_RECENT,
     S_SENSORS_NO_PHOTOS,
     S_SENSORS_BROWSE,
@@ -565,6 +590,7 @@ enum string_id {
     S_LIVE_STREAM,
     S_LIVE_MAIN,
     S_LIVE_SECONDARY,
+    S_LIVE_THERMAL,
     S_LIVE_STARTING,
     S_LIVE_HELP,
     S_LIVE_EXTERNAL,
@@ -572,6 +598,7 @@ enum string_id {
     S_LIVE_PTZ,
     S_LIVE_ENABLE_MANUAL,
     S_LIVE_MANUAL_NOTICE,
+    S_LIVE_MANUAL_NOTICE_SHARED,
     S_LIVE_CENTRE,
     S_LIVE_RATE,
     S_LIVE_ZOOM,
@@ -600,6 +627,7 @@ enum string_id {
     S_JS_CONTROL_FAILED,
     S_JS_MANUAL_ENABLED,
     S_JS_MANUAL_DISABLED,
+    S_MANUAL_TAKEN_OVER,
     S_JS_ATTITUDE_LABEL,
     S_JS_LIVE_ATTITUDE,
     S_JS_ATTITUDE_FAILED,
@@ -909,6 +937,7 @@ static constexpr Translations translations = [] {
     result[S_OPT_WB_INCANDESCENT] = {"Incandescent", "白炽灯", "白熱灯"};
     result[S_OPT_SCOPE_THERMAL] = {"Thermal only", "仅热成像", "サーマルのみ"};
     result[S_OPT_SCOPE_ALL] = {"All lenses", "全部镜头", "すべてのレンズ"};
+    result[S_OPT_SCOPE_RGB] = {"RGB only", "仅 RGB", "RGB のみ"};
 #if APCAM_HAVE_PHOTO_RESOLUTION
     result[S_OPT_PHOTO_RES_VIDEO] = {"Video frame (no pause)", "视频帧（不中断）", "動画フレーム（中断なし）"};
     result[S_OPT_PHOTO_RES_BINNED] = {"Binned sensor " APCAM_PHOTO_BINNED_NAME " (pauses video)", "传感器合并模式 " APCAM_PHOTO_BINNED_NAME "（暂停视频）", "ビニング " APCAM_PHOTO_BINNED_NAME "（動画を一時停止）"};
@@ -957,7 +986,10 @@ static constexpr Translations translations = [] {
     result[S_P_TIMEZONE] = {"Timezone", "时区", "タイムゾーン"};
     result[S_H_TIMEZONE] = {"Built-in IANA timezone name. GMT (UTC+0) is the default; daylight saving is automatic.", "内置 IANA 时区名称。默认为 GMT（UTC+0），自动应用夏令时。", "内蔵 IANA タイムゾーン名。デフォルトは GMT（UTC+0）で、夏時間は自動適用されます。"};
     result[S_P_PHOTO_SCOPE] = {"Photo capture scope", "拍照范围", "静止画の撮影範囲"};
-#if APCAM_TARGET == APCAM_TARGET_C13
+/* Cameras whose photos are JPEGs only: no radiometric plane. */
+#if APCAM_HAVE_PHOTO_SCOPE_RGB
+    result[S_H_PHOTO_SCOPE] = {"All lenses saves an RGB JPEG and a thermal-display JPEG. RGB only saves the RGB JPEG alone; Thermal only, the thermal-display JPEG alone.", "“全部镜头”保存一张 RGB 图像和一张热成像显示图像（JPEG）。“仅 RGB”只保存 RGB 图像；“仅热成像”只保存热成像显示图像。", "「すべてのレンズ」は RGB 画像とサーマル表示画像を JPEG で保存します。「RGB のみ」は RGB 画像のみ、「サーマルのみ」はサーマル表示画像のみを保存します。"};
+#elif APCAM_TARGET == APCAM_TARGET_C13 || APCAM_TARGET == APCAM_TARGET_Z2_MINI
     result[S_H_PHOTO_SCOPE] = {"Thermal saves a thermal-display JPEG. All also saves an RGB JPEG.", "“仅热成像”保存一张热成像显示图像（JPEG）。“全部镜头”还会保存一张 RGB 图像（JPEG）。", "「サーマルのみ」はサーマル表示画像を JPEG で保存します。「すべてのレンズ」は RGB 画像も JPEG で保存します。"};
 #else
     result[S_H_PHOTO_SCOPE] = {"Thermal saves the radiometric plane only. All saves both visible lenses, the thermal display and the radiometric plane.", "“仅热成像”只保存辐射测温数据；“全部镜头”保存两个可见光镜头的图像、热成像显示图像和辐射测温数据。", "「サーマルのみ」は放射温度データのみを保存します。「すべてのレンズ」は 2 つの可視光レンズの画像、サーマル表示画像、放射温度データをすべて保存します。"};
@@ -1149,6 +1181,11 @@ static constexpr Translations translations = [] {
     result[S_P_RAW_RECORD_FPS] = {"Raw thermal recording rate (fps)", "原始热成像录像帧率 (fps)", "生サーマル録画レート (fps)"};
     result[S_H_RAW_RECORD_FPS] = {"0 disables; 1–25 fps, default 5. Saves lossless Matroska beside video files and follows the same recording controls and automatic recording policy. Applies immediately.", "0 关闭；1–25 fps，默认 5。与视频文件一起保存无损 Matroska，遵循相同的录像控制和自动录像设置。立即生效。", "0で無効、1～25 fps、初期値5。動画と同じ場所に可逆圧縮Matroskaを保存し、同じ録画操作と自動録画設定に従います。即時反映。"};
     result[S_P_AUTORECORD] = {"Automatic recording", "自动录像", "自動録画"};
+    result[S_P_RECORDING_CAMERA] = {"Recording camera", "录像相机", "録画するカメラ"};
+    result[S_H_RECORDING_CAMERA] = {"RGB records the 4K camera at the recording resolution. Thermal records the thermal camera at 640x480. Both records the two at once, in two files: the thermal one ends _I. A change applies from the next recording.", "RGB 以录像分辨率录制 4K 相机。热成像以 640x480 录制热成像相机。两者同时录制两台相机，生成两个文件，热成像文件以 _I 结尾。更改从下一次录像开始生效。", "RGB は 4K カメラを録画解像度で録画します。サーマルはサーマルカメラを 640x480 で録画します。両方は 2 台を同時に 2 つのファイルへ録画し、サーマルのファイル名は _I で終わります。変更は次の録画から有効です。"};
+    result[S_OPT_RECORD_RGB] = {"RGB camera", "RGB 相机", "RGB カメラ"};
+    result[S_OPT_RECORD_THERMAL] = {"Thermal camera", "热成像相机", "サーマルカメラ"};
+    result[S_OPT_RECORD_BOTH] = {"Both cameras", "两台相机", "両方のカメラ"};
     result[S_H_AUTORECORD_APP] = {"Enabled starts recording immediately and at startup. While Armed follows the current armed state and stops on disarm, using MAVLink HEARTBEAT from the selected system's autopilot (component 1).", "启用会在应用启动后开始录像。解锁时模式根据所选系统飞控（组件 1）的 MAVLink 心跳，在解锁时开始录像、上锁时停止。", "有効では起動時に録画を開始します。アーム中では選択したシステムのオートパイロット（コンポーネント 1）の MAVLink HEARTBEAT に従い、アームで開始、ディスアームで停止します。"};
     result[S_P_RECORDING_CODEC] = {"Recording codec", "录像编码格式", "録画コーデック"};
     result[S_H_RECORDING_CODEC] = {"Codec for visible and thermal-preview recordings.", "可见光和热成像预览录像的编码格式。", "可視光およびサーマルプレビュー録画のコーデック。"};
@@ -1242,6 +1279,11 @@ static constexpr Translations translations = [] {
     result[S_E_SEND_SHUTTER] = {"Cannot send shutter command: %s", "无法发送快门命令：%s", "シャッターコマンドを送信できません: %s"};
     result[S_E_SHUTTER_UNCONFIRMED] = {"Camera did not confirm the shutter command; check recent photos before retrying", "相机未确认快门命令；重试前请先查看最近的照片", "シャッターコマンドに対するカメラの確認応答がありませんでした。再試行の前に最近の写真を確認してください"};
     result[S_E_CAPTURE_FAILED] = {"Camera reported photo capture failure", "相机报告拍照失败", "カメラが撮影失敗を報告しました"};
+    result[S_E_NO_THERMAL_VIDEO] = {"No photo: the thermal camera sends no video", "未拍照：热成像相机没有视频", "撮影できません: サーマルカメラから映像が届いていません"};
+    result[S_E_NO_THERMAL_RECORDING] = {"No recording: the thermal camera sends no video", "未录像：热成像相机没有视频", "録画できません: サーマルカメラから映像が届いていません"};
+    result[S_E_NO_VIDEO_PHOTO] = {"No photo: video is not running", "未拍照：视频未运行", "撮影できません: 映像が出ていません"};
+    result[S_E_NO_VIDEO_RECORDING] = {"No recording: video is not running", "未录像：视频未运行", "録画できません: 映像が出ていません"};
+    result[S_E_RECORD_FAILED] = {"Camera reported recording failure", "相机报告录像失败", "カメラが録画失敗を報告しました"};
     result[S_E_APP_STOP] = {"Camera application did not stop cleanly; refusing to force-kill it", "相机应用未能正常停止；拒绝强制终止", "カメラアプリが正常に停止しませんでした。強制終了は行いません"};
     result[S_E_CANNOT_START] = {"Cannot start %s: %s", "无法启动 %s：%s", "%s を起動できません: %s"};
     result[S_E_NOT_READY] = {"%s did not report ready", "%s 未报告就绪", "%s が準備完了を報告しませんでした"};
@@ -1357,6 +1399,13 @@ static constexpr Translations translations = [] {
     result[S_STATUS_WEB_PID_RSS] = {"PID %ld, RSS %ld KiB", "PID %ld，RSS %ld KiB", "PID %ld、RSS %ld KiB"};
     result[S_STATUS_TIME] = {"Time", "时间", "時刻"};
     result[S_STATUS_SYNC] = {"Sync", "同步", "同期"};
+    result[S_STATUS_CLOCK_SOURCE] = {"Time set by", "时间来源", "時刻の設定元"};
+    result[S_CLOCK_UNSET] = {"Not set yet. The flight controller sets it once its GPS has a fix, a ground station sets it through the flight controller, and your browser sets it when you log in.", "尚未设置。飞控在 GPS 定位后设置时间，地面站可经飞控设置，您登录时浏览器也会设置。", "未設定です。GPS が測位するとフライトコントローラーが、フライトコントローラー経由で地上局が、ログイン時にはブラウザーが設定します。"};
+    result[S_CLOCK_KEPT] = {"The camera's own clock, kept over a restart", "相机自身的时钟（重启后保留）", "カメラ自身の時計（再起動後も保持）"};
+    result[S_CLOCK_FLIGHT_CONTROLLER] = {"The flight controller", "飞控", "フライトコントローラー"};
+    result[S_CLOCK_GROUND_STATION] = {"A ground station", "地面站", "地上局"};
+    result[S_CLOCK_BROWSER] = {"Your browser", "您的浏览器", "お使いのブラウザー"};
+    result[S_CLOCK_OTHER] = {"Set on the camera", "在相机上设置", "カメラ上で設定"};
     result[S_STATUS_UPTIME] = {"Uptime", "运行时间", "稼働時間"};
     result[S_STATUS_UPTIME_FORMAT] = {"%u d %02u:%02u:%02u", "%u 天 %02u:%02u:%02u", "%u 日 %02u:%02u:%02u"};
     result[S_STATUS_CPU] = {"CPU", "CPU", "CPU"};
@@ -1418,9 +1467,16 @@ static constexpr Translations translations = [] {
     result[S_SENSORS_RECORD_STOP] = {"Stop recording", "停止录像", "録画停止"};
     result[S_SENSORS_RECORD_STARTED] = {"Recording started", "录像已开始", "録画を開始しました"};
     result[S_SENSORS_RECORD_STOPPED] = {"Recording stopped", "录像已停止", "録画を停止しました"};
+    result[S_RECORD_REC] = {"REC", "REC", "REC"};
+    result[S_RECORD_SAVING] = {"Saving the recording…", "正在保存录像…", "録画を保存しています…"};
+    result[S_RECORD_UNKNOWN] = {"Recording state unavailable", "无法获取录像状态", "録画状態を取得できません"};
+    result[S_RECORD_FAILED] = {"Recording control failed: ", "录像控制失败：", "録画の操作に失敗しました: "};
+    result[S_PHOTO_TAKING] = {"Taking photo…", "正在拍照…", "撮影しています…"};
+    result[S_PHOTO_FAILED] = {"Photo failed: ", "拍照失败：", "撮影に失敗しました: "};
     result[S_STATUS_UPGRADE_VERIFY_C11] = {" The launcher verifies the application bundle and restarts the web service.", " 启动器会校验应用程序包并重新启动网页服务。", " ランチャーがアプリケーションバンドルを検証し、Web サービスを再起動します。"};
     result[S_SENSORS_BROWSE_REC] = {"Browse recordings", "浏览录像", "録画を閲覧"};
     result[S_SENSORS_SCOPE_NOTE] = {"The ArduPilot camera app's <strong>Photo capture scope</strong> parameter controls which lenses are saved. New packages default to All lenses.", "ArduPilot 相机应用的<strong>拍照范围</strong>参数决定保存哪些镜头的图像。新版升级包默认为“全部镜头”。", "ArduPilot カメラアプリの<strong>静止画の撮影範囲</strong>パラメータで、どのレンズの画像を保存するかが決まります。新しいパッケージの既定値は「すべてのレンズ」です。"};
+    result[S_SENSORS_VIDEO_ONLY] = {"This camera app takes no photos yet; it records video. <strong>Automatic recording</strong> on <strong>Parameters</strong> records from start-up, and a MAVLink or XFRobot record command starts and stops recording.", "此相机应用暂不支持拍照，仅能录像。在<strong>参数</strong>页面开启<strong>自动录像</strong>即可在启动后录像，也可通过 MAVLink 或 XFRobot 录像指令开始和停止录像。", "このカメラアプリはまだ静止画を撮影できず、動画のみ録画します。<strong>パラメータ</strong>の<strong>自動録画</strong>で起動時から録画し、MAVLink または XFRobot の録画コマンドで録画を開始・停止できます。"};
     result[S_SENSORS_RECENT] = {"Recent photos", "最近的照片", "最近の写真"};
     result[S_SENSORS_NO_PHOTOS] = {"No JPEG photos were found beneath <code>%s</code>.", "在 <code>%s</code> 下未找到 JPEG 照片。", "<code>%s</code> 配下に JPEG 写真が見つかりませんでした。"};
     result[S_SENSORS_BROWSE] = {"Browse all captures", "浏览全部拍摄文件", "撮影ファイルをすべて表示"};
@@ -1447,6 +1503,7 @@ static constexpr Translations translations = [] {
     result[S_LIVE_STREAM] = {"Stream", "视频流", "ストリーム"};
     result[S_LIVE_MAIN] = {"Main / video1", "主码流 / video1", "メイン / video1"};
     result[S_LIVE_SECONDARY] = {"Secondary / video2", "子码流 / video2", "サブ / video2"};
+    result[S_LIVE_THERMAL] = {"Thermal / video2", "热成像 / video2", "サーマル / video2"};
     result[S_LIVE_STARTING] = {"Starting live stream&hellip;", "正在启动实时视频流&hellip;", "ライブストリームを開始しています&hellip;"};
     result[S_LIVE_HELP] = {"If native HEVC playback is unavailable, the browser downloads a software decoder from the camera.", "若浏览器无法原生播放 HEVC，将从相机下载软件解码器。", "HEVC を標準機能で再生できない場合は、カメラからソフトウェアデコーダーを読み込みます。"};
     result[S_LIVE_EXTERNAL] = {"View outside the browser", "在浏览器外观看", "ブラウザー以外で再生"};
@@ -1454,6 +1511,9 @@ static constexpr Translations translations = [] {
     result[S_LIVE_PTZ] = {"Pan, tilt and zoom", "水平转动、俯仰与变焦", "パン・チルト・ズーム"};
     result[S_LIVE_ENABLE_MANUAL] = {"Enable manual gimbal control", "启用手动云台控制", "ジンバルの手動操作を有効にする"};
     result[S_LIVE_MANUAL_NOTICE] = {"Manual control temporarily blocks other gimbal commands and pauses ROI tracking. It clears on camera app restart or reboot, and expires if this page disconnects. Direction buttons send bounded 180 ms pulses and always issue a stop.", "手动控制会暂时阻止其他云台命令并暂停 ROI 跟踪。重启相机应用或相机后将清除，页面断开连接后会过期。方向按钮发送限定为 180 ms 的脉冲，并且始终会随后发送停止命令。", "手動操作中は他のジンバルコマンドと ROI 追跡を一時停止します。アプリやカメラの再起動、ページの切断で解除されます。方向ボタンは 180 ms に制限したパルスを送り、必ず停止コマンドを送信します。"};
+    result[S_LIVE_MANUAL_NOTICE_SHARED] = {"Manual control keeps the gimbal while the flight controller only holds its aim; a flight controller command that moves the gimbal takes it back. Zoom works without manual control. Control clears on camera app restart or reboot, and expires if this page disconnects. Direction buttons send bounded 180 ms pulses and always issue a stop.",
+                                           "飞控仅保持原指向时，手动控制保持不变；飞控发出转动云台的命令时会收回控制。变焦无需启用手动控制。重启相机应用或相机后控制将清除，页面断开连接后会过期。方向按钮发送限定为 180 ms 的脉冲，并且始终会随后发送停止命令。",
+                                           "フライトコントローラーが向きを保持しているだけなら手動操作は続きます。ジンバルを動かすコマンドが届くと、操作はフライトコントローラーに戻ります。ズームは手動操作なしで使えます。アプリやカメラの再起動、ページの切断で解除されます。方向ボタンは 180 ms に制限したパルスを送り、必ず停止コマンドを送信します。"};
     result[S_LIVE_CENTRE] = {"Centre", "回中", "センター"};
     result[S_LIVE_RATE] = {"Command rate", "控制速率", "操作速度"};
     result[S_LIVE_ZOOM] = {"Zoom", "变焦", "ズーム"};
@@ -1482,6 +1542,9 @@ static constexpr Translations translations = [] {
     result[S_JS_CONTROL_FAILED] = {"Control failed: ", "控制失败：", "操作に失敗しました: "};
     result[S_JS_MANUAL_ENABLED] = {"Manual control enabled.", "手动控制已启用。", "手動操作を有効にしました。"};
     result[S_JS_MANUAL_DISABLED] = {"Manual control disabled.", "手动控制已禁用。", "手動操作を無効にしました。"};
+    result[S_MANUAL_TAKEN_OVER] = {"The flight controller moved the gimbal and has control now. Tick Enable manual gimbal control to take it back.",
+                                   "飞控已移动云台，现在由飞控控制。勾选“启用手动云台控制”可收回控制。",
+                                   "フライトコントローラーがジンバルを動かしたため、操作はフライトコントローラーに移りました。取り戻すには「ジンバルの手動操作を有効にする」をオンにしてください。"};
     result[S_JS_ATTITUDE_LABEL] = {"Gimbal roll %s degrees, pitch %s degrees, yaw %s degrees", "云台横滚 %s 度，俯仰 %s 度，偏航 %s 度", "ジンバルのロール %s 度、ピッチ %s 度、ヨー %s 度"};
     result[S_JS_LIVE_ATTITUDE] = {"Live attitude · 4 Hz", "实时姿态 · 4 Hz", "姿勢のリアルタイム表示 · 4 Hz"};
     result[S_JS_ATTITUDE_FAILED] = {"Attitude update failed: ", "姿态更新失败：", "姿勢の更新に失敗しました: "};

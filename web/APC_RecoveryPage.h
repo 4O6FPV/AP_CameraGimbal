@@ -1,7 +1,7 @@
 #pragma once
 #include "APC_StringBuffer.h"
 
-// Minimal Z1 firmware recovery UI. It must not read templates, CSS or JS from
+// Minimal Z1/Z2-Mini firmware recovery UI. It must not read templates, CSS or JS from
 // the installed webroot. Authentication and installation remain server-owned.
 class APC_RecoveryPage {
 public:
@@ -10,10 +10,10 @@ public:
         APC_StringBuffer page;
         page.append("<!doctype html><html lang=en><meta charset=utf-8>"
                     "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
-                    "<title>Z1-Mini firmware recovery</title><body>"
-                    "<h1>Z1-Mini firmware recovery</h1>"
+                    "<title>" APCAM_PRODUCT_NAME " firmware recovery</title><body>"
+                    "<h1>" APCAM_PRODUCT_NAME " firmware recovery</h1>"
                     "<p>The web interface files are missing or unavailable. "
-                    "Upload a complete Z1Mini_AP_*.gcu firmware package to restore them.</p>");
+                    "Upload a complete " FIRMWARE_PREFIX "*" FIRMWARE_SUFFIX " firmware package to restore them.</p>");
         if (message) {
             page.append("<p role=alert>");
             page.append_html(message);

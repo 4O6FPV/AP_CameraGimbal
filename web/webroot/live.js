@@ -143,9 +143,11 @@
   let lease = '', held = null, renewing = false, leaving = false;
   let zoomEditing = false, zoomPending = false, zoomWanted = null, zoomGeneration = 0;
   const asyncZoom = script.dataset.zoomAsync === '1';
+  // Digital zoom moves no gimbal: it needs no manual control.
+  const zoomFree = script.dataset.zoomFree === '1';
   zoomValue.textContent = '—';
   const controls = [...document.querySelectorAll('[data-direction]'), document.getElementById('live-center'), rate, zoom].filter(Boolean);
-  const refreshControls = () => { controls.forEach(control => { control.disabled = !lease; }); };
+  const refreshControls = () => { controls.forEach(control => { control.disabled = !lease && !(zoomFree && control === zoom); }); };
   enable.checked = false; refreshControls();
   let sequence = 0, outstanding = 0;
   const controlRequest = async (action, token, value, seq) => {
@@ -159,12 +161,17 @@
     try {
       const response = await fetch('/live/control', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body, signal: controller.signal});
       const message = (await response.text()).trim();
-      if (!response.ok) throw new Error(message || ('HTTP ' + response.status));
+      if (!response.ok) {
+        const error = new Error(message || ('HTTP ' + response.status));
+        // 409: another controller (the flight controller) took the gimbal.
+        error.taken = response.status === 409;
+        throw error;
+      }
       return message;
     } finally { window.clearTimeout(timeout); }
   };
   const dropControl = () => {
-    zoomWanted = null;
+    if (!zoomFree) zoomWanted = null;
     const previous = lease; lease = ''; held = null; enable.checked = false; refreshControls();
     if (previous) fetch('/live/control', {method: 'POST', keepalive: true,
       body: new URLSearchParams({csrf: script.dataset.csrf, action: 'release', lease: previous})}).catch(() => {});
@@ -179,7 +186,7 @@
         if (leaving) dropControl();
         else controlStatus.textContent = L.manualEnabled;
       } else {
-        zoomWanted = null;
+        if (!zoomFree) zoomWanted = null;
         const previous = lease; lease = ''; held = null; refreshControls();
         if (previous) await controlRequest('release', previous);
         controlStatus.textContent = L.manualDisabled;
@@ -188,24 +195,28 @@
       dropControl(); controlStatus.textContent = L.controlFailed + error.message;
     } finally { enable.checked = !!lease; enable.disabled = false; refreshControls(); }
   });
+  // Taken by another controller: the lease is gone; say why, not "failed".
+  const failure = error => (error.taken ? '' : L.controlFailed) + error.message;
   window.setInterval(async () => {
     if (!lease || renewing) return;
     const previous = lease; renewing = true;
     try { await controlRequest('renew', previous); }
-    catch (error) { if (lease === previous) { dropControl(); controlStatus.textContent = L.controlFailed + error.message; } }
+    catch (error) { if (lease === previous) { dropControl(); controlStatus.textContent = failure(error); } }
     finally { renewing = false; }
   }, 1000);
   window.addEventListener('pagehide', () => { leaving = true; stopSoftware(); dropControl(); });
   window.addEventListener('pageshow', event => { leaving = false; if (event.persisted) start(); });
   const sendControl = async (action, value) => {
-    if (!lease) { controlStatus.textContent = L.enableFirst; return false; }
+    const free = zoomFree && action === 'zoom';
+    if (!lease && !free) { controlStatus.textContent = L.enableFirst; return false; }
     const previous = lease;
     try {
       const message = await controlRequest(action, previous, value, action === 'center' ? ++sequence : undefined);
       controlStatus.textContent = message || L.commandSent;
-      return lease === previous;
+      return free || lease === previous;
     } catch (error) {
-      controlStatus.textContent = L.controlFailed + error.message; return false;
+      if (error.taken && lease === previous) dropControl();
+      controlStatus.textContent = failure(error); return false;
     }
   };
   const release = event => {
@@ -219,13 +230,14 @@
     if (!held || outstanding >= 4) return;
     const press = held;
     ++outstanding;
+    const previous = lease;
     try {
-      await controlRequest(press.direction, lease, rate.value, ++sequence);
+      await controlRequest(press.direction, previous, rate.value, ++sequence);
     } catch (error) {
-      if (held === press) {
-        release();
-        controlStatus.textContent = L.controlFailed + error.message;
-      }
+      const pressed = held === press;
+      if (error.taken && lease === previous) dropControl();
+      else if (pressed) release();
+      if (pressed || error.taken) controlStatus.textContent = failure(error);
     } finally { --outstanding; }
   };
   // Renew the camera's bounded pulse without waiting for a VPN round trip.
@@ -269,7 +281,7 @@
     zoomPending = true;
     try {
       // Coalesce quick keyboard/slider changes while a physical move is busy.
-      while (zoomWanted !== null && lease) {
+      while (zoomWanted !== null && (lease || zoomFree)) {
         const wanted = zoomWanted; zoomWanted = null;
         if (!await sendControl('zoom', wanted)) { zoomWanted = null; break; }
       }
