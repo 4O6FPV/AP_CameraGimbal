@@ -42,7 +42,7 @@ static void test_gimbal(void)
 {
     int master, slave; char path[128];
     assert(openpty(&master, &slave, path, NULL, NULL) == 0);
-    struct ca_backend_config c = {.name = "z1mini", .uart_device = path};
+    struct ca_backend_config c = {.name = APCAM_NAME, .uart_device = path};
     struct ca_backend *b;
     assert(!ca_backend_open(&b, &c));
     assert(ca_backend_set_gimbal_angles(b, 0, 0) < 0);
@@ -70,16 +70,46 @@ static void test_gimbal(void)
     assert(fabsf(angle(tx + 11) - 250 * CD_RAD) < 1e-6);
     assert(ca_backend_set_gimbal_angles(b, NAN, 0) < 0);
     assert(!ca_backend_set_gimbal_angles(b, 100, -100));
+    /* Clamped to the target's limits: Z1-Mini 30/-180 degrees, Z2-Mini 100/-145,
+     * and on the Z2-Mini mounted upside down 110 up and 100 down. */
+    assert(b->pitch == APCAM_GIMBAL_PITCH_MAX * 100 * CD_RAD && b->yaw == APCAM_GIMBAL_YAW_MIN * 100 * CD_RAD);
+#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
     assert(b->pitch == 3000 * CD_RAD && b->yaw == -18000 * CD_RAD);
+#elif APCAM_TARGET == APCAM_TARGET_Z2_MINI
+    assert(b->pitch == 10000 * CD_RAD && b->yaw == -14500 * CD_RAD);
+    assert(!ca_backend_set_gimbal_angles(b, -100, 0) && b->pitch == -11000 * CD_RAD);
+    b->config.orientation = CA_MOUNT_INVERTED;
+    assert(!ca_backend_set_gimbal_angles(b, 100, 0) && b->pitch == 11000 * CD_RAD);
+    assert(!ca_backend_set_gimbal_angles(b, -100, 0) && b->pitch == -10000 * CD_RAD);
+    b->config.orientation = CA_MOUNT_AUTO;
+#endif
     assert(!ca_backend_set_gimbal_rates(b, 0.1, 0.2));
     b->rate_time -= RATE_TIMEOUT_MS + 1; b->last_tx -= 20;
     ca_backend_periodic(b); assert(b->pitch_rate == 0 && b->yaw_rate == 0);
-    b->attitude.timestamp_ms -= FRESH_MS + 1;
+    assert(read(master, tx, 40) == 40);
+    /* A main loop held up for a second (a photo being saved) just after a
+     * move was commanded: the attitude is old, but the link was not lost, so
+     * the commanded angles stay and new ones are taken before any feedback. */
+    assert(!ca_backend_set_gimbal_angles(b, -2000 * CD_RAD, 1000 * CD_RAD));
+    b->attitude.timestamp_ms -= 1000; b->serviced_ms -= 1000; b->last_tx -= 1000;
     struct ca_gimbal_attitude a; assert(!ca_backend_gimbal_attitude(b, &a));
-    assert(ca_backend_set_gimbal_neutral(b) < 0);
-    rx[25] ^= 1; feedback(master, b, rx, 26); assert(!fresh(b));
-    rx[25] ^= 1; feedback(master, b, rx, 26); assert(fresh(b));
-    assert(fabsf(b->pitch + 1234 * CD_RAD) < 1e-6);
+    assert(!ca_backend_set_gimbal_angles(b, -3000 * CD_RAD, 1500 * CD_RAD));
+    ca_backend_periodic(b);
+    assert(read(master, tx, 40) == 40 && tx[7] == 0x10 && tx[10] == 0);
+    assert(fabsf(angle(tx + 8) + 3000 * CD_RAD) < 1e-6 && fabsf(angle(tx + 11) - 1500 * CD_RAD) < 1e-6);
+    feedback(master, b, rx, 26); /* from before the move */
+    assert(fresh(b) && fabsf(b->pitch + 3000 * CD_RAD) < 1e-6 && fabsf(b->yaw - 1500 * CD_RAD) < 1e-6);
+    /* Lost: more than FRESH_MS of main-loop passes without feedback. */
+    for (unsigned waited = 0; waited <= FRESH_MS; waited += 20) {
+        b->serviced_ms -= 20; b->last_tx -= 20; b->attitude.timestamp_ms -= 20;
+        ca_backend_periodic(b);
+        assert(read(master, tx, 40) == 40);
+    }
+    assert(tx[7] == 0x50 && tx[10] == 0x40); /* the wake form */
+    assert(!ca_backend_gimbal_attitude(b, &a) && ca_backend_set_gimbal_neutral(b) < 0);
+    rx[25] ^= 1; feedback(master, b, rx, 26); assert(!fresh(b) && !linked(b));
+    rx[25] ^= 1; feedback(master, b, rx, 26); assert(fresh(b) && linked(b));
+    assert(fabsf(b->pitch + 1234 * CD_RAD) < 1e-6); /* resynced to the feedback */
     assert(isnan(b->attitude.pitch_rate_rad_s));
     ca_backend_close(b); close(master); close(slave);
 }
@@ -114,4 +144,4 @@ static void test_rtp(void)
     assert(packet(s, 9, 0xc000, true, idr, sizeof(idr)) < 0);
     free(s);
 }
-int main(void) { test_gimbal(); test_rtp(); puts("Z1 MCU framing/CRC/freshness/rate timeout and RTP assembly tests passed"); }
+int main(void) { test_gimbal(); test_rtp(); puts("Z1 MCU framing/CRC/freshness/main-loop stall/rate timeout and RTP assembly tests passed"); }

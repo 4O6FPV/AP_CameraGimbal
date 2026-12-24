@@ -9,15 +9,26 @@ import subprocess
 import tempfile
 import time
 from pymavlink.dialects.v20 import ardupilotmega as mav
-from test_z1mini import MCU, ROOT, port, run
+from test_z1mini import MCU, MODELS, ROOT, port, run
+import sys
+sys.path.insert(0, str(ROOT))
+from sitl.target_properties import TARGETS  # noqa: E402
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--orientation', choices=('upright', 'inverted'), default='upright')
+parser.add_argument('--model', choices=MODELS, default='z1mini', help='host build from make ... <model>-host')
 args = parser.parse_args()
+# The Z2-Mini helper also sends thermal video as stream 2, served as /video2.
+thermal = args.model == 'z2mini'
+# The helper sends 4K at the target's recording rate: every second sensor frame
+# on the Z2-Mini (15 fps), every frame on the Z1-Mini (30 fps).
+target = TARGETS[args.model]
+uhd_fps = target.get('recording_4k_frame_rate', target['frame_rate'])
+assert uhd_fps == (15 if thermal else 30), uhd_fps
 
-with tempfile.TemporaryDirectory(prefix='z1mini-4k-') as directory:
+with tempfile.TemporaryDirectory(prefix=args.model + '-4k-') as directory:
     root = Path(directory)
-    for size, color in [('1920x1080', 'blue'), ('3840x2160', 'green')]:
+    for size, color in [('1920x1080', 'blue'), ('3840x2160', 'green'), ('640x480', 'gray')]:
         run('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'color=c={color}:s={size}:r=30',
             '-frames:v', '1', '-c:v', 'libx264', '-preset', 'ultrafast', '-f', 'h264', str(root/(size+'.h264')))
     helper = root/'capture'
@@ -26,11 +37,13 @@ import os,struct,sys,time
 assert sys.argv[1:] == ["fd:3", "0"] + (["--inverted"] if os.environ["TEST_Z1_INVERTED"] == "1" else [])
 from pathlib import Path
 root=Path(__file__).parent
-frames=[(root/(size+'.h264')).read_bytes() for size in ['1920x1080','3840x2160']]
+frames=[(root/(size+'.h264')).read_bytes() for size in ['1920x1080','3840x2160','640x480']]
 count=0
+divisor=int(os.environ["TEST_Z1_UHD_DIVISOR"])
 while True:
     # Interleave recording first, preserving each stream's independent clock.
-    for stream in (1,0):
+    for stream in ((1,0,2) if os.environ["TEST_Z1_THERMAL"] == "1" else (1,0)):
+        if stream == 1 and count % divisor: continue
         data=frames[stream]
         packet=struct.pack('<IIQII',0x34363248,len(data),1000000+count*100000//3,1,stream)+data
         while packet:
@@ -41,7 +54,7 @@ while True:
     helper.chmod(0o755)
     records=root/'records';records.mkdir()
     config=root/'camera.ini'
-    text=(ROOT/'packaging/z1mini/camera.ini').read_text()
+    text=(ROOT/'packaging'/args.model/'camera.ini').read_text()
     text=text.replace('[recording]\nautorecord = false\nresolution = 1920x1080',
                       '[recording]\nautorecord = false\nresolution = 3840x2160')
     assert 'orientation = upright' in text
@@ -51,10 +64,10 @@ while True:
     config.write_text(text)
     rtsp_port=port(adjacent=True)
     mcu=MCU();ready=root/'ready'
-    env=dict(os.environ,TEST_Z1_INVERTED=str(int(args.orientation == 'inverted')),CAMERA_APP_Z1_NATIVE_HELPER=str(helper),CAMERA_APP_RECORD_ROOT=str(records),
+    env=dict(os.environ,TEST_Z1_INVERTED=str(int(args.orientation == 'inverted')),TEST_Z1_THERMAL=str(int(thermal)),TEST_Z1_UHD_DIVISOR=str(target['frame_rate']//uhd_fps),CAMERA_APP_Z1_NATIVE_HELPER=str(helper),CAMERA_APP_RECORD_ROOT=str(records),
              CAMERA_APP_CAPTURE_ROOT=str(root),CAMERA_APP_READY_PATH=str(ready),CAMERA_APP_RTSP_PORT=str(rtsp_port))
     log=open(root/'app.log','w')
-    app=subprocess.Popen([str(ROOT/'camera_app/build/z1mini-host/camera-app'),'--uart',mcu.path,'--config',str(config)],
+    app=subprocess.Popen([str(ROOT/'camera_app/build'/(args.model+'-host')/'camera-app'),'--uart',mcu.path,'--config',str(config)],
                          env=env,stdout=log,stderr=log)
     udp=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);udp.bind(('127.0.0.1',0));udp.settimeout(.5)
     encoder=mav.MAVLink(None,srcSystem=1,srcComponent=1);parser=mav.MAVLink(None)
@@ -95,6 +108,34 @@ while True:
             info=json.loads(subprocess.check_output(['ffprobe','-v','error','-select_streams','v:0',
                 '-show_entries','stream=width,height','-of','json',str(live)]))
             assert (info['streams'][0]['width'],info['streams'][0]['height'])==(1920,1080),info
+        def live_size(stream):
+            path=root/f'live-stream-{stream}.mp4'
+            with socket.create_connection(('127.0.0.1',rtsp_port+1),timeout=3) as connection, path.open('wb') as output:
+                connection.sendall(bytes([stream]))
+                assert connection.recv(1)==b'\0'
+                end=time.monotonic()+2
+                while time.monotonic()<end:
+                    data=connection.recv(65536)
+                    assert data
+                    output.write(data)
+            info=json.loads(subprocess.check_output(['ffprobe','-v','error','-select_streams','v:0',
+                '-show_entries','stream=width,height','-of','json',str(path)]))
+            return info['streams'][0]['width'],info['streams'][0]['height']
+        # /video2 is the thermal stream on the Z2-Mini, a copy of /video1 on the Z1-Mini.
+        assert live_size(1)==((640,480) if thermal else (1920,1080))
+        send(mav.MAVLink_command_long_message(1,100,mav.MAV_CMD_REQUEST_MESSAGE,0,
+             mav.MAVLINK_MSG_ID_VIDEO_STREAM_INFORMATION,2,0,0,0,0,0))
+        end=time.monotonic()+3;info=None
+        while time.monotonic()<end and info is None:
+            try: data=udp.recv(4096)
+            except socket.timeout: continue
+            for msg in parser.parse_buffer(data) or []:
+                if msg.get_type()=='VIDEO_STREAM_INFORMATION' and msg.stream_id==2: info=msg
+        assert info is not None,'missing VIDEO_STREAM_INFORMATION for stream 2'
+        assert bool(info.flags & mav.VIDEO_STREAM_STATUS_FLAGS_THERMAL)==thermal,info
+        if thermal:
+            assert (info.resolution_h,info.resolution_v)==(640,480),info
+            assert info.hfov==18 and '/video2' in info.uri,info
         files=list(records.glob('*.ts'));assert len(files)==2
         for file in files:
             streams=json.loads(subprocess.check_output(['ffprobe','-v','error',
@@ -103,6 +144,11 @@ while True:
             info=json.loads(subprocess.check_output(['ffprobe','-v','error','-count_frames','-select_streams','v:0',
                 '-show_entries','stream=width,height,nb_read_frames','-of','json',str(file)]))['streams'][0]
             assert (info['width'],info['height'])==(3840,2160),info
+            # The recording's clock follows the 4K stream's rate: 90 kHz ticks per frame.
+            pts=[packet['pts'] for packet in json.loads(subprocess.check_output(['ffprobe','-v','error',
+                '-select_streams','v:0','-show_entries','packet=pts','-of','json',str(file)]))['packets']]
+            gaps={b-a for a,b in zip(pts,pts[1:])}
+            assert len(pts)>10 and gaps=={90000//uhd_fps},(uhd_fps,gaps)
             run('ffmpeg','-v','error','-i',str(file),'-f','null','-')
             metadata=file.with_suffix('.jsonl')
             run('python3',str(ROOT/'tools/video_telemetry.py'),str(file),'--output',str(metadata))
@@ -112,7 +158,8 @@ while True:
             assert rows[0]['position']['lat_e7']==-353632610
             assert rows[0]['vehicle_attitude'] is not None
             assert abs(rows[0]['hfov_deg']-54.7)<.001
-        print('PASS native Z1', args.orientation, ': simultaneous 1080p live/4K MISB TS, repeated record start/stop, per-frame FC/gimbal telemetry')
+        print('PASS native', MODELS[args.model][1], args.orientation, ': simultaneous 1080p live/4K MISB TS at', uhd_fps, 'fps, repeated record start/stop, per-frame FC/gimbal telemetry'
+              + (', thermal /video2' if thermal else ''))
     finally:
         app.terminate()
         try: app.wait(timeout=10)

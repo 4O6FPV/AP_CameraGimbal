@@ -12,9 +12,13 @@ STARTED=/tmp/camera-app.started
 READY=/tmp/camera-app.ready
 APP_LOG=/tmp/camera-app.log
 WEB_LOG=/tmp/z1mini-web.log
+# The package build renames this, with the rest of the script, for each model.
+MODEL=z1mini
 app_pid=
 web_pid=
 log_pid=
+fan_pid=
+card_pid=
 native=false
 [ ! -x "$APP_ROOT/ax-capture" ] || native=true
 WEB_PORT=8080
@@ -40,6 +44,94 @@ controller_running()
     done
     return 1
 }
+# XFRobot's hotplug script (/etc/mdev.conf) mounts only a card's first
+# partition. A card formatted without a partition table, with its filesystem on
+# the whole card, is left unmounted: mount it here, once each time one appears.
+# Their remove script unmounts /mnt/mmc either way.
+CARD_MOUNT=${CARD_MOUNT:-/mnt/mmc}
+CARD_SYS=${CARD_SYS:-/sys/block}
+CARD_DEV=${CARD_DEV:-/dev}
+CARD_MOUNTS=${CARD_MOUNTS:-/proc/mounts}
+whole_card=
+mount_whole_card()
+{
+    if awk -v m="$CARD_MOUNT" '$2 == m {found=1} END {exit !found}' "$CARD_MOUNTS"; then
+        whole_card=
+        return 0
+    fi
+    for block in "$CARD_SYS"/mmcblk[0-9]; do
+        [ "$(cat "$block/device/type" 2>/dev/null)" = SD ] || continue
+        name=${block##*/}
+        ls -d "$block/${name}p"[0-9]* >/dev/null 2>&1 && continue
+        # Its device node can come a moment after it: noted only once there.
+        [ -e "$CARD_DEV/$name" ] || continue
+        [ "$whole_card" = "$name" ] && return 0
+        whole_card=$name
+        mkdir -p "$CARD_MOUNT"
+        if mount "$CARD_DEV/$name" "$CARD_MOUNT" 2>/dev/null; then
+            echo "Mounted microSD card $name, which has no partition table" >&2
+            mkdir -p "$CARD_MOUNT/DCIM/record" "$CARD_MOUNT/DCIM/capture"
+        else
+            echo "microSD card $name has no partition table and no filesystem to mount; format it as FAT32 or exFAT" >&2
+        fi
+        return 0
+    done
+    whole_card=
+}
+# The camera loses power without unmounting its card, so a card left marked "in
+# use" makes Windows offer to repair it. Every 5 s while a card is mounted, name
+# its filesystem once and sync it: the exFAT driver marks the card clean at a
+# sync once nothing is being written (it is marked in use again by the next
+# write). Linux marks a FAT32 card in use from mount to unmount.
+card_seen=
+card_watch()
+{
+    line=$(awk -v m="$CARD_MOUNT" '$2 == m {print $1, $3; exit}' "$CARD_MOUNTS")
+    if [ -z "$line" ]; then
+        card_seen=
+        return 0
+    fi
+    if [ "$line" != "$card_seen" ]; then
+        card_seen=$line
+        echo "microSD card ${line% *} on $CARD_MOUNT: ${line#* }" >&2
+        case ${line#* } in
+            vfat|msdos) echo 'A FAT32 card stays marked in use while mounted, so Windows offers to repair it after every power-off; an exFAT card is marked clean within 5 s of writing stopping' >&2 ;;
+        esac
+    fi
+    sync
+}
+# XFRobot's application switches GPIO 75, a fan output, on at 60.0 C and off at
+# 55.0 C. The Z2-Mini has no fan inside (XFRobot's manual; its cooling kit has
+# its own supply), so this is for a fan connected there: on at start-up, off
+# only while the SoC is below 10.0 C, on again from 15.0 C; every two seconds,
+# whether or not camera-app is running. A reading that is not a number changes
+# nothing.
+FAN_GPIO=${FAN_GPIO:-/sys/class/gpio}
+SOC_TEMP=${SOC_TEMP:-/sys/class/thermal/thermal_zone0/temp}
+fan=
+fan_control()
+{
+    [ "$fan" != missing ] || return 0
+    if [ -z "$fan" ]; then
+        [ -d "$FAN_GPIO/gpio75" ] || echo 75 >"$FAN_GPIO/export" 2>/dev/null
+        if ! { echo out >"$FAN_GPIO/gpio75/direction" && echo 1 >"$FAN_GPIO/gpio75/value"; } 2>/dev/null; then
+            echo 'Fan output GPIO 75 unavailable' >&2
+            fan=missing
+            return 0
+        fi
+        fan=on
+        echo 'Fan output GPIO 75 on at start-up' >&2
+    fi
+    temperature=$(cat "$SOC_TEMP" 2>/dev/null) || return 0
+    case ${temperature#-} in ''|*[!0-9]*) return 0 ;; esac
+    if [ "$fan" = on ] && [ "$temperature" -lt 10000 ]; then
+        echo 0 >"$FAN_GPIO/gpio75/value" && fan=off &&
+            echo "Fan output GPIO 75 off: SoC $((temperature / 1000)) C" >&2
+    elif [ "$fan" = off ] && [ "$temperature" -ge 15000 ]; then
+        echo 1 >"$FAN_GPIO/gpio75/value" && fan=on &&
+            echo "Fan output GPIO 75 on: SoC $((temperature / 1000)) C" >&2
+    fi
+}
 stop_child()
 {
     [ -n "$app_pid" ] || return 0
@@ -59,6 +151,7 @@ wait_for_restart()
     echo 'Camera stopped; web UI remains available for diagnosis and restart' >&2
     while [ "$(cat "$REQUEST" 2>/dev/null || echo 0)" = "$generation" ]; do
         check_web
+        mount_whole_card
         sleep 1
     done
 }
@@ -95,7 +188,7 @@ stop()
 {
     trap '' INT TERM
     stop_child
-    for child in "$web_pid" "$log_pid"; do
+    for child in "$web_pid" "$log_pid" "$fan_pid" "$card_pid"; do
         [ -n "$child" ] && kill "$child" 2>/dev/null || true
     done
     rm -f /tmp/z1mini-service.pid "$STARTED"
@@ -110,9 +203,12 @@ if controller_running; then
     echo 'A controller is already running; refusing concurrent UART ownership' >&2
     exit 1
 fi
+# The Z2-Mini's fan output first, before anything that can wait; its loop starts below.
+[ "$MODEL" != z2mini ] || fan_control
 mkdir -p "$CONFIG_ROOT"
 ifconfig lo 127.0.0.1 up
 # The vendor mounts its card at /mnt/mmc. Do not create output paths on rootfs.
+mount_whole_card
 if awk '$1 ~ /^\/dev\/mmcblk/ && $2 == "/mnt/mmc" {found=1} END {exit !found}' /proc/mounts; then
     mkdir -p /mnt/mmc/DCIM/record /mnt/mmc/DCIM/capture
 fi
@@ -143,6 +239,13 @@ web_pid=$!
     done
 ) 9>&- &
 log_pid=$!
+if [ "$MODEL" = z2mini ]; then
+    (while :; do fan_control; sleep 2; done) 9>&- &
+    fan_pid=$!
+fi
+# Its own loop: a slow card can hold up a sync, but not the supervisor.
+(while :; do card_watch; sleep 5; done) 9>&- &
+card_pid=$!
 
 check_web()
 {
@@ -194,6 +297,7 @@ while true; do
     # ourselves as well, so a missed old instance cannot block a switch.
     while process_alive "$app_pid"; do
         check_web
+        mount_whole_card
         if [ "$native" = false ] && ! isp_running; then
             stop_child
             break

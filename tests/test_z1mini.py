@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Offline Z1-Mini: PTY MCU, real media receiver, MAVLink, web and overlay ZIP."""
+"""Offline Z1-Mini/Z2-Mini: PTY MCU, real media receiver, MAVLink, web and overlay ZIP."""
+import argparse
 import base64
 import ast
 import hashlib
@@ -26,6 +27,10 @@ from pymavlink.dialects.v20 import ardupilotmega as mav
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tools'))
 import build_z1mini_package as package_builder
+
+# The Z2-Mini builds the Z1-Mini backend with its own target, names and package.
+MODELS = {'z1mini': ('APCAM_TARGET_Z1_MINI', 'Z1-Mini', 'Z1Mini'),
+          'z2mini': ('APCAM_TARGET_Z2_MINI', 'Z2-Mini', 'Z2Mini')}
 
 
 def run(*args, **kwargs):
@@ -175,18 +180,27 @@ class RTSP:
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--model', choices=MODELS, default='z1mini')
+    model = parser.parse_args().model
+    apcam_target, product, prefix = MODELS[model]
+    web_name = model + '-web'
     web_source = (ROOT/'web/mt11-web.cpp').read_text()
     allowlist = re.search(r'static const char \*const allowed\[\] = \{(.*?)\};',
                           web_source, re.S)
     assert allowlist
-    accepted = set(re.findall(r'"(gcu/[^" ]+)"', allowlist.group(1)))
+    # The web server is gcu/ap/<camera>-web; the allowlist names it by macro.
+    assert '#define GCU_WEB_BINARY APCAM_NAME "-web"' in web_source
+    allowed = allowlist.group(1).replace('"gcu/ap/" GCU_WEB_BINARY', f'"gcu/ap/{web_name}"')
+    accepted = set(re.findall(r'"(gcu/[^" ]+)"', allowed))
     web_assets = {
         'gcu/ap/webroot/' + path.relative_to(ROOT / 'web/webroot').as_posix(): path.read_bytes()
         for path in (ROOT / 'web/webroot').rglob('*') if path.is_file() and path.parent == ROOT/'web/webroot' and path.name not in package_builder.HEVC_ASSETS
     }
-    assert web_assets, 'Web assets must be bundled in Z1-Mini updates'
+    assert web_assets, f'Web assets must be bundled in {product} updates'
     accepted.update(web_assets)
-    builder = ast.parse((ROOT/'tools/build_z1mini_package.py').read_text())
+    builder_source = (ROOT/'tools/build_z1mini_package.py').read_text()
+    builder = ast.parse(builder_source)
     app_files, ipc_files = set(), set()
     for node in ast.walk(builder):
         if isinstance(node, ast.Assign):
@@ -200,20 +214,23 @@ def main():
                         app_files.add(key.value)
                     if isinstance(target.value, ast.Name) and target.value.id == 'members' and isinstance(key, ast.Constant) and isinstance(key.value, str):
                         ipc_files.add(key.value)
+    # The builder keys the web server by camera: web: arm_binary(ROOT / 'web' / web).
+    assert "web = model + '-web'" in builder_source and "web: arm_binary(ROOT / 'web' / web)" in builder_source
+    app_files.add(web_name)
     builder_members = {'gcu/ap/' + name for name in app_files} | ipc_files | set(web_assets)
     assert accepted == builder_members, (accepted, builder_members)
-    with tempfile.TemporaryDirectory(prefix='z1mini-test-') as temp:
+    with tempfile.TemporaryDirectory(prefix=model + '-test-') as temp:
         root = Path(temp)
         log = (root / 'build.log').open('w')
-        run('c++', '-std=gnu++17', '-Wno-missing-field-initializers', '-O2', '-Wall', '-Wextra', '-Werror', '-DAPCAM_TARGET=APCAM_TARGET_Z1_MINI', '-I'+str(ROOT/'include'), '-I'+str(ROOT/'camera_app/include'),
+        run('c++', '-std=gnu++17', '-Wno-missing-field-initializers', '-O2', '-Wall', '-Wextra', '-Werror', '-DAPCAM_TARGET='+apcam_target, '-I'+str(ROOT/'include'), '-I'+str(ROOT/'camera_app/include'),
             '-o', str(root/'unit'), str(ROOT/'camera_app/tests/test_z1mini.cpp'),
             str(ROOT/'camera_app/src/backends/z1mini/pipeline.cpp'), str(ROOT/'camera_app/src/log.cpp'), '-lm', '-lutil')
         run(str(root/'unit'))
-        run('c++', '-std=gnu++17', '-Wno-missing-field-initializers', '-O2', '-Wall', '-Wextra', '-Werror', '-DAPCAM_TARGET=APCAM_TARGET_Z1_MINI', '-I'+str(ROOT/'include'), '-I'+str(ROOT/'camera_app/include'),
+        run('c++', '-std=gnu++17', '-Wno-missing-field-initializers', '-O2', '-Wall', '-Wextra', '-Werror', '-DAPCAM_TARGET='+apcam_target, '-I'+str(ROOT/'include'), '-I'+str(ROOT/'camera_app/include'),
             '-o', str(root/'native-unit'), str(ROOT/'camera_app/tests/test_z1mini_native.cpp'),
             str(ROOT/'camera_app/src/backends/z1mini/native.cpp'), str(ROOT/'camera_app/src/log.cpp'), '-pthread')
         run(str(root/'native-unit'))
-        run('make', '-C', str(ROOT/'camera_app'), 'CAMERA_BACKEND=z1mini', 'z1mini-host', stdout=log, stderr=log, close_fds=False)
+        run('make', '-C', str(ROOT/'camera_app'), 'CAMERA_BACKEND='+model, model+'-host', stdout=log, stderr=log, close_fds=False)
         source = root/'source.h264'
         run('ffmpeg', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
             'testsrc2=size=1920x1080:rate=10', '-frames:v', '10', '-c:v', 'libx264',
@@ -235,8 +252,8 @@ def main():
         records = root/'records'; records.mkdir()
         captures = root/'capture'; captures.mkdir()
         config = root/'camera.ini'
-        config.write_text((ROOT/'packaging/z1mini/camera.ini').read_text().replace('udp_port = 16001', f'udp_port = {mavport}').replace('tcp_port = 16001', f'tcp_port = {tcpport}'))
-        binary = ROOT/'camera_app/build/z1mini-host/camera-app'
+        config.write_text((ROOT/'packaging'/model/'camera.ini').read_text().replace('udp_port = 16001', f'udp_port = {mavport}').replace('tcp_port = 16001', f'tcp_port = {tcpport}'))
+        binary = ROOT/'camera_app/build'/(model+'-host')/'camera-app'
         env = dict(os.environ, CA_Z1_SOURCE_PORT=str(rtsp.port), CAMERA_APP_READY_PATH=str(ready),
                    CAMERA_APP_RECORD_ROOT=str(records), CAMERA_APP_CAPTURE_ROOT=str(captures),
                    CAMERA_APP_RTSP_PORT=str(outputport))
@@ -273,8 +290,14 @@ def main():
                 ('127.0.0.1', mavport))
             command(mav.MAV_CMD_REQUEST_CAMERA_INFORMATION)
             info = receive('CAMERA_INFORMATION')
-            assert bytes(info.model_name).rstrip(b'\0') == b'XFRobot Z1-Mini', info
-            assert info.flags == mav.CAMERA_CAP_FLAGS_CAPTURE_VIDEO | mav.CAMERA_CAP_FLAGS_HAS_VIDEO_STREAM
+            assert bytes(info.model_name).rstrip(b'\0') == f'XFRobot {product}'.encode(), info
+            # The Z2-Mini also takes photos, in either mode, and zooms digitally.
+            photo_flags = (mav.CAMERA_CAP_FLAGS_CAPTURE_IMAGE | mav.CAMERA_CAP_FLAGS_HAS_MODES |
+                           mav.CAMERA_CAP_FLAGS_CAN_CAPTURE_IMAGE_IN_VIDEO_MODE |
+                           mav.CAMERA_CAP_FLAGS_CAN_CAPTURE_VIDEO_IN_IMAGE_MODE |
+                           mav.CAMERA_CAP_FLAGS_HAS_BASIC_ZOOM) if model == 'z2mini' else 0
+            assert info.flags == (mav.CAMERA_CAP_FLAGS_CAPTURE_VIDEO | mav.CAMERA_CAP_FLAGS_HAS_VIDEO_STREAM |
+                                  photo_flags), info.flags
             receive('COMMAND_ACK')
             command(mav.MAV_CMD_REQUEST_MESSAGE, 154, mav.MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS)
             a = receive('GIMBAL_DEVICE_ATTITUDE_STATUS')
@@ -326,7 +349,7 @@ def main():
             assert all(b['pts90k'] > a['pts90k'] for a,b in zip(telemetry, telemetry[1:]))
             (root/'web.pass').write_text('test-password\n')
             temp_file = root/'soc_temp'; temp_file.write_text('80125\n')
-            webbin = root/'z1mini-web'
+            webbin = root/web_name
             paths = {
                 "WEBROOT_PATH": ROOT / "web/webroot",
                 'APP_DIR':root, 'APP_SELECTION_DIR':root, 'MEDIA_ROOT':root,
@@ -338,7 +361,7 @@ def main():
                 'SOC_TEMPERATURE_PATH':temp_file,
             }
             run('c++', '-std=gnu++17', '-Wno-missing-field-initializers', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-address-of-packed-member',
-                '-DAPCAM_TARGET=APCAM_TARGET_Z1_MINI', '-DMT11_WEB_TEST', '-I'+str(ROOT/'camera_app/build/mavlink/all/include'),
+                '-DAPCAM_TARGET='+apcam_target, '-DMT11_WEB_TEST', '-I'+str(ROOT/'camera_app/build/mavlink/all/include'),
                 *[f'-D{k}="{v}"' for k,v in paths.items()], str(ROOT/'web/mt11-web.cpp'), '-o', str(webbin), '-lm', stdout=log, stderr=log)
             webport = port()
             web = subprocess.Popen([str(webbin), '-p', str(webport)], stdout=log, stderr=log,
@@ -353,7 +376,7 @@ def main():
                 return data.decode()
             page = request('/')
             assert '80.1' in page and 'SoC temperature' in page, page
-            assert 'id=firmware-upload' in page and 'Z1Mini_AP_*.gcu' in page
+            assert 'id=firmware-upload' in page and f'{prefix}_AP_*.gcu' in page
             temp_file.write_text('not-a-temperature\n')
             assert '80.1' not in request('/')
             temp_file.unlink()
@@ -366,6 +389,16 @@ def main():
             attitude = request('/live/attitude.json')
             assert 'pitch_deg' in json.loads(attitude), attitude
             assert json.loads(attitude)['yaw_rate_dps'] is None
+            # The web UI asks camera-app over local MAVLink TCP: not logged.
+            app_log.flush()
+            assert 'connected from 127.0.0.1' not in (root/'app.log').read_text()
+            # The Z2-Mini takes photos; the Z1-Mini does not, and shows no capture
+            # button that always fails.
+            sensors = request('/sensors')
+            if model == 'z2mini':
+                assert 'action=/sensors/capture' in sensors and 'takes no photos yet' not in sensors, sensors
+            else:
+                assert 'action=/sensors/capture' not in sensors and 'takes no photos yet' in sensors, sensors
             live = request('/live')
             token = re.search(r'data-csrf="([a-f0-9]+)"', live)[1]
             connection = http.client.HTTPConnection('127.0.0.1', webport, timeout=5)
@@ -405,20 +438,36 @@ def main():
             # Always exercise the real builder, even before a cross build.
             # Only executable validation is substituted for these fixtures;
             # release packages below still use real validated ARM binaries.
-            packages = [root/'Z1Mini_AP_fixture.gcu', root/'Z1Mini_AP_native_fixture.gcu']
+            # The Z2-Mini has only the native-capture package.
+            packages = ([root/f'{prefix}_AP_fixture.gcu'] if model == 'z1mini' else []) + [root/f'{prefix}_AP_native_fixture.gcu']
             with mock.patch.object(package_builder, 'arm_binary',
                                    side_effect=lambda path: b'ELF fixture: ' + path.name.encode()):
-                package_builder.build(packages[0])
-                package_builder.build(packages[1], native_capture=Path('ax-capture'))
+                if model == 'z1mini':
+                    package_builder.build(packages[0])
+                else:
+                    try:
+                        package_builder.build(root/'retained.gcu', model=model)
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError('retained-ISP package built for ' + model)
+                package_builder.build(packages[-1], native_capture=Path('ax-capture'), model=model)
             for path in packages:
                 with zipfile.ZipFile(path) as z:
-                    assert z.read('gcu/ap/camera.ini.default') == (ROOT/'packaging/z1mini/camera.ini').read_bytes()
+                    assert z.read('gcu/ap/camera.ini.default') == (ROOT/'packaging'/model/'camera.ini').read_bytes()
+                    assert json.loads(z.read('gcu/ap/manifest.json'))['target'] == 'xfrobot-' + model
+                    service, hook = z.read('gcu/ap/service.sh'), z.read('gcu/ipc/camera_gcu.sh')
+                    assert f'--backend {model} '.encode() in service and f'"$APP_ROOT/{web_name}"'.encode() in service
+                    assert f'/tmp/{model}-service.log'.encode() in hook
+                    if model != 'z1mini':
+                        assert b'z1mini' not in service + hook and b'Z1-Mini' not in service + hook
+                    assert (z.getinfo('gcu/ap/' + web_name).external_attr >> 16) & 0o111
                     for notice in (ROOT/'web/webroot/licenses').rglob('*.txt'):
                         assert notice.read_bytes() in z.read('gcu/ap/README.md'), notice
                     for name, content in web_assets.items():
                         assert z.read(name) == content, name
-            packages += list((ROOT/'build').glob('Z1Mini_AP_*.gcu'))
-            packages += list((ROOT/'release').rglob('Z1Mini_AP_*.gcu'))
+            packages += list((ROOT/'build').glob(f'{prefix}_AP_*.gcu'))
+            packages += list((ROOT/'release').rglob(f'{prefix}_AP_*.gcu'))
             for path in packages:
                 with zipfile.ZipFile(path) as z:
                     assert z.testzip() is None
@@ -427,14 +476,14 @@ def main():
                     actual = set(z.namelist())
                     assert actual <= accepted, (actual, accepted)
                     assert {'gcu/ap/manifest.json', 'gcu/ap/SHA256SUMS',
-                            'gcu/ap/camera-app', 'gcu/ap/z1mini-web'} <= actual
+                            'gcu/ap/camera-app', 'gcu/ap/' + web_name} <= actual
                     # The vendor updater replaces /opt/bin/gcu; rcS needs ipc/run.sh.
                     assert hooks <= set(z.namelist())
                     assert 'gcu/gb_control' not in z.namelist() and 'gcu/ipc/main' not in z.namelist()
                     for line in z.read('gcu/ap/SHA256SUMS').decode().splitlines():
                         digest, name = line.split('  ')
                         assert hashlib.sha256(z.read('gcu/ap/'+name)).hexdigest() == digest
-            print('Z1-Mini offline integration passed: MCU, MAVLink, H264/MISB TS/RTSP, web temperature and package scope')
+            print(f'{product} offline integration passed: MCU, MAVLink, H264/MISB TS/RTSP, web temperature and package scope')
         finally:
             if web:
                 web.terminate(); web.wait(timeout=5)
