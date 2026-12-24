@@ -469,7 +469,10 @@ class Scene:
     def raw_thermal(self, record, valid, hfov=None):
         hfov = record['fov'][1] if hfov is None else hfov
         if hfov not in self.raw_frames:
-            image = (self.render_sensor(640, 512, hfov, 640/512) if valid else
+            # The sensor's own aspect: 5:4 on the MT11 and ZT30, 4:3 for the
+            # Z2-Mini's thermal core.
+            aspect = record.get('thermal_aspect', 640/512)
+            image = (self.render_sensor(640, 512, hfov, aspect) if valid else
                      np.zeros((512, 640, 3), dtype=np.uint8))
             self.raw_frames[hfov] = self.controls.synthetic_thermal(image)
         return self.raw_frames[hfov]
@@ -719,7 +722,10 @@ def main():
                 visible_sub = record['thermal'][1] and record.get('swap', False)
                 # before the scene is drawn, so the thermal stream shows the frame served with it
                 recorded = replay.frame() if record.get('raw_thermal') and replay is not None else None
-                record['fov'].extend([record['fov'][0], record['fov'][0], record['fov'][1]])
+                # The RGB recording has its own field of view: the whole
+                # picture where zoom crops the live stream only (Z2-Mini 4K).
+                record['fov'].extend([record['fov'][0], record.get('recording_fov', record['fov'][0]),
+                                      record['fov'][1]])
                 record['thermal'].extend([False, False, record['thermal'][1]])
                 try:
                     valid = scene.update(record)

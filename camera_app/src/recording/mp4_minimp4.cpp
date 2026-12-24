@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #ifdef __APPLE__
 #include <sys/mount.h>
 #else
@@ -302,8 +303,11 @@ static int file_open(struct ca_mp4_file **result, const char *path,
     }
     writer->fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (writer->fd < 0) {
+        /* Kept for the caller: EEXIST makes a recording take another name. */
+        int saved_errno = errno;
         close(directory_fd);
         delete writer;
+        errno = saved_errno;
         return -1;
     }
     struct statfs fs;
@@ -721,6 +725,90 @@ fail:;
     free(path);
     errno = saved_errno;
     return -1;
+}
+
+/* A recording's part: path itself for the first, then <stem>_partNNNN<extension>
+ * as roll_file names it. */
+static char *part_path(const char *path, unsigned part)
+{
+    if (part <= 1U) return strdup(path);
+    const char *slash = strrchr(path, '/');
+    const char *extension = strrchr(path, '.');
+    if (!extension || (slash && extension < slash)) extension = path + strlen(path);
+    const size_t stem = (size_t)(extension - path);
+    char *result = NULL;
+    if (stem > INT_MAX || asprintf(&result, "%.*s_part%04u%s", (int)stem, path, part, extension) < 0) return NULL;
+    return result;
+}
+
+int ca_mp4_rename_files(const char *from, const char *to, unsigned parts, const struct timespec *modified)
+{
+    if (!from || !to || !*from || !*to) { errno = EINVAL; return -1; }
+    /* To the same name: only the times. */
+    const bool same = strcmp(from, to) == 0;
+    if (same && !modified) return 0;
+    /* The parts this call has renamed: a failure undoes those alone, not a
+     * file of the new name that a part missing here left in place. */
+    std::vector<unsigned> renamed;
+    for (unsigned part = 1; parts == 0U || part <= parts; part++) {
+        char *old_name = part_path(from, part), *new_name = part_path(to, part);
+        int result = old_name && new_name ? 0 : -1;
+        /* The time first, under the name it has: a file that cannot be dated
+         * is not renamed, and the call fails with the reason. */
+        if (result == 0 && modified) {
+            const struct timespec times[2] = {*modified, *modified};
+            result = utimensat(AT_FDCWD, old_name, times, 0);
+        }
+        if (result == 0 && same) {
+            /* dated: nothing to rename */
+        } else if (result == 0 && access(new_name, F_OK) == 0) {
+            /* rename() would replace a file of that name. */
+            errno = EEXIST;
+            result = -1;
+        } else if (result == 0) {
+            result = rename(old_name, new_name);
+            if (result == 0) renamed.push_back(part);
+        }
+        const int saved_errno = errno;
+        free(old_name);
+        free(new_name);
+        if (result == 0) continue;
+        /* The first file must be there; after it, the parts that exist. */
+        if (saved_errno == ENOENT && part > 1U) {
+            if (parts == 0U) break;
+            continue;
+        }
+        for (unsigned back : renamed) {
+            char *a = part_path(to, back), *b = part_path(from, back);
+            if (a && b) (void)rename(a, b);
+            free(a);
+            free(b);
+        }
+        errno = saved_errno;
+        return -1;
+    }
+    return 0;
+}
+
+unsigned ca_mp4_parts(const struct ca_mp4 *writer)
+{
+    return writer ? writer->part : 0U;
+}
+
+int ca_mp4_rename(struct ca_mp4 *writer, const char *path)
+{
+    if (!writer || !path) { errno = EINVAL; return -1; }
+    char *copy = strdup(path);
+    if (!copy) return -1;
+    if (ca_mp4_rename_files(writer->path, path, writer->part, NULL) < 0) {
+        const int saved_errno = errno;
+        free(copy);
+        errno = saved_errno;
+        return -1;
+    }
+    free(writer->path);
+    writer->path = copy;
+    return 0;
 }
 
 int ca_mp4_open(struct ca_mp4 **result, const char *path,

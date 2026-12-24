@@ -91,6 +91,7 @@ void ca_config_defaults(struct ca_config *config)
     config->recording_resolution = (enum ca_video_resolution)APCAM_DEFAULT_RECORDING_RESOLUTION;
     config->main_codec = APCAM_TARGET == APCAM_TARGET_MT11 ? CA_VIDEO_H265 : CA_VIDEO_H264;
     config->recording_codec = config->main_codec;
+    config->recording_camera = CA_RECORD_RGB;
     config->sub_codec = CA_VIDEO_H264;
     config->video_telemetry_format = CA_DEFAULT_VIDEO_TELEMETRY;
     config->brightness = 50;
@@ -195,7 +196,7 @@ const char *ca_thermal_palette_name(enum ca_thermal_palette palette)
 
 const char *ca_photo_scope_name(enum ca_photo_scope scope)
 {
-    return scope == CA_PHOTO_SCOPE_ALL ? "all" : "thermal";
+    return scope == CA_PHOTO_SCOPE_ALL ? "all" : scope == CA_PHOTO_SCOPE_RGB ? "rgb" : "thermal";
 }
 
 static int read_config(struct ca_config *config, FILE *file,

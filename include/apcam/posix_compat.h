@@ -14,6 +14,11 @@
 
 static inline int fdatasync(int fd) { return fsync(fd); }
 
+#ifndef CLOCK_BOOTTIME
+/* macOS's CLOCK_MONOTONIC goes on counting while the computer sleeps. */
+#define CLOCK_BOOTTIME CLOCK_MONOTONIC
+#endif
+
 #define TIMER_ABSTIME 1
 static inline int clock_nanosleep(clockid_t clock, int flags, const struct timespec *deadline, struct timespec *remaining)
 {

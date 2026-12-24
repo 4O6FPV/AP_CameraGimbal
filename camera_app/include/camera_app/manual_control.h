@@ -8,8 +8,12 @@ struct ca_manual_control {
     int fd;
     unsigned port;
     bool active, executing;
+    /* ended: control was ended for the browser (ca_manual_control_end) and
+     * not acquired since; ended_token: that browser's lease, answered
+     * -EOWNERDEAD rather than -EACCES. */
+    bool ended;
     uint32_t motion_sequence;
-    uint8_t token[16];
+    uint8_t token[16], ended_token[16];
     uint64_t expires_ms, stop_ms;
     struct ca_media *media;
     struct ca_backend *backend;
@@ -18,5 +22,8 @@ struct ca_manual_control {
 int ca_manual_control_open(struct ca_manual_control *control, struct ca_backend *backend,
                            struct ca_mavlink_server *mavlink);
 void ca_manual_control_update(struct ca_manual_control *control);
+/* Ends the browser's control now, the gimbal stopped, for another controller
+ * (reason, logged): that browser's next request is answered -EOWNERDEAD. */
+void ca_manual_control_end(struct ca_manual_control *control, const char *reason);
 void ca_manual_control_close(struct ca_manual_control *control);
 #endif

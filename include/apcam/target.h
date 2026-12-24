@@ -23,6 +23,10 @@
 #else
 #error "Unsupported APCAM_TARGET"
 #endif
+/* XFRobot AX620A camera control units (Z1-Mini, Z2-Mini). They share the .gcu
+ * overlay installer, native AX capture and the internal gimbal MCU link; use
+ * this rather than comparing against one of them. */
+#define APCAM_XFROBOT_GCU (APCAM_TARGET == APCAM_TARGET_Z1_MINI || APCAM_TARGET == APCAM_TARGET_Z2_MINI)
 #ifndef SOC_TEMPERATURE_FORMAT
 #define SOC_TEMPERATURE_FORMAT SocTemperatureFormat::Millidegrees
 #endif
@@ -202,6 +206,49 @@
 #ifndef APCAM_HAVE_THERMAL_VIDEO
 #define APCAM_HAVE_THERMAL_VIDEO APCAM_HAVE_THERMAL
 #endif
+/* A setting picks the camera a recording keeps: RGB, thermal or both, each in
+ * its own file (REC_CAMERA, recording.camera). Cameras that always record the
+ * same lenses leave it out. */
+#ifndef APCAM_HAVE_RECORDING_CAMERA
+#define APCAM_HAVE_RECORDING_CAMERA 0
+#endif
+/* A camera without a clock battery: its clock comes from the flight
+ * controller, from a ground station heard through it (MAVLink SYSTEM_TIME) or
+ * from the browser at login, the flight controller's time wins when they
+ * differ by more than 2 s, and the Status page says which set it. Otherwise
+ * only the flight controller's time is taken, by a clock still unset. */
+#ifndef APCAM_HAVE_CLOCK_SOURCES
+#define APCAM_HAVE_CLOCK_SOURCES 0
+#endif
+/* Recordings are named by local date and time like photos, and the photos
+ * and recordings of this start saved while the clock was unset take the
+ * dates they should have had once it is set. */
+#ifndef APCAM_HAVE_DATED_FILES
+#define APCAM_HAVE_DATED_FILES 0
+#endif
+/* /video2 always carries the thermal lens: there is no thermal/main swap. */
+#ifndef APCAM_STREAM2_THERMAL
+#define APCAM_STREAM2_THERMAL 0
+#endif
+/* With a thermal second stream, its fixed H.264 bit rate in kbit/s, as its
+ * encoder runs and MAVLink reports it; 0 for none. */
+#ifndef APCAM_STREAM2_THERMAL_KBPS
+#define APCAM_STREAM2_THERMAL_KBPS 0
+#endif
+/* The XFRobot gimbal controller relays the pod's UART2 connector over a framed
+ * serial link (Z2-Mini /dev/ttyS4); camera-app serves MAVLink on it. */
+#ifndef APCAM_HAVE_XFROBOT_UART2
+#define APCAM_HAVE_XFROBOT_UART2 0
+#endif
+/* XFRobot AX620A native capture: the frame rate of the 4K stream, which is
+ * recorded, as a whole fraction of the sensor's APCAM_FRAME_RATE, and its bit
+ * rate. The 1080p live stream always runs at APCAM_FRAME_RATE. */
+#ifndef APCAM_RECORDING_4K_FRAME_RATE
+#define APCAM_RECORDING_4K_FRAME_RATE APCAM_FRAME_RATE
+#endif
+#ifndef APCAM_RECORDING_4K_BITRATE_KBPS
+#define APCAM_RECORDING_4K_BITRATE_KBPS 24000
+#endif
 /* Targets that can upload photos and recordings to a cloud service set this to
  * 1, and the default locations of the credentials file (in rclone's format) and
  * of the PEM bundle of CA certificates the service must chain to. */
@@ -217,5 +264,79 @@
 #endif
 #ifndef APCAM_RCLONE_CONFIG
 #define APCAM_RCLONE_CONFIG ""
+#endif
+/* The pitch range when the camera's orientation is set to inverted, for
+ * gimbals that mirror their range when mounted upside down.
+ * APCAM_GIMBAL_PITCH_MIN and _MAX are the range hanging down. */
+#ifndef APCAM_GIMBAL_PITCH_MIN_INVERTED
+#define APCAM_GIMBAL_PITCH_MIN_INVERTED APCAM_GIMBAL_PITCH_MIN
+#endif
+#ifndef APCAM_GIMBAL_PITCH_MAX_INVERTED
+#define APCAM_GIMBAL_PITCH_MAX_INVERTED APCAM_GIMBAL_PITCH_MAX
+#endif
+/* 1: CAMERA_INFORMATION and GIMBAL_DEVICE_INFORMATION report this build's
+ * release tag (vMAJOR.MINOR.PATCH) as their firmware version, not 1. */
+#ifndef APCAM_MAVLINK_BUILD_VERSION
+#define APCAM_MAVLINK_BUILD_VERSION 0
+#endif
+/* 1: camera and gimbal information is not repeated, unchanged, to a ground
+ * station heard through the flight controller within one of its sessions.
+ * ArduPilot prints each copy it relays ("Camera: ... fw:", "Mount: ... fw:"),
+ * and Mission Planner asks for camera information again every ~38 seconds. */
+#ifndef APCAM_MAVLINK_QUIET_REPEATS
+#define APCAM_MAVLINK_QUIET_REPEATS 0
+#endif
+/* SoC temperatures, in millidegrees C, for the native AX capture helper: it
+ * stops video at APCAM_SOC_STOP_MC and will not start at APCAM_SOC_START_MAX_MC
+ * or more; after a stop that hot, video restarts below APCAM_SOC_RESUME_MC. */
+#ifndef APCAM_SOC_STOP_MC
+#define APCAM_SOC_STOP_MC 75000
+#endif
+#ifndef APCAM_SOC_START_MAX_MC
+#define APCAM_SOC_START_MAX_MC 70000
+#endif
+#ifndef APCAM_SOC_RESUME_MC
+#define APCAM_SOC_RESUME_MC 60000
+#endif
+/* Bytes by which the shutter and the exposure-status fields after it lie
+ * later in the ISP library's AE status than in the public AX SDK headers, for
+ * the native AX capture helper's exposure log. */
+#ifndef APCAM_AE_STATUS_SHUTTER_SHIFT
+#define APCAM_AE_STATUS_SHUTTER_SHIFT 0
+#endif
+/* 1: the native AX capture helper holds the tone mapper (RLTM) and dehaze
+ * off until AE has settled at start-up, and restarts RLTM once AE settles
+ * after a large change of exposure. */
+#ifndef APCAM_TONE_SETTLE
+#define APCAM_TONE_SETTLE 0
+#endif
+/* 1: a gimbal command from MAVLink ends the browser's manual gimbal control:
+ * a setpoint other than the one the flight controller held when the browser
+ * took control, a region of interest, or tracking. 0: MAVLink gimbal commands
+ * wait while the browser has control. */
+#ifndef APCAM_MAVLINK_ENDS_MANUAL
+#define APCAM_MAVLINK_ENDS_MANUAL 0
+#endif
+/* 1: the Live page zooms without manual gimbal control, for cameras whose
+ * zoom moves no gimbal and needs no lens time (digital zoom): any live view
+ * may zoom, with the lease or without. 0: zoom needs the lease, like pan and
+ * tilt. */
+#ifndef APCAM_ZOOM_WITHOUT_MANUAL
+#define APCAM_ZOOM_WITHOUT_MANUAL 0
+#endif
+/* 1: digital zoom crops the live stream only: 4K recordings and photos keep
+ * the whole picture, at zoom 1, and a 1080p recording records the live
+ * stream. The simulator renders them so. */
+#ifndef APCAM_ZOOM_LIVE_ONLY
+#define APCAM_ZOOM_LIVE_ONLY 0
+#endif
+/* 1: Photo capture scope also offers "rgb", the RGB camera alone, beside
+ * "all" and "thermal". */
+#ifndef APCAM_HAVE_PHOTO_SCOPE_RGB
+#define APCAM_HAVE_PHOTO_SCOPE_RGB 0
+#endif
+/* What MAVLink video stream information calls the RGB camera's streams. */
+#ifndef APCAM_RGB_STREAM_NAME
+#define APCAM_RGB_STREAM_NAME "Visible"
 #endif
 #endif

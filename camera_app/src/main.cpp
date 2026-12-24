@@ -8,7 +8,7 @@
 #if APCAM_HAVE_XFROBOT
 #include "camera_app/xfrobot_server.h"
 #endif
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI && !defined(CAMERA_APP_SITL)
+#if APCAM_XFROBOT_GCU && !defined(CAMERA_APP_SITL)
 #include "backends/z1mini/native.h"
 #endif
 #ifdef CAMERA_APP_ZT30_RAM
@@ -19,6 +19,7 @@
 #include "camera_app/manual_control.h"
 #include "camera_app/config.h"
 #include "camera_app/calibration.h"
+#include "camera_app/clock_source.h"
 #include "camera_app/video_metadata.h"
 #ifdef CAMERA_APP_ZT30_DEV
 #include "apcam/APC_ZT30_Config.h"
@@ -182,6 +183,13 @@ static const char *ready_path(void)
     return path != NULL ? path : DEFAULT_READY_PATH;
 }
 
+/* A gimbal command from MAVLink ends the browser's manual control
+ * (APCAM_MAVLINK_ENDS_MANUAL). */
+static void end_web_manual(void *context, const char *reason)
+{
+    ca_manual_control_end(static_cast<struct ca_manual_control *>(context), reason);
+}
+
 static void handle_signal(int signal_number)
 {
     (void)signal_number;
@@ -329,7 +337,7 @@ static void usage(const char *program)
     ca_log("Usage: %s [--backend " APCAM_NAME "] [--uart DEVICE|udp://IPv4:PORT|tcp://IPv4:PORT] [--port PORT] "
            "[--config PATH]", program);
 #else
-    ca_log("Usage: %s [--backend mt11|a8|zr10|zt30|z1mini|c11|c13] [--uart DEVICE|udp://IPv4:PORT] [--port PORT] "
+    ca_log("Usage: %s [--backend mt11|a8|zr10|zt30|z1mini|z2mini|c11|c13] [--uart DEVICE|udp://IPv4:PORT] [--port PORT] "
            "[--config PATH]", program);
 #endif
 }
@@ -428,6 +436,9 @@ int APC_CameraApp::run(int argc, char **argv)
            ca_video_resolution_name(app_config.recording_resolution),
            app_config.position_targeting ? 1U : 0U,
            mavlink_tcp_port, mavlink_udp_port);
+#if APCAM_HAVE_CLOCK_SOURCES
+    ca_clock_source_init();
+#endif
 
     _started = true;
     install_signal_handlers();
@@ -575,7 +586,7 @@ int APC_CameraApp::run(int argc, char **argv)
         return ca_backend_prepare_photo(static_cast<ca_backend*>(opaque));
     },_backend);
 #endif
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI
+#if APCAM_XFROBOT_GCU
     /* Do not report ready before gimbal feedback is available. */
     bool gimbal_ready = false;
     for (unsigned attempt = 0; attempt < 150 && !stop_requested; attempt++) {
@@ -585,18 +596,33 @@ int APC_CameraApp::run(int argc, char **argv)
         struct ca_gimbal_attitude attitude;
         if (ca_backend_gimbal_attitude(_backend, &attitude)) { gimbal_ready = true; break; }
     }
-    if (!gimbal_ready) { ca_log("Z1 gimbal feedback unavailable"); return result; }
+    if (!gimbal_ready) { ca_log(APCAM_PRODUCT_NAME " gimbal feedback unavailable"); return result; }
 #endif
     ca_metadata_set_model(APCAM_MODEL_NAME);
+    const char *mavlink_uart = app_config.uart_protocol == CA_UART_MAVLINK
+                                   ? external_uart_device
+                                   : NULL;
+    enum ca_uart_protocol uart_protocol = app_config.uart_protocol;
+#if APCAM_HAVE_XFROBOT_UART2
+    /* As on the stock firmware, UART2 always carries MAVLink. */
+    char uart2_device[24] = "";
+    if (ca_backend_uart2_fd(_backend) >= 0) {
+        snprintf(uart2_device, sizeof(uart2_device), "fd:%d", ca_backend_uart2_fd(_backend));
+        mavlink_uart = uart2_device;
+        uart_protocol = CA_UART_MAVLINK;
+    }
+#endif
     const char *upload_ca_file = environment_string("CAMERA_APP_UPLOAD_CA_FILE", APCAM_UPLOAD_CA_FILE);
     const char *rclone_config = environment_string("CAMERA_APP_RCLONE_CONFIG", APCAM_RCLONE_CONFIG);
+    char gimbal_note[512];
+    snprintf(gimbal_note, sizeof(gimbal_note), "%s.gimbal", ready_path());
     struct ca_mavlink_server_config mavlink_config = {
         .manual_control = &_manual.active,
+        .end_manual_control = end_web_manual,
+        .manual_context = &_manual,
         .tcp_port = mavlink_tcp_port,
         .udp_port = mavlink_udp_port,
-        .uart_device = app_config.uart_protocol == CA_UART_MAVLINK
-                           ? external_uart_device
-                           : NULL,
+        .uart_device = mavlink_uart,
         .rtsp_port = rtsp_port,
         .record_root = record_root,
         .capture_root = capture_root,
@@ -609,6 +635,7 @@ int APC_CameraApp::run(int argc, char **argv)
         .media = _media,
         .upload_ca_file = upload_ca_file,
         .rclone_config = rclone_config,
+        .gimbal_note_path = gimbal_note,
     };
     if (ca_mavlink_server_open(&_mavlink_server, &mavlink_config) < 0) {
         ca_log("cannot initialize MAVLink: %s", strerror(errno));
@@ -631,15 +658,23 @@ int APC_CameraApp::run(int argc, char **argv)
      * Restore application-owned shutdown handling once all of them are loaded. */
     install_signal_handlers();
     if (write_ready(_backend, port, mavlink_tcp_port, mavlink_udp_port,
-                    app_config.uart_protocol, _manual.port) < 0) {
+                    uart_protocol, _manual.port) < 0) {
         ca_log("cannot publish readiness: %s", strerror(errno));
         return result;
     }
+#if APCAM_HAVE_XFROBOT_UART2
+    ca_log("ready backend=%s vendor_port=%u configured MAVLink/TCP=%u MAVLink/UDP=%u "
+           "UART2=%s/115200 PID=%ld",
+           backend_name, port, mavlink_tcp_port, mavlink_udp_port,
+           ca_uart_protocol_name(uart_protocol),
+           (long)getpid());
+#else
     ca_log("ready backend=%s vendor_port=%u configured MAVLink/TCP=%u MAVLink/UDP=%u "
            "UART4=%s/230400 PID=%ld",
            backend_name, port, mavlink_tcp_port, mavlink_udp_port,
-           ca_uart_protocol_name(app_config.uart_protocol),
+           ca_uart_protocol_name(uart_protocol),
            (long)getpid());
+#endif
 
     unsigned loops = 0;
 #if APCAM_TARGET == APCAM_TARGET_C13
@@ -666,10 +701,10 @@ int APC_CameraApp::run(int argc, char **argv)
             return result;
         }
 #endif
-#if APCAM_TARGET == APCAM_TARGET_Z1_MINI && !defined(CAMERA_APP_SITL)
+#if APCAM_XFROBOT_GCU && !defined(CAMERA_APP_SITL)
         const char *native_helper = getenv("CAMERA_APP_Z1_NATIVE_HELPER");
         if (native_helper && *native_helper && !ca_media_ready(_media)) {
-            ca_log("Z1 native capture stopped; exiting for supervisor recovery");
+            ca_log(APCAM_PRODUCT_NAME " native capture stopped; exiting for supervisor recovery");
             return result;
         }
 #endif
@@ -737,6 +772,9 @@ int APC_CameraApp::run(int argc, char **argv)
             return result;
         }
         ca_backend_periodic(_backend);
+#if APCAM_HAVE_CLOCK_SOURCES
+        ca_clock_source_periodic();
+#endif
         ca_media_periodic(_media);
         ca_mavlink_server_periodic(_mavlink_server);
 #if APCAM_HAVE_SIYI

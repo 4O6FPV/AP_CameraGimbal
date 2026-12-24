@@ -166,7 +166,7 @@ static void raw_replay(const char *json, ca_sitl_raw_thermal &raw)
 }
 
 int ca_sitl_terrain_frame(struct ca_sitl_terrain *t, uint64_t pts, uint64_t presentation_ms,
-                          const float hfov[2], bool thermal_main, bool has_thermal, bool separate_recording,
+                          const float hfov[3], bool thermal_main, bool thermal_video, bool separate_recording,
                           const struct ca_sitl_image *image, ca_metadata &metadata, timespec &utc,
                           uint8_t *data[CA_SITL_STREAMS], size_t length[CA_SITL_STREAMS], bool key[CA_SITL_STREAMS],
                           uint8_t *photos[3], size_t photo_length[3], struct ca_exposure *exposure, struct ca_sitl_raw_thermal *raw, ca_tracking_frame *tracking)
@@ -181,19 +181,23 @@ int ca_sitl_terrain_frame(struct ca_sitl_terrain *t, uint64_t pts, uint64_t pres
     double thermal_aspect=1;
 #if APCAM_HAVE_THERMAL
     thermal_aspect=(double)APCAM_LENS3_WIDTH/APCAM_LENS3_HEIGHT;
+#elif APCAM_HAVE_THERMAL_VIDEO
+    /* A thermal core with video only (Z2-Mini): its picture is scaled to the
+     * stream without stretching. */
+    thermal_aspect=(double)APCAM_THERMAL_STREAM_WIDTH/APCAM_THERMAL_STREAM_HEIGHT;
 #endif
     char request[CA_VIDEO_METADATA_JSON_MAX + 3000];
     size_t n = ca_video_metadata_json(&metadata, &utc, pts, request, sizeof(request));
     if (!n) { errno = EINVAL; return -1; }
     int extra = snprintf(request + n - 1, sizeof(request) - n + 1,
                           ",\"fov\":[%.4f,%.4f],\"thermal\":[false,%s],\"swap\":%s,\"recording\":%s,\"prediction_ms\":%u,"
-                          "\"thermal_aspect\":%.4f,\"base_fov\":%.4f,\"image\":{\"brightness\":%d,\"saturation\":%d,\"contrast\":%d,\"exposure\":%d,"
+                          "\"thermal_aspect\":%.4f,\"base_fov\":%.4f,\"recording_fov\":%.4f,\"image\":{\"brightness\":%d,\"saturation\":%d,\"contrast\":%d,\"exposure\":%d,"
                           "\"iso\":%d,\"shutter\":%d,\"metering\":%d,\"white_balance\":%d,"
                           "\"thermal_gain\":%u,\"thermal_palette\":%u,\"defocus\":%.4f},"
                           "\"capture\":%u,\"capture_fov\":[%.4f,%.4f,%.4f]}\n",
                           (double)hfov[0], (double)hfov[1],
-                          has_thermal ? "true" : "false", thermal_main ? "true" : "false",
-                          separate_recording ? "true" : "false", lead_ms, thermal_aspect, (double)APCAM_LENS1_FOV_H,
+                          thermal_video ? "true" : "false", thermal_main ? "true" : "false",
+                          separate_recording ? "true" : "false", lead_ms, thermal_aspect, (double)APCAM_LENS1_FOV_H, (double)hfov[2],
                           image->settings.brightness, image->settings.saturation, image->settings.contrast,
                           image->settings.exposure_compensation, image->settings.iso, image->settings.shutter,
                           image->settings.metering, image->settings.white_balance,
@@ -217,7 +221,7 @@ int ca_sitl_terrain_frame(struct ca_sitl_terrain *t, uint64_t pts, uint64_t pres
         ca_overlay_geometry(&geometry, t->width[stream], t->height[stream],
                             image->settings.osd_cross && (stream<3 || image->settings.osd_recording),
                             image->settings.osd_thermal_fov && (stream<3 || image->settings.osd_recording) &&
-                            !(has_thermal && (stream==1 || stream==4)), hfov[0]);
+                            !(thermal_video && (stream==1 || stream==4)), stream==3 ? hfov[2] : hfov[0]);
         added=snprintf(request+used,sizeof(request)-used,"%s{\"scale\":%.6f,\"lines\":[",stream?",":"",geometry.scale);
         if (added<0 || (size_t)added>=sizeof(request)-used) { errno=EOVERFLOW; return -1; }
         used+=added;

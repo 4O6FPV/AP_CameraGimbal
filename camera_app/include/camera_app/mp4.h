@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,6 +42,17 @@ struct ca_optics;
 int ca_mp4_write_video(struct ca_mp4 *writer, const uint8_t *annex_b,
                       size_t length, uint64_t pts, bool key_frame, const struct ca_optics *optics);
 int ca_mp4_close(struct ca_mp4 *writer);
+/* A recording's files under new names: path and its _partNNNN continuations,
+ * to the same name made from to. parts: how many there are (0: as many as
+ * exist). modified, when given, becomes each file's access and modification
+ * time, set before it is renamed: a file whose time cannot be set fails the
+ * call with that error, under its old name. With to the same as from, only
+ * the times. On a failure the files renamed go back. */
+int ca_mp4_rename_files(const char *from, const char *to, unsigned parts, const struct timespec *modified);
+/* How many files a recording has so far: its first and its _partNNNN ones. */
+unsigned ca_mp4_parts(const struct ca_mp4 *writer);
+/* An open recording's files under a new name; later parts follow it. */
+int ca_mp4_rename(struct ca_mp4 *writer, const char *path);
 
 /* Sequential fragmented MP4 for non-seekable transports.  The callback is
  * invoked synchronously and must consume the complete buffer before returning.

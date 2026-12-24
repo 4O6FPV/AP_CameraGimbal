@@ -396,7 +396,8 @@ static void camera_request(ca_unigcs *s,const ca_private_frame *f)
 #ifdef CAMERA_APP_ZT30_DEV
         if(!ca_media_photo_available(s->media)) { out[0]=0;reply(s,0xb4,out,1);return; }
 #endif
-        out[0]=APCAM_HAVE_THERMAL_VIDEO ? (cfg.photo_scope==CA_PHOTO_SCOPE_ALL ? 0x0b : 0x08) : 1;
+        out[0]=APCAM_HAVE_THERMAL_VIDEO ? (cfg.photo_scope==CA_PHOTO_SCOPE_ALL ? 0x0b :
+                                           cfg.photo_scope==CA_PHOTO_SCOPE_RGB ? 0x03 : 0x08) : 1;
         reply(s,0xb4,out,1); return;
     case 0x99:
         if(n!=1 || (int8_t(p[0]) < -1 || int8_t(p[0])>1)) break;

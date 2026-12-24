@@ -229,6 +229,7 @@ void APC_Media::_monitor_exposure()
 }
 void APC_Media::_stop_controls_monitor()
 {
+    _tracking_waiting = false;
     _tracking.stop();
     _tracking.close();
 #if APCAM_HAVE_OPTICAL_FLOW
@@ -249,7 +250,10 @@ void APC_Media::_stop_controls_monitor()
 void APC_Media::_start_controls_monitor()
 {
     if (!_backend || _controls_running || _exposure_running) return;
-    (void)_tracking.open(_backend.get());
+    /* Without tracking frames yet, the tracker opens with the first
+     * (periodic): a backend can start video later, once its SoC has cooled. */
+    _tracking_waiting = !_backend->tracking_available();
+    if (!_tracking_waiting) (void)_tracking.open(_backend.get());
 #if APCAM_HAVE_OPTICAL_FLOW
     _flow.configure(_config.settings.optical_flow);
     (void)_flow.open(_backend.get());
@@ -501,6 +505,10 @@ void APC_Media::periodic(uint64_t now_ms)
 {
     if (!_backend) return;
     _backend->periodic(now_ms);
+    if (_tracking_waiting && _backend->tracking_available()) {
+        _tracking_waiting = false;
+        (void)_tracking.open(_backend.get());
+    }
     if (_config.settings.autorecord!=CA_AUTORECORD_ENABLED) _autorecord_pending=false;
     if (!_autorecord_pending || now_ms<_autorecord_next) return;
     if (!_autorecord_deadline) _autorecord_deadline=now_ms+60000;
@@ -545,6 +553,7 @@ int APC_Media::set_recording(bool active)
         if (previous && !active && _photo_prepare && _photo_prepare(_photo_opaque) < 0)
             ca_log("gimbal stop before recording stop failed: %s", strerror(errno));
 #endif
+        if (active && !previous) _backend->recording_settings(&_config.settings);
         return _backend->set_recording(active);
     }();
     int saved_errno=errno;
@@ -615,7 +624,8 @@ float APC_Media::hfov(bool thermal) const
 { return _backend ? _backend->hfov(thermal) : NAN; }
 float APC_Media::lens_zoom_command(enum ca_media_lens lens) const
 {
-    if (_backend && (_camera.has_independent_lens_zoom() || APCAM_TARGET == APCAM_TARGET_C11))
+    if (_backend && (_camera.has_independent_lens_zoom() || APCAM_TARGET == APCAM_TARGET_C11 ||
+                     APCAM_TARGET == APCAM_TARGET_Z2_MINI))
         return _backend->lens_zoom_command(lens);
     return lens_zoom(lens);
 }
@@ -788,7 +798,7 @@ void ca_media_tracking_stop(ca_media *media, ca_tracking_owner owner)
 ca_tracking_status ca_media_tracking_status(ca_media *media)
 { return media?media->tracking().status():ca_tracking_status{}; }
 void ca_media_tracking_update(ca_media *media, ca_backend *backend, bool manual)
-{ if(media) media->tracking().update(backend,manual,media->hfov(media->thermal_main())); }
+{ if(media) media->tracking().update(backend,manual,media->hfov(media->thermal_main()),media->inverted()); }
 #if APCAM_HAVE_OPTICAL_FLOW
 void ca_media_flow_update(ca_media *media, ca_backend *backend)
 { if(media) media->optical_flow().update(backend,media->hfov(media->thermal_main()),media->zoom()>1.01f || media->side_by_side()); }

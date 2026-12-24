@@ -14,7 +14,11 @@ static const struct ca_config_option autofocus[] = {{"Idle", 0}, {"Autofocus", 1
 #if APCAM_HAVE_ZOOM_LENS
 static const struct ca_config_option lenses[] = {{"Wide RGB", 0}, {"Zoom RGB", 1}};
 #endif
-#if APCAM_HAVE_THERMAL_VIDEO && APCAM_TARGET != APCAM_TARGET_C13
+/* A choice of main video source: not on the C13, which streams both sensors,
+ * nor on a target whose thermal video has its own second stream. */
+#define CA_HAVE_SOURCE_CHOICE (APCAM_HAVE_THERMAL_VIDEO && APCAM_TARGET != APCAM_TARGET_C13 && \
+                               !APCAM_STREAM2_THERMAL)
+#if CA_HAVE_SOURCE_CHOICE
 static const struct ca_config_option sources[] = {{"RGB", 0}, {"Thermal", 1}};
 #endif
 #if APCAM_HAVE_THERMAL
@@ -53,7 +57,7 @@ static const struct ca_camera_parameter parameters[] = {
 #if APCAM_HAVE_ZOOM_LENS
     OPTIONS("CAM_LENS", "RGB lens", CA_CAMERA_LENS, 0, lenses),
 #endif
-#if APCAM_HAVE_THERMAL_VIDEO && APCAM_TARGET != APCAM_TARGET_C13 // C13 streams both sensors
+#if CA_HAVE_SOURCE_CHOICE
     OPTIONS("CAM_SOURCE", "Main video source", CA_CAMERA_SOURCE, 0, sources),
 #endif
 #if APCAM_HAVE_THERMAL
@@ -96,6 +100,9 @@ static const struct ca_camera_parameter parameters[] = {
     CONFIG("MOUNT_ORIENT", "Mount orientation (restart required)"),
 #endif
     CONFIG("REC_AUTOSTART", "Automatic recording"),
+#if APCAM_HAVE_RECORDING_CAMERA
+    CONFIG("REC_CAMERA", "Recording camera"),
+#endif
 #if APCAM_HAVE_THERMAL_VIDEO
     CONFIG("PHOTO_SCOPE", "Photo capture lenses"),
 #endif

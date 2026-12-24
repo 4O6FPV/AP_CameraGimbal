@@ -59,6 +59,7 @@ public:
     int get_thermal_palette(uint8_t *palette);
     int set_thermal_palette(uint8_t palette);
     int set_inverted(bool inverted);
+    bool inverted() const { return _inverted; }
     APC_Tracking &tracking() { return _tracking; }
 #if APCAM_HAVE_OPTICAL_FLOW
     APC_OpticalFlow &optical_flow() { return _flow; }
@@ -85,6 +86,9 @@ private:
     const APC_Camera &_camera = APC_Camera::get_singleton();
     std::unique_ptr<APC_Media_Backend> _backend;
     APC_Tracking _tracking;
+    /* The tracker waits for the backend's first tracking frame: video had not
+     * begun as the controls started, as when the SoC starts too hot. */
+    bool _tracking_waiting = false;
 #if APCAM_HAVE_OPTICAL_FLOW
     APC_OpticalFlow _flow;
 #endif

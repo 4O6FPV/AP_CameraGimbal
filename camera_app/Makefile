@@ -186,7 +186,7 @@ MEDIA_LIBS := $(VENDOR_LIB_DIR)/libss_mpi.a $(VENDOR_LIB_DIR)/libsecurec.a \
 MISB_SOURCES := src/protocol/calibration.cpp src/recording/misb.cpp src/recording/misb_ts.cpp
 COMMON_SOURCES := $(if $(filter z1mini,$(CAMERA_BACKEND)),src/protocol/xfrobot_server.cpp) src/main.cpp \
 	src/config.cpp \
-	src/log.cpp src/recording/binlog.cpp src/recording/system_stats.cpp src/protocol/manual_control.cpp \
+	src/log.cpp src/clock_source.cpp src/recording/binlog.cpp src/recording/system_stats.cpp src/protocol/manual_control.cpp \
 	src/media/autofocus.cpp src/media/media.cpp src/media/overlay.cpp src/media/tracking.cpp \
 	src/protocol/mavlink.cpp \
 	src/protocol/mavlink_server.cpp src/protocol/camera_definition.cpp src/protocol/camera_ftp.cpp \
@@ -202,7 +202,7 @@ COMMON_SOURCES := $(if $(filter z1mini,$(CAMERA_BACKEND)),src/protocol/xfrobot_s
 	src/protocol/private_uart.cpp \
 	src/recording/recorder_state.cpp \
 	src/recording/raw_thermal.cpp src/streaming/thermal_stream.cpp \
-	src/recording/still.cpp \
+	src/recording/still.cpp src/recording/early_files.cpp \
 	src/recording/metadata.cpp \
 	src/recording/video_metadata.cpp $(MISB_SOURCES) \
 	$(CONTROL_DIR)/control.cpp \
@@ -528,6 +528,16 @@ tests/test_gimbal_rate: tests/test_gimbal_rate.cpp include/camera_app/gimbal_rat
 	$(call progress,Linking $@)
 	$(HOST_CXX) -I../include -Iinclude -DAPCAM_TARGET=APCAM_TARGET_A8 $(APP_CXXFLAGS) -o $@ $< -lm
 
+tests/test_gimbal_setpoint: tests/test_gimbal_setpoint.cpp include/camera_app/gimbal_setpoint.h
+	$(call progress,Linking $@)
+	$(HOST_CXX) -Iinclude -Wall -Wextra -Werror -std=gnu++17 -O2 -o $@ $< -lm
+
+# The gimbal setpoints that end manual control are read by the same conversion.
+.PHONY: gimbal-setpoint-test
+gimbal-setpoint-test: tests/test_gimbal_setpoint
+	./tests/test_gimbal_setpoint
+manual-control-test: gimbal-setpoint-test
+
 $(TARGETING_TEST_TARGET): tests/test_targeting.cpp src/protocol/targeting.cpp
 	$(call progress,Linking $@)
 	$(HOST_CXX) $(CPPFLAGS) $(APP_CXXFLAGS) -o $@ $^ -lpthread -lm
@@ -819,7 +829,7 @@ $(MP4_SYNC_TEST_TARGET): tests/test_mp4_sync.cpp src/recording/mp4_minimp4.cpp \
                     $(MINIMP4_HEADER)
 	$(call progress,Linking $@)
 	$(HOST_CXX) $(CPPFLAGS) -Ibuild $(APP_CXXFLAGS) -Wno-error \
-		-o $@ $(filter %.cpp,$^) -Wl,--wrap=fdatasync -Wl,--wrap=fstatfs64 -lpthread -lm
+		-o $@ $(filter %.cpp,$^) -Wl,--wrap=fdatasync -Wl,--wrap=fstatfs64 -Wl,--wrap=utimensat -lpthread -lm
 
 $(MP4_ROLLOVER_TEST_TARGET): tests/test_mp4_rollover.cpp src/recording/mp4_minimp4.cpp \
                     src/recording/video_metadata.cpp $(MISB_SOURCES) src/recording/metadata.cpp \
@@ -941,7 +951,7 @@ install-init: $(APP_INIT) $(APP_SELECTION) $(TIMESYNC)
 
 clean:
 	rm -f tests/test_misb
-	rm -f tests/test_gimbal_rate
+	rm -f tests/test_gimbal_rate tests/test_gimbal_setpoint
 	rm -f tests/test_telemetry_time tests/test_mavlink_time
 	rm -f tests/test_support_mavlink tests/test_thermal_monitor tests/test_thermal_confirm $(MP4_SYNC_TEST_TARGET) $(MP4_ROLLOVER_TEST_TARGET)
 	rm -f tests/test_system_stats tests/test_binlog_sys tests/test_manual_control $(TARGET) $(COMMON_SOURCES:.cpp=.o) $(COMMON_SOURCES:.cpp=.d) $(TEST_TARGET) $(MAVLINK_TEST_TARGET) $(MP4_TEST_TARGET) $(E5739_TEST_TARGET) $(THERMAL_TEST_TARGET) $(RAW_THERMAL_TEST_TARGET) $(RAW_THERMAL_SERVER_TEST_TARGET) $(LIVE_VIDEO_SERVER_TEST_TARGET) $(VIDEO_METADATA_TEST_TARGET) $(STILL_TEST_TARGET) $(AUTOFOCUS_TEST_TARGET) $(CONFIG_TEST_TARGET) $(TARGETING_TEST_TARGET) $(MT11_IMX586_TEST_TARGET) $(HOST_TARGET) $(A8_HOST_TARGET) $(RPI_HOST_TARGET)

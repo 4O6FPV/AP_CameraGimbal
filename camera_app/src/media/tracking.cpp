@@ -4,6 +4,7 @@
 #include "camera_app/metadata.h"
 #include "camera_app/log.h"
 #include "camera_app/binlog.h"
+#include "camera_app/gimbal_limits.h"
 #include "apcam/target.h"
 #include <cmath>
 #include <algorithm>
@@ -113,7 +114,7 @@ void APC_Tracking::run()
         if(elapsed<66) usleep((66-elapsed)*1000);
     }
 }
-void APC_Tracking::update(ca_backend *gimbal, bool manual, float hfov)
+void APC_Tracking::update(ca_backend *gimbal, bool manual, float hfov, bool inverted)
 {
     _gimbal=gimbal;
     if(manual) _driving=false; // The manual controller already owns the motor.
@@ -165,8 +166,11 @@ void APC_Tracking::update(ca_backend *gimbal, bool manual, float hfov)
         float yaw=std::clamp(s.yaw_rate+1.5f*control.yaw_error+_integral[1]-(aircraft?m.vehicle_yaw_rate_rad_s:0),-limit,limit);
         pitch=_rate_pulses[0].apply(pitch,minimum[0],elapsed);
         yaw=_rate_pulses[1].apply(yaw,minimum[1],elapsed);
-        if((attitude.pitch_rad<=APCAM_GIMBAL_PITCH_MIN*.01745329252f && pitch<0) ||
-           (attitude.pitch_rad>=APCAM_GIMBAL_PITCH_MAX*.01745329252f && pitch>0)) {
+        /* At the mounting's own limits: an inverted camera's can differ. */
+        float pitch_min, pitch_max;
+        ca_gimbal_pitch_range(inverted, &pitch_min, &pitch_max);
+        if((attitude.pitch_rad<=pitch_min*.01745329252f && pitch<0) ||
+           (attitude.pitch_rad>=pitch_max*.01745329252f && pitch>0)) {
             pitch=0; _integral[0]=0; _rate_pulses[0].reset();
         }
         if(!APCAM_GIMBAL_YAW_CONTINUOUS &&

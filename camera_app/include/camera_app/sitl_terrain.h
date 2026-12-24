@@ -41,10 +41,12 @@ int ca_sitl_terrain_open(struct ca_sitl_terrain **out, const char *script,
                          const unsigned width[CA_SITL_STREAMS], const unsigned height[CA_SITL_STREAMS], unsigned fps,
                          const enum ca_video_codec codecs[CA_SITL_STREAMS]);
 /* Outputs: visible main, thermal/A8 sub, optional MT11 visible sub,
- * RGB recording, thermal recording.
+ * RGB recording, thermal recording. thermal_video: the sub stream and the
+ * thermal recording carry thermal video. hfov: the RGB live view's, the
+ * thermal one's and the RGB recording's.
  * One request in flight: bounded memory and no accumulating video latency. */
 int ca_sitl_terrain_frame(struct ca_sitl_terrain *terrain, uint64_t pts, uint64_t presentation_ms,
-                          const float hfov[2], bool thermal_main, bool has_thermal, bool separate_recording,
+                          const float hfov[3], bool thermal_main, bool thermal_video, bool separate_recording,
                           const struct ca_sitl_image *image, ca_metadata &render_pose, timespec &render_utc,
                           uint8_t *data[CA_SITL_STREAMS], size_t length[CA_SITL_STREAMS], bool key[CA_SITL_STREAMS],
                           uint8_t *photos[3], size_t photo_length[3], struct ca_exposure *exposure,
