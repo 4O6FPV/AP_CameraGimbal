@@ -1,8 +1,11 @@
 #ifndef GCU_MANIFEST_H
 #define GCU_MANIFEST_H
 /* Bounded JSON reader for the two required top-level package properties.
- * Unknown metadata is validated and skipped, never searched for guard values. */
+ * Unknown metadata is validated and skipped, never searched for guard values.
+ * The target names the camera ("xfrobot-z1mini", "xfrobot-z2mini"), so one
+ * model's package is refused by the other's updater. */
 #include "../include/apcam/json_reader.h"
+#define GCU_MANIFEST_TARGET "xfrobot-" APCAM_NAME
 static bool gcu_manifest_valid(const char *text, size_t length, bool *needs_isp)
 {
     struct gcu_json j={text,text+length};
@@ -14,7 +17,7 @@ static bool gcu_manifest_valid(const char *text, size_t length, bool *needs_isp)
         if (!strcmp(key,"target")) {
             char target[64];
             if (target_seen || !gcu_json_string(&j,target,sizeof(target)) ||
-                strcmp(target,"xfrobot-z1mini")) return false;
+                strcmp(target,GCU_MANIFEST_TARGET)) return false;
             target_seen=true;
         } else if (!strcmp(key,"vendor_isp_required")) {
             if (isp_seen) return false;

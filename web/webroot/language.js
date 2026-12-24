@@ -19,6 +19,11 @@
       nav.form.submit();
     });
   }
+  // A camera that kept no time while off sets its clock from this one at login.
+  const loginTime = document.getElementById('login-time-ms');
+  if (loginTime && loginTime.form) {
+    loginTime.form.addEventListener('submit', () => { loginTime.value = Date.now().toString(); });
+  }
   const login = document.getElementById('lang-login');
   if (login) {
     const previous = login.value;
