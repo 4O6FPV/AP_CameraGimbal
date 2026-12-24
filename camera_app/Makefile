@@ -3,16 +3,20 @@ include ../tools/build.mk
 
 CAMERA_BACKEND ?= mt11
 include ../include/apcam/targets.mk
-SUPPORTED_BACKENDS := c11 c13 mt11 a8 zr10 zt30 z1mini rpi_libcam_caddx
+SUPPORTED_BACKENDS := c11 c13 mt11 a8 zr10 zt30 z1mini z2mini rpi_libcam_caddx
 ifeq ($(filter $(CAMERA_BACKEND),$(SUPPORTED_BACKENDS)),)
 $(error Unsupported CAMERA_BACKEND '$(CAMERA_BACKEND)'; supported backends: $(SUPPORTED_BACKENDS))
 endif
+# XFRobot AX620A camera control units: the Z2-Mini builds the Z1-Mini backend
+# with its own target header. Non-empty when CAMERA_BACKEND is one of them.
+XFROBOT_GCU_BACKENDS := z1mini z2mini
+XFROBOT_GCU := $(filter $(CAMERA_BACKEND),$(XFROBOT_GCU_BACKENDS))
 
 # Cloud upload (see docs/cloud-upload-setup.md). The Raspberry Pi always has it. The other cameras list
 # themselves here as their firmware gets it: their firmware objects are built with -DAPCAM_ENABLE_UPLOAD,
 # which their target header turns into APCAM_HAVE_UPLOAD, so simulators and host tests are not affected.
 UPLOAD_SOURCES := src/upload/uploader.cpp src/upload/https.cpp src/upload/gdrive.cpp src/upload/dropbox.cpp src/upload/backend.cpp
-UPLOAD_BACKENDS := a8 z1mini zr10 mt11 zt30
+UPLOAD_BACKENDS := a8 z1mini z2mini zr10 mt11 zt30
 UPLOAD_FIRMWARE := $(filter $(CAMERA_BACKEND),$(UPLOAD_BACKENDS))
 UPLOAD_ANY := $(or $(UPLOAD_FIRMWARE),$(filter rpi_libcam_caddx,$(CAMERA_BACKEND)))
 UPLOAD_MBEDTLS := build/$(CAMERA_BACKEND)/mbedtls
@@ -29,8 +33,8 @@ LIBCAMERA_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libcamera)
 LIBCAMERA_LIBS ?= $(shell $(PKG_CONFIG) --libs libcamera)
 # Stills are encoded with libjpeg(-turbo): Raspberry Pi OS libjpeg-dev.
 LIBJPEG_LIBS ?= -ljpeg
-else ifneq ($(filter $(CAMERA_BACKEND),c11 c13 a8 zr10 zt30 z1mini),)
-# ARMv7 targets: A8/Z1-Mini glibc and ZR10 uClibc.
+else ifneq ($(filter $(CAMERA_BACKEND),c11 c13 a8 zr10 zt30 z1mini z2mini),)
+# ARMv7 targets: A8/Z1-Mini/Z2-Mini glibc and ZR10 uClibc.
 # Per-backend object directories keep incompatible SDKs and libcs separate.
 CROSS_COMPILE ?= arm-linux-
 LDFLAGS ?=
@@ -90,6 +94,9 @@ OPTICAL_FLOW_APP_SOURCES := $(call flow_sources,$(CAMERA_BACKEND),OPTICAL_FLOW)
 ifeq ($(CAMERA_BACKEND),rpi_libcam_caddx)
 BACKEND_DIR := src/backends/rpi_libcam
 CONTROL_DIR := src/backends/caddx
+else ifneq ($(XFROBOT_GCU),)
+BACKEND_DIR := src/backends/z1mini
+CONTROL_DIR := $(BACKEND_DIR)
 else
 BACKEND_DIR := src/backends/$(CAMERA_BACKEND)
 CONTROL_DIR := $(BACKEND_DIR)
@@ -110,7 +117,7 @@ ifeq ($(CAMERA_BACKEND),a8)
 # The A8's glibc has a 32-bit off_t unless told otherwise, and a recording over 2 GiB cannot be examined.
 CFLAGS += -D_FILE_OFFSET_BITS=64
 endif
-ifeq ($(CAMERA_BACKEND),z1mini)
+ifneq ($(XFROBOT_GCU),)
 CFLAGS += -D_FILE_OFFSET_BITS=64
 TARGET_LINK_FLAGS := -Wl,--wrap=fcntl,--wrap=exp,--wrap=pow
 endif
@@ -184,7 +191,7 @@ MEDIA_LIBS := $(VENDOR_LIB_DIR)/libss_mpi.a $(VENDOR_LIB_DIR)/libsecurec.a \
 	$(XOP_COMPAT_LIB)
 
 MISB_SOURCES := src/protocol/calibration.cpp src/recording/misb.cpp src/recording/misb_ts.cpp
-COMMON_SOURCES := $(if $(filter z1mini,$(CAMERA_BACKEND)),src/protocol/xfrobot_server.cpp) src/main.cpp \
+COMMON_SOURCES := $(if $(XFROBOT_GCU),src/protocol/xfrobot_server.cpp) src/main.cpp \
 	src/config.cpp \
 	src/log.cpp src/clock_source.cpp src/recording/binlog.cpp src/recording/system_stats.cpp src/protocol/manual_control.cpp \
 	src/media/autofocus.cpp src/media/media.cpp src/media/overlay.cpp src/media/tracking.cpp \
@@ -341,9 +348,11 @@ build/binlog_version.h: FORCE ../tools/write_build_version.py
 # file: an older source mtime must not conceal a changed firmware identity.
 src/recording/binlog.o $(SITL_OBJDIR)/c/src/recording/binlog.o \
  build/$(CAMERA_BACKEND)/c/src/recording/binlog.o \
- build/z1mini-host/c/src/recording/binlog.o \
+ build/z1mini-host/c/src/recording/binlog.o build/z2mini-host/c/src/recording/binlog.o \
  src/protocol/unigcs.o $(SITL_OBJDIR)/c/src/protocol/unigcs.o \
  build/$(CAMERA_BACKEND)/c/src/protocol/unigcs.o \
+ build/z2mini/c/src/protocol/mavlink_server.o build/z2mini-host/c/src/protocol/mavlink_server.o \
+ build/z2mini-sitl/c/src/protocol/mavlink_server.o \
  build/zt30-sitl/c/src/backends/zt30/control.o \
  build/windows-zt30/c/src/backends/zt30/control.o: build/binlog_version.h
 
@@ -355,8 +364,8 @@ generated: $(MAVLINK_HEADER) $(MINIMP4_HEADER) build/xop_rtsp_connection.cpp \
 # Cameras with no place to install a CA file have the certificates built into camera-app (see embed_ca.py).
 build/upload_ca_bundle.h: ../packaging/ca-certificates/cloud-roots.pem ../tools/embed_ca.py
 	$(PYTHON) ../tools/embed_ca.py $< $@
-ifeq ($(CAMERA_BACKEND),z1mini)
-build/z1mini/c/src/protocol/mavlink_server.o: | build/upload_ca_bundle.h
+ifneq ($(XFROBOT_GCU),)
+build/$(CAMERA_BACKEND)/c/src/protocol/mavlink_server.o: | build/upload_ca_bundle.h
 endif
 
 ifneq ($(UPLOAD_ANY),)
@@ -371,20 +380,20 @@ endif
 
 ifeq ($(CAMERA_BACKEND):$(filter 1,$(ZT30_RAM_BUILD) $(ZT30_DEV_BUILD)),zt30:1)
 include ../tools/zt30_app.mk
-else ifneq ($(filter $(CAMERA_BACKEND),c11 c13 a8 zr10 z1mini rpi_libcam_caddx),)
+else ifneq ($(filter $(CAMERA_BACKEND),c11 c13 a8 zr10 z1mini z2mini rpi_libcam_caddx),)
 A8_XOP_OBJECTS := $(patsubst $(RTSP_ROOT)/%.cpp,build/$(CAMERA_BACKEND)/xop/%.o,\
 	$(XOP_HOST_SOURCES)) build/$(CAMERA_BACKEND)/xop/xop/RtspConnection.o \
 	build/$(CAMERA_BACKEND)/xop/xop/RtpConnection.o
 ARM_APP_OBJECTS := $(patsubst %.cpp,build/$(CAMERA_BACKEND)/c/%.o,$(COMMON_SOURCES) \
 	src/streaming/live_video_server.cpp src/recording/mp4_minimp4.cpp \
-	$(if $(UPLOAD_FIRMWARE),$(UPLOAD_SOURCES)) $(BACKEND_DIR)/media.cpp $(BACKEND_DIR)/pipeline.cpp $(if $(filter rpi_libcam_caddx,$(CAMERA_BACKEND)),$(BACKEND_DIR)/jpeg.cpp) $(OPTICAL_FLOW_APP_SOURCES) $(if $(filter a8 zr10,$(CAMERA_BACKEND)),src/backends/siyi/overlay.cpp) $(if $(filter a8,$(CAMERA_BACKEND)),$(BACKEND_DIR)/isp.cpp) $(if $(filter zr10,$(CAMERA_BACKEND)),src/compat/zr10_uclibc.cpp) $(if $(filter z1mini,$(CAMERA_BACKEND)),$(BACKEND_DIR)/glibc_compat.cpp $(BACKEND_DIR)/native.cpp))
+	$(if $(UPLOAD_FIRMWARE),$(UPLOAD_SOURCES)) $(BACKEND_DIR)/media.cpp $(BACKEND_DIR)/pipeline.cpp $(if $(filter rpi_libcam_caddx,$(CAMERA_BACKEND)),$(BACKEND_DIR)/jpeg.cpp) $(OPTICAL_FLOW_APP_SOURCES) $(if $(filter a8 zr10,$(CAMERA_BACKEND)),src/backends/siyi/overlay.cpp) $(if $(filter a8,$(CAMERA_BACKEND)),$(BACKEND_DIR)/isp.cpp) $(if $(filter zr10,$(CAMERA_BACKEND)),src/compat/zr10_uclibc.cpp) $(if $(XFROBOT_GCU),$(BACKEND_DIR)/glibc_compat.cpp $(BACKEND_DIR)/native.cpp))
 OBJECTS := $(ARM_APP_OBJECTS) build/$(CAMERA_BACKEND)/rtsp_xop.o $(A8_XOP_OBJECTS)
 
 $(TARGET): Makefile $(OBJECTS) $(if $(UPLOAD_ANY),$(UPLOAD_MBEDTLS)/stamp)
 	mkdir -p $(dir $@)
 	$(call progress,Linking $@)
 	$(CXX) $(APP_CXXFLAGS) $(LDFLAGS) -o $@ $(OBJECTS) -Wl,--gc-sections \
-		-Wl,--no-as-needed $(if $(filter c11,$(CAMERA_BACKEND)),$(C11_LIBDIR)/libc.so.6 -lm,-lpthread -lm -ldl) $(TARGET_LINK_FLAGS) $(if $(filter a8 zr10 z1mini c11,$(CAMERA_BACKEND)),-static-libstdc++ -static-libgcc) \
+		-Wl,--no-as-needed $(if $(filter c11,$(CAMERA_BACKEND)),$(C11_LIBDIR)/libc.so.6 -lm,-lpthread -lm -ldl) $(TARGET_LINK_FLAGS) $(if $(filter a8 zr10 z1mini z2mini c11,$(CAMERA_BACKEND)),-static-libstdc++ -static-libgcc) \
 		$(if $(filter rpi_libcam_caddx,$(CAMERA_BACKEND)),$(LIBCAMERA_LIBS) $(LIBJPEG_LIBS)) $(if $(UPLOAD_ANY),$(UPLOAD_MBEDTLS_LIBS))
 
 # The upload code includes Mbed TLS, which is built first (make mbedtls).
@@ -470,6 +479,29 @@ $(MAVLINK_TEST_TARGET): tests/test_mavlink.cpp src/protocol/mavlink.cpp \
                         $(MAVLINK_DEPS)
 	$(call progress,Linking $@)
 	$(HOST_CXX) $(CPPFLAGS) $(APP_CXXFLAGS) -o $@ $(filter %.cpp,$^) -lm
+
+# Z2-Mini clock rules and re-dating (APCAM_HAVE_CLOCK_SOURCES, APCAM_HAVE_DATED_FILES).
+Z2MINI_TEST_CPPFLAGS = -Ibuild -I../include -DAPCAM_TARGET=APCAM_TARGET_Z2_MINI -Iinclude -Isrc/backends/z1mini $(MAVLINK_CPPFLAGS)
+build/tests/test_early_files: tests/test_early_files.cpp src/recording/early_files.cpp src/recording/still.cpp \
+		src/recording/metadata.cpp src/protocol/calibration.cpp $(APCAM_HEADERS)
+	mkdir -p build/tests
+	$(call progress,Linking $@)
+	$(HOST_CXX) $(Z2MINI_TEST_CPPFLAGS) $(APP_CXXFLAGS) -o $@ $(filter %.cpp,$^) -lpthread -lm
+build/tests/test_mavlink_time_z2mini: tests/test_mavlink_time_z2mini.cpp src/protocol/mavlink_server.cpp \
+		src/protocol/mavlink.cpp build/binlog_version.h $(MAVLINK_DEPS)
+	mkdir -p build/tests
+	$(call progress,Linking $@)
+	$(HOST_CXX) $(Z2MINI_TEST_CPPFLAGS) $(APP_CXXFLAGS) -ffunction-sections -fdata-sections \
+		-Wl,--gc-sections -o $@ $< src/protocol/mavlink.cpp -lm
+build/tests/test_clock_source: tests/test_clock_source.cpp src/clock_source.cpp $(APCAM_HEADERS)
+	mkdir -p build/tests
+	$(call progress,Linking $@)
+	$(HOST_CXX) $(Z2MINI_TEST_CPPFLAGS) $(APP_CXXFLAGS) -o $@ $< -lpthread
+.PHONY: z2mini-clock-test
+z2mini-clock-test: build/tests/test_early_files build/tests/test_mavlink_time_z2mini build/tests/test_clock_source
+	./build/tests/test_clock_source
+	./build/tests/test_early_files
+	./build/tests/test_mavlink_time_z2mini
 
 tests/test_mavlink_time: tests/test_mavlink_time.cpp src/protocol/mavlink_server.cpp \
                         src/protocol/mavlink.cpp $(MAVLINK_DEPS)
@@ -636,7 +668,8 @@ $(MINIMP4_HEADER): $(MINIMP4_ROOT)/minimp4.h src/recording/minimp4_metadata.patc
 # otherwise independent camera control and media translation units.
 build/$(CAMERA_BACKEND)/c/src/recording/mp4_minimp4.o \
  $(SITL_OBJDIR)/c/src/recording/mp4_minimp4.o \
- build/z1mini-host/c/src/recording/mp4_minimp4.o: $(MINIMP4_HEADER)
+ build/z1mini-host/c/src/recording/mp4_minimp4.o \
+ build/z2mini-host/c/src/recording/mp4_minimp4.o: $(MINIMP4_HEADER)
 
 build/mp4_minimp4.o: src/recording/mp4_minimp4.cpp $(MINIMP4_HEADER)
 	mkdir -p build
@@ -775,7 +808,7 @@ $(SITL_OBJDIR)/xop/%.o: $(RTSP_ROOT)/%.cpp
 		-Wno-error=unused-parameter \
 		-Wno-error=missing-field-initializers -std=c++11 -c $< -o $@
 
-ifeq ($(CAMERA_BACKEND),z1mini)
+ifneq ($(XFROBOT_GCU),)
 # xop's TaskScheduler::Start() sets SIGTERM to SIG_IGN as each RTSP loop starts,
 # and camera-app takes it back only every 50 main-loop passes, so a stop sent
 # meanwhile, as just after a media reopen, was lost. The XFRobot cameras build
@@ -1020,18 +1053,19 @@ zr10-runtime-test: $(TARGET)
 	$(ZR10_QEMU) -L '$(ZR10_ROOTFS)' -E LD_BIND_NOW=1 build/zr10/test_ctype
 	$(ZR10_QEMU) -L '$(ZR10_ROOTFS)' -E LD_BIND_NOW=1 $(TARGET) --help
 
-ifeq ($(CAMERA_BACKEND),z1mini)
-# Exercise the real Z1 media receiver with a local RTSP fixture and PTY MCU.
-Z1_HOST_TARGET := build/z1mini-host/camera-app
+ifneq ($(XFROBOT_GCU),)
+# Exercise the real Z1 media receiver with a local RTSP fixture and PTY MCU
+# (z1mini-host or z2mini-host).
+Z1_HOST_TARGET := build/$(CAMERA_BACKEND)-host/camera-app
 Z1_HOST_SOURCES := $(COMMON_SOURCES) src/backends/z1mini/media.cpp \
 	src/backends/z1mini/pipeline.cpp src/backends/z1mini/native.cpp src/streaming/live_video_server.cpp src/recording/mp4_minimp4.cpp $(OPTICAL_FLOW_APP_SOURCES)
-Z1_HOST_OBJECTS := $(patsubst %.cpp,build/z1mini-host/c/%.o,$(Z1_HOST_SOURCES))
-.PHONY: z1mini-host
-z1mini-host: $(Z1_HOST_TARGET)
+Z1_HOST_OBJECTS := $(patsubst %.cpp,build/$(CAMERA_BACKEND)-host/c/%.o,$(Z1_HOST_SOURCES))
+.PHONY: $(CAMERA_BACKEND)-host
+$(CAMERA_BACKEND)-host: $(Z1_HOST_TARGET)
 $(Z1_HOST_TARGET): $(Z1_HOST_OBJECTS) $(SITL_RTSP_OBJECTS)
 	$(call progress,Linking $@)
 	$(HOST_CXX) -o $@ $^ -lpthread -lm
-build/z1mini-host/c/%.o: %.cpp $(MAVLINK_DEPS)
+build/$(CAMERA_BACKEND)-host/c/%.o: %.cpp $(MAVLINK_DEPS)
 	mkdir -p $(dir $@)
 	$(call progress,Compiling $(notdir $<))
 	$(HOST_CXX) $(DEPFLAGS) $(CPPFLAGS) -Ibuild $(APP_CXXFLAGS) -Wno-unused-function -Wno-error=sign-compare -Wno-error=unused-variable -Wno-error=implicit-fallthrough -DCA_Z1_TEST -DCAMERA_APP_HOST -c $< -o $@
@@ -1041,9 +1075,12 @@ endif
 
 # Native Z1 capture uses the public AX620A BSP headers at build time, and the
 # camera's installed SDK shared libraries at runtime. Headers are not packaged.
+# The Z2-Mini (z2mini-capture) builds the same helper with its own target header.
 Z1MINI_AX_SDK_INCLUDE ?=
-.PHONY: z1mini-capture
-z1mini-capture: build/z1mini/ax-capture
+ifneq ($(XFROBOT_GCU),)
+.PHONY: $(CAMERA_BACKEND)-capture
+$(CAMERA_BACKEND)-capture: build/$(CAMERA_BACKEND)/ax-capture
+endif
 .PHONY: z1mini-overlay-test
 z1mini-overlay-test: media-overlay-test z1-overlay-race-test
 	@test -n "$(Z1MINI_AX_SDK_INCLUDE)" || { echo 'Set Z1MINI_AX_SDK_INCLUDE to AX620A msp/out/include' >&2; exit 1; }
@@ -1052,7 +1089,27 @@ z1mini-overlay-test: media-overlay-test z1-overlay-race-test
 	$(HOST_CXX) -O2 -Wall -Wextra -Werror -std=gnu++17 -Wno-missing-field-initializers -ffunction-sections -fdata-sections -Wl,--gc-sections -I../include -DAPCAM_TARGET=APCAM_TARGET_Z1_MINI -Iinclude -I'$(Z1MINI_AX_SDK_INCLUDE)' -Isrc/backends/z1mini tests/test_z1mini_overlay.cpp src/media/overlay.cpp -o build/tests/test_z1mini_overlay -ldl -pthread -lm
 	./build/tests/test_z1mini_overlay
 
-build/z1mini/ax-capture: src/backends/z1mini/ax_capture.cpp Makefile src/media/overlay.cpp include/camera_app/overlay.h src/backends/z1mini/ax_config.h src/backends/z1mini/native.h include/camera_app/exposure.h $(APCAM_HEADERS)
+.PHONY: z2mini-capture-test
+z2mini-capture-test: build/tests/test_z2mini_capture
+	./build/tests/test_z2mini_capture
+
+# UART2 relay framing; needs no SDK.
+.PHONY: z2mini-uart2-test
+z2mini-uart2-test: build/tests/test_z2mini_uart2
+	./build/tests/test_z2mini_uart2
+
+build/tests/test_z2mini_uart2: tests/test_z2mini_uart2.cpp src/backends/z1mini/z2_uart2.h
+	mkdir -p build/tests
+	$(call progress,Linking $@)
+	$(HOST_CXX) -O2 -Wall -Wextra -Werror -std=gnu++17 -Isrc/backends/z1mini $< -o $@
+
+build/tests/test_z2mini_capture: tests/test_z2mini_capture.cpp src/backends/z1mini/ax_capture.cpp src/backends/z1mini/z2_thermal.h src/backends/z1mini/native.h src/media/overlay.cpp $(APCAM_HEADERS)
+	@test -n "$(Z1MINI_AX_SDK_INCLUDE)" || { echo 'Set Z1MINI_AX_SDK_INCLUDE to AX620A msp/out/include' >&2; exit 1; }
+	mkdir -p build/tests
+	$(call progress,Linking $@)
+	$(HOST_CXX) -O2 -Wall -Wextra -Werror -std=gnu++17 -Wno-missing-field-initializers -ffunction-sections -fdata-sections -Wl,--gc-sections -I../include -DAPCAM_TARGET=APCAM_TARGET_Z2_MINI -Iinclude -I'$(Z1MINI_AX_SDK_INCLUDE)' -Isrc/backends/z1mini $< src/media/overlay.cpp -o $@ -ldl -pthread -lm
+
+build/z1mini/ax-capture build/z2mini/ax-capture: src/backends/z1mini/ax_capture.cpp Makefile src/media/overlay.cpp include/camera_app/overlay.h src/backends/z1mini/ax_config.h src/backends/z1mini/native.h src/backends/z1mini/z2_thermal.h include/camera_app/exposure.h $(APCAM_HEADERS)
 	@test -n "$(Z1MINI_AX_SDK_INCLUDE)" || { echo 'Set Z1MINI_AX_SDK_INCLUDE to AX620A msp/out/include' >&2; exit 1; }
 	mkdir -p $(dir $@)
 	$(call progress,Linking $@)
@@ -1096,9 +1153,10 @@ build/c11/test_gimbal: tests/test_c11_gimbal.cpp src/backends/c11/control.cpp in
 	$(HOST_CXX) -Wall -Wextra -Werror -std=gnu++17 -DAPCAM_TARGET=APCAM_TARGET_C11 -I../include -Iinclude -o $@ $(filter %.cpp,$^) -lm
 
 .PHONY: manual-control-test
-manual-control-test: tests/test_manual_control build/c11/test_manual_control
+manual-control-test: tests/test_manual_control build/c11/test_manual_control build/z2mini-host/test_manual_control
 	./tests/test_manual_control
 	./build/c11/test_manual_control
+	./build/z2mini-host/test_manual_control
 
 .PHONY: mavlink-components-test
 mavlink-components-test: host
@@ -1111,6 +1169,11 @@ tests/test_manual_control: tests/test_manual_control.cpp src/protocol/manual_con
 build/c11/test_manual_control: tests/test_manual_control.cpp src/protocol/manual_control.cpp include/camera_app/manual_control.h ../include/apcam/manual_control.h
 	mkdir -p $(@D)
 	$(HOST_CXX) -Wall -Wextra -Werror -std=gnu++17 -Wno-missing-field-initializers -DAPCAM_TARGET=APCAM_TARGET_C11 -I../include -Iinclude -o $@ $< -lm
+
+# The Z2-Mini's digital zoom needs no lease (APCAM_ZOOM_WITHOUT_MANUAL).
+build/z2mini-host/test_manual_control: tests/test_manual_control.cpp src/protocol/manual_control.cpp include/camera_app/manual_control.h ../include/apcam/manual_control.h ../include/apcam/target_z2mini.h
+	mkdir -p $(@D)
+	$(HOST_CXX) -Wall -Wextra -Werror -std=gnu++17 -Wno-missing-field-initializers -DAPCAM_TARGET=APCAM_TARGET_Z2_MINI -I../include -Iinclude -o $@ $< -lm
 
 .PHONY: media-overlay-test
 media-overlay-test: build/host/tracking_dlib.o
@@ -1254,8 +1317,15 @@ $(Z1_HOST_TARGET): build/host/tracking_dlib.o
 -include build/host/tracking_dlib.d build/$(CAMERA_BACKEND)/tracking_dlib.d $(SITL_OBJDIR)/tracking_dlib.d
 
 .PHONY: image-tracking-test
-image-tracking-test: build/tests/test_image_tracker
+image-tracking-test: build/tests/test_image_tracker build/z2mini-host/test_gimbal_limits build/tests/test_gimbal_limits
 	./build/tests/test_image_tracker
+	./build/z2mini-host/test_gimbal_limits
+	./build/tests/test_gimbal_limits
+build/z2mini-host/test_gimbal_limits build/tests/test_gimbal_limits: tests/test_gimbal_limits.cpp \
+		include/camera_app/gimbal_limits.h $(APCAM_HEADERS)
+	mkdir -p $(@D)
+	$(HOST_CXX) -std=gnu++17 -Wall -Wextra -Werror -I../include -Iinclude \
+		-DAPCAM_TARGET=$(if $(findstring z2mini,$@),APCAM_TARGET_Z2_MINI,APCAM_TARGET_MT11) -o $@ $< -lm
 image-tracking-test: tracking-lifetime-test mt11-overlay-test
 test: image-tracking-test
 build/tests/test_image_tracker: tests/test_image_tracker.cpp include/camera_app/image_tracker.h include/camera_app/tracking_pose.h include/camera_app/tracking_rate.h build/host/tracking_dlib.o

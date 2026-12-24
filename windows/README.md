@@ -2,7 +2,7 @@
 
 Run `CameraGimbalSITL-Setup.exe`, or unpack the portable ZIP and double-click
 `CameraGimbalSITL.exe`. Choose **1–4 simulators**, then select **MT11**, **A8**,
-**ZR10** or **Z1-Mini**, the mounting orientation and simple video patterns or
+**ZR10**, **Z1-Mini** or **Z2-Mini**, the mounting orientation and simple video patterns or
 3D terrain imagery in each tab. Click **Start all**. Each tab's **Open Web UI**
 opens its camera controls (initial login `admin` / `ardupilot`).
 
@@ -25,7 +25,7 @@ by default and resets only camera parameters, retaining a backup and media.
 Additional slots have separate runtime directories under
 `<camera>-instance-<number>\<camera>\runtime`. Web ports default to 8081–8084;
 MAVLink ports to 16001/16011/16021/16031 and RTSP to 8554/8564/8574/8584.
-SIYI vendor ports increase by one per slot; Z1-Mini UDP command ports increase
+SIYI vendor ports increase by one per slot; Z1-Mini and Z2-Mini UDP command ports increase
 by ten to leave the fixed UDP reply port 2338 available to clients. Fresh configurations also have distinct
 camera/gimbal component IDs; existing saved settings are retained.
 See the [full defaults](../sitl/README.md). The existing environment

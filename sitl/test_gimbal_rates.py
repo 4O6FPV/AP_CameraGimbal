@@ -28,6 +28,26 @@ class RateResponse(unittest.TestCase):
             self.assertAlmostEqual(gimbal.yaw_rate, 100)
             self.assertAlmostEqual(gimbal.pitch_rate, 100)
 
+    def test_z2mini_pitch_ends_follow_the_mounting(self):
+        # 110 degrees down and 100 up upright, 100 down and 110 up inverted:
+        # by angle or by rate, the gimbal stops at the mounting's own ends.
+        now = [0.0]
+        with patch('gimbal_sim.time.monotonic', side_effect=lambda: now[0]):
+            for mounting, ends in ((1, (-110, 100)), (2, (-100, 110))):
+                for end in ends:
+                    gimbal = Gimbal(mounting, 'z2mini')
+                    gimbal.target = (0, end + (20 if end > 0 else -20))
+                    for _ in range(100):
+                        now[0] += .1
+                        gimbal.update()
+                    self.assertAlmostEqual(gimbal.pitch, end, msg=(mounting, end))
+                    gimbal = Gimbal(mounting, 'z2mini')
+                    gimbal.commanded_rates = (60 if end > 0 else -60, 0)
+                    for _ in range(100):
+                        now[0] += .1
+                        gimbal.update()
+                    self.assertAlmostEqual(gimbal.pitch, end, msg=(mounting, end, 'rate'))
+
     def test_a8_measured_response(self):
         gimbal = Gimbal(2, 'a8')
         for axis in ('pitch', 'yaw'):

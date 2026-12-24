@@ -105,6 +105,21 @@ int main(void)
     near(ca_lens1_hfov(1), 54.7f);
     assert(APCAM_MAIN_RESOLUTIONS == APCAM_RES_MASK_1080P);
     assert(APCAM_RECORDING_RESOLUTIONS & APCAM_RES_MASK_2160P);
+#elif APCAM_TARGET == APCAM_TARGET_Z2_MINI
+    near(ca_lens1_hfov(1), 54.7f);
+    assert(APCAM_MAIN_RESOLUTIONS == APCAM_RES_MASK_1080P);
+    assert(APCAM_RECORDING_RESOLUTIONS & APCAM_RES_MASK_2160P);
+    assert(APCAM_XFROBOT_GCU && APCAM_HAVE_XFROBOT);
+    /* The thermal core is video only, always on /video2. */
+    assert(camera.has_thermal() && camera.num_lenses() == 2 && camera.num_streams() == 2);
+    assert(camera.lens(1)->type() == APC_Lens::Type::Thermal);
+    assert(camera.lens(1)->width() == 256 && camera.lens(1)->height() == 192);
+    near(camera.lens(1)->get_FOV(), 17.5f);
+    assert(camera.stream_lens_mask(0) == 1 && camera.stream_lens_mask(1) == 2 && APCAM_STREAM2_THERMAL);
+    assert(APCAM_HAVE_THERMAL_VIDEO && !APCAM_HAVE_THERMAL && !APCAM_HAVE_THERMAL_RANGE && !APCAM_HAVE_RAW_THERMAL);
+    assert(APCAM_THERMAL_STREAM_WIDTH == 640 && APCAM_THERMAL_STREAM_HEIGHT == 480);
+    assert(APCAM_GIMBAL_YAW_MIN == -145.0f && APCAM_GIMBAL_YAW_MAX == 145.0f);
+    assert(APCAM_HAVE_XFROBOT_UART2 && !APCAM_HAVE_EXTERNAL_UART);
 #elif APCAM_TARGET == APCAM_TARGET_RPI_LIBCAM_CADDX
     near(ca_lens1_hfov(1), 70.0f);
     /* Up to 1080p, the hardware encoder's limit; smaller sizes save bandwidth. */

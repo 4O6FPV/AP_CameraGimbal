@@ -211,6 +211,19 @@ selected flight controller and uses it to correct any camera date earlier than
 ignored, allowing it to acquire valid GPS time after startup. A camera clock
 already at or after that date is left unchanged.
 
+The Z2-Mini (`APCAM_HAVE_CLOCK_SOURCES`), whose clock chip has no battery,
+also takes `SYSTEM_TIME` from a ground station whose heartbeat it heard in
+the last 5 seconds, relayed by the flight controller or connected directly
+(QGroundControl sends it on connecting, Mission Planner on its
+`System_Time` action), unless the flight controller's time set the clock;
+and the flight controller's time replaces a valid clock more than 2 s away.
+The local command `APCAM_GET_CLOCK_STATUS` reports what set the clock for the
+web Status page. Host and SITL builds set no clock unless
+`CAMERA_APP_SET_CLOCK=1`. With `APCAM_HAVE_DATED_FILES`, recordings are named
+by local date and time like photos, and the photos and recordings of this
+power-on saved while the clock was unset are re-dated once it is set, while
+camera-app keeps running: the list of them is kept only in memory.
+
 MT11, A8 and ZR10 also request time from a connected UniGCS client using
 private command `0x91` once per second while the camera clock is invalid.
 UniGCS sends local calendar time, so the camera's configured timezone must
@@ -240,7 +253,9 @@ timer covers automatic and web-triggered recording as well as MAVLink commands.
 Stream and recording resolutions are target-specific: MT11 and A8 offer
 `1280x720`, `1920x1080` and `3840x2160`; ZR10 offers `1280x720`, `1920x1080`
 and `2560x1440`; Z1-Mini streams at `1920x1080` and records at `1920x1080` or
-`3840x2160`. Each RTSP codec accepts `h264` or `h265`. Recording uses separate
+`3840x2160` (the Z2-Mini records `3840x2160` at 15 fps, to run cooler, and
+takes photos: a JPEG of a 4K frame and one of the thermal picture).
+Each RTSP codec accepts `h264` or `h265`. Recording uses separate
 encoders. On MT11 the main stream and recordings default to H.265, and the
 secondary stream defaults to H.264. Select the recording codec independently
 using `REC_CODEC`. Fresh installations and SITL use the vendor recording
@@ -412,6 +427,15 @@ MT11's delegated SIYI input is captured on hardware; its new MAVLink return
 path has host coverage only. ZR10 uses the A8 arrangement by
 assumption. `make mcu-uart-test` exercises all three backends with fragmented
 MAVLink, FTP reply splitting, SIYI coexistence and independent network routes.
+
+The Z2-Mini's UART2 connector also belongs to its gimbal controller, which
+relays the bytes to Linux on `/dev/ttyS4` (921600 baud) in frames of its own;
+see `camera_app/src/backends/z1mini/z2_uart2.h`. The Z1-Mini backend turns
+them into a plain byte stream for the MAVLink server's UART route, so on the
+Z2-Mini UART2 is an ordinary MAVLink 2 UART at 115200 8N1, with camera and
+gimbal components, whatever `uart.protocol` says.
+`make -C camera_app z2mini-uart2-test` checks the framing and
+`tests/test_z2mini_uart2.py` the route.
 
 When the ArduPilot camera app is running, the web Parameters and Raw config tabs edit
 `/app/camera.ini`; when the vendor is running they continue to edit
@@ -735,6 +759,7 @@ through the web UI/INI. The additional proxy parameters are listed in
 | `THERMAL_GAIN` | `thermal.gain` | 0 low gain (hotter scenes, less sensitive), 1 high gain (default); MT11 |
 | `REC_AUTOSTART` | `recording.autorecord` | 0 disabled, 1 enabled at startup, 2 while armed |
 | `REC_RESOLUTION` | `recording.resolution` | 0 720p, 1 1080p, 2 2160p, 3 1440p; target availability below |
+| `REC_CAMERA` | `recording.camera` | Z2-Mini: 0 the RGB camera (default), 1 the thermal camera (640x480), 2 both, in two files (the thermal one ends `_I`); applies from the next recording |
 | `VIDEO_MAIN_RES` | `stream.main.resolution` | 0 720p, 1 1080p, 2 2160p, 3 1440p; target availability below |
 | `REC_CODEC` | `recording.codec` | MT11 visible and thermal-preview recordings, 0 H.264, 1 H.265 (default) |
 | `VIDEO_MAIN_CODEC` | `stream.main.codec` | 0 H.264, 1 H.265 |

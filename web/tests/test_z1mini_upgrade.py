@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Z1-Mini web installation of .gcu overlays, using an isolated host server."""
+"""Z1-Mini/Z2-Mini web installation of .gcu overlays, using an isolated host server."""
+import argparse
 import base64
 import hashlib
 import http.client
@@ -22,12 +23,22 @@ from test_upgrade_browser import check_upgrade_browser
 WEB = Path(__file__).resolve().parents[1]
 ROOT = WEB.parent
 MAVLINK = ROOT / 'camera_app/build/mavlink/all/include'
+# Each camera's updater accepts only its own packages: the other model's
+# manifest target and file name are rejected below.
+MODELS = {'z1mini': ('APCAM_TARGET_Z1_MINI', 'Z1-Mini', 'Z1Mini', 'z2mini'),
+          'z2mini': ('APCAM_TARGET_Z2_MINI', 'Z2-Mini', 'Z2Mini', 'z1mini')}
+arguments = argparse.ArgumentParser(description=__doc__)
+arguments.add_argument('--model', choices=MODELS, default='z1mini')
+MODEL = arguments.parse_args().model
+TARGET, PRODUCT, PREFIX, OTHER = MODELS[MODEL]
+WEB_NAME = MODEL + '-web'
+MANIFEST_TARGET = 'xfrobot-' + MODEL
 
 
 def package(ap, ipc, sums=None, manifest=None, force_zip64=False):
     """Build an overlay ZIP like tools/build_z1mini_package.py, with overrides."""
     ap = dict(ap)
-    ap.setdefault('manifest.json', manifest or json.dumps({'target': 'xfrobot-z1mini',
+    ap.setdefault('manifest.json', manifest or json.dumps({'target': MANIFEST_TARGET,
                                                             'vendor_isp_required': False}, indent=2).encode())
     if sums is None:
         sums = ''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\n' for name, data in sorted(ap.items())).encode()
@@ -73,7 +84,7 @@ def lie_about_uncompressed_size(data, names, declared_size):
     return bytes(data)
 
 
-AP = {'camera-app': b'#!/bin/sh\necho new camera\n', 'z1mini-web': b'#!/bin/sh\necho new web\n',
+AP = {'camera-app': b'#!/bin/sh\necho new camera\n', WEB_NAME: b'#!/bin/sh\necho new web\n',
       'service.sh': b'#!/bin/sh\n', 'ax-capture': b'#!/bin/sh\n', 'camera.ini.default': b'[general]\n',
       'web.pass.default': b'ardupilot\n', 'README.md': b'readme\n',
       'webroot/head.html': b'<title>new template</title>', 'webroot/style.css': b'body{color:black}'}
@@ -88,12 +99,12 @@ if not (MAVLINK / 'all/mavlink.h').exists():
     subprocess.run(['make', '-C', str(ROOT / 'camera_app'), 'CAMERA_BACKEND=z1mini',
                     'build/mavlink/all/include/all/mavlink.h'], check=True, stdout=subprocess.DEVNULL, close_fds=False)
 
-with tempfile.TemporaryDirectory(prefix='z1mini-upgrade-test-') as directory:
+with tempfile.TemporaryDirectory(prefix=MODEL + '-upgrade-test-') as directory:
     root = Path(directory)
     exchange_test = root / 'exchange-test'
     subprocess.run(['c++', '-std=gnu++17', '-Wno-missing-field-initializers', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                     '-Wno-address-of-packed-member', '-ffunction-sections', '-fdata-sections',
-                    '-Wl,--gc-sections', '-DAPCAM_TARGET=APCAM_TARGET_Z1_MINI',
+                    '-Wl,--gc-sections', '-DAPCAM_TARGET=' + TARGET,
                     '-D__CYGWIN__', '-DWEB_PORTABLE_SITL', f'-DWEBROOT_PATH="{Path(__file__).resolve().parents[1] / "webroot"}"', '-DMT11_WEB_TEST', '-DMT11_WEB_SITL',
                     f'-I{MAVLINK}', str(WEB / 'tests/test_z1mini_exchange.cpp'),
                     '-o', str(exchange_test), '-lm'], check=True)
@@ -105,10 +116,10 @@ with tempfile.TemporaryDirectory(prefix='z1mini-upgrade-test-') as directory:
     (gcu / 'ipc/lib-old').write_bytes(b'stale vendor file\n')
     (settings / 'web.pass').write_text('test-password\n')
     (settings / 'web.pass').chmod(0o600)
-    config = (ROOT / 'packaging/z1mini/camera.ini').read_bytes()
+    config = (ROOT / 'packaging' / MODEL / 'camera.ini').read_bytes()
     (settings / 'camera.ini').write_bytes(config)
     shutil.copytree(WEB / 'webroot', gcu / 'ap/webroot')
-    binary = root / 'z1mini-web'
+    binary = root / WEB_NAME
     paths = dict(WEBROOT_PATH=gcu / "ap/webroot", GCU_ROOT=gcu, APP_DIR=gcu / 'ap', APP_SELECTION_DIR=settings, MEDIA_ROOT=media,
                  PASSWORD_PATH=settings / 'web.pass', REPLACEMENT_CONFIG_PATH=settings / 'camera.ini',
                  REPLACEMENT_CONFIG_BACKUP_PATH=settings / 'camera.ini.bak', SESSION_PATH=run / 'sessions',
@@ -119,10 +130,10 @@ with tempfile.TemporaryDirectory(prefix='z1mini-upgrade-test-') as directory:
     # The extraction limit: every package below fits it but one, whose two
     # entries declare 100 bytes and hold 1200 each. Each web asset adds a
     # checksum line, so the limit follows the asset list.
-    oversized = package(AP | {'camera-app': b'a' * 1200, 'z1mini-web': b'b' * 1200}, IPC)
+    oversized = package(AP | {'camera-app': b'a' * 1200, WEB_NAME: b'b' * 1200}, IPC)
     extract_limit = sum(entry.file_size for entry in zipfile.ZipFile(io.BytesIO(oversized)).infolist()) - 1200
     subprocess.run(['c++', '-std=gnu++17', '-Wno-missing-field-initializers', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
-                    '-Wno-address-of-packed-member', '-DAPCAM_TARGET=APCAM_TARGET_Z1_MINI',
+                    '-Wno-address-of-packed-member', '-DAPCAM_TARGET=' + TARGET,
                     f'-DGCU_PACKAGE_MAX_EXTRACTED={extract_limit}',
                     '-DMT11_WEB_TEST', '-DMT11_WEB_SITL', f'-I{MAVLINK}',
                     *[f'-D{name}="{path}"' for name, path in paths.items()],
@@ -161,20 +172,21 @@ with tempfile.TemporaryDirectory(prefix='z1mini-upgrade-test-') as directory:
                 time.sleep(.05)
         else:
             raise AssertionError('web server did not start')
-        assert status == 200 and b'id=firmware-upload' in page and b'Z1Mini_AP_*.gcu' in page, page
+        assert status == 200 and b'id=firmware-upload' in page and f'{PREFIX}_AP_*.gcu'.encode() in page, page
         assert b'accept=.gcu' in page and b'installed into the application partition' in page
         csrf = re.search(rb'name=csrf value="([a-f0-9]{64})"', page).group(1).decode()
-        name = 'Z1Mini_AP_native_v1.0_abcdef.gcu'
-        rejected = ['Z1Mini_FW_x.bin', 'Z1Mini_AP_.gcu', 'MT11_FW_x.bin', '../' + name, name + '.tmp',
-                    'Z1Mini.gcu', 'Z1Mini_AP_x y.gcu']
+        name = f'{PREFIX}_AP_native_v1.0_abcdef.gcu'
+        other_name = MODELS[OTHER][2] + '_AP_native_v1.0_abcdef.gcu'
+        rejected = [f'{PREFIX}_FW_x.bin', f'{PREFIX}_AP_.gcu', 'MT11_FW_x.bin', '../' + name, name + '.tmp',
+                    f'{PREFIX}.gcu', f'{PREFIX}_AP_x y.gcu', other_name]
         status, script = request('/upgrade.js')
         assert status == 200
-        check_upgrade_browser(script, [name, 'Z1Mini_AP_v1.1_test-2.gcu'], rejected)
+        check_upgrade_browser(script, [name, f'{PREFIX}_AP_v1.1_test-2.gcu'], rejected)
 
         # Recovery must work with a partially installed tree as well as no tree.
         (gcu / 'ap/webroot/style.css').unlink()
         status, recovery = request('/')
-        assert status == 200 and b'Z1-Mini firmware recovery' in recovery
+        assert status == 200 and f'{PRODUCT} firmware recovery'.encode() in recovery
         shutil.rmtree(gcu / 'ap/webroot')
         status, recovery = request('/')
         assert status == 200 and b'id=firmware-upload' in recovery
@@ -200,12 +212,12 @@ with tempfile.TemporaryDirectory(prefix='z1mini-upgrade-test-') as directory:
         assert browser('/')[0] == 303
         assert browser('/upgrade.js')[0] == 303  # No unauthenticated uploader.
         status, _, login = browser('/login')
-        assert status == 200 and b'Z1-Mini firmware recovery' in login
+        assert status == 200 and f'{PRODUCT} firmware recovery'.encode() in login
         assert b'<script' not in login and b'<link' not in login
         token = re.search(rb'name=token value="([a-f0-9]{64})"', login).group(1).decode()
         form = {'token': token, 'username': 'admin', 'password': 'wrong'}
         status, _, error = browser('/login', form)
-        assert status == 401 and b'Z1-Mini firmware recovery' in error
+        assert status == 401 and f'{PRODUCT} firmware recovery'.encode() in error
         form['password'] = 'test-password'
         assert browser('/login', form | {'token': 'bad'})[0] == 400
         assert browser('/login', form, origin='http://attacker.invalid')[0] == 403
@@ -221,7 +233,7 @@ with tempfile.TemporaryDirectory(prefix='z1mini-upgrade-test-') as directory:
         assert request('/upgrade', b'x', headers | {'X-CSRF-Token': 'no'})[0] == 403
         assert request('/upgrade', b'x', headers | {'Content-Type': 'text/plain'})[0] == 415
         good = package(AP | {'webroot/new-widget.wasm.gz': b'future asset'}, IPC, manifest=json.dumps({
-            'target': 'xfrobot-z1mini', 'vendor_isp_required': False,
+            'target': MANIFEST_TARGET, 'vendor_isp_required': False,
             'metadata': {'vendor_isp_required': True, 'values': [None, -1.25e2, 'escaped " quote']},
         }, separators=(',', ':')).encode())
         rejected_packages = {
@@ -232,14 +244,18 @@ with tempfile.TemporaryDirectory(prefix='z1mini-upgrade-test-') as directory:
             'missing run.sh': package(AP, {'camera_gcu.sh': b'#!/bin/sh\n'}),
             'bad checksum': package(AP, IPC, sums=b'0' * 64 + b'  camera-app\n'),
             'other target': package(AP, IPC, manifest=b'{"target": "xfrobot-other"}\n'),
-            'needs vendor isp': package(AP, IPC, manifest=b'{"target": "xfrobot-z1mini", "vendor_isp_required": true}\n'),
+            'other model': package(AP, IPC, manifest=json.dumps({'target': 'xfrobot-' + OTHER,
+                                                                 'vendor_isp_required': False}).encode()),
+            'needs vendor isp': package(AP, IPC, manifest=json.dumps({'target': MANIFEST_TARGET,
+                                                                      'vendor_isp_required': True}).encode()),
             'unlisted extra file': package(AP | {'unlisted.bin': b'payload'}, IPC),
             'nested web asset': package(AP | {'webroot/nested/script.js': b'payload'}, IPC),
             'hidden web asset': package(AP | {'webroot/.config': b'payload'}, IPC),
             'dot path': raw_zip({'gcu/ap/..': b'x'}),
             'underdeclared extracted size exceeds remaining budget': lie_about_uncompressed_size(
-                oversized, ('gcu/ap/camera-app', 'gcu/ap/z1mini-web'), 100),
+                oversized, ('gcu/ap/camera-app', 'gcu/ap/' + WEB_NAME), 100),
         }
+        # Written with the Z1-Mini target; each is checked with this camera's target.
         manifests = {
             'compact retained ISP': '{"target": "xfrobot-z1mini", "vendor_isp_required":true}',
             'nested false cannot override true': '{"target":"xfrobot-z1mini","vendor_isp_required":true,"metadata":{"vendor_isp_required":false}}',
@@ -255,7 +271,7 @@ with tempfile.TemporaryDirectory(prefix='z1mini-upgrade-test-') as directory:
             'excess nesting': '{"target":"xfrobot-z1mini","vendor_isp_required":false,"extra":' + '['*20 + '0' + ']'*20 + '}',
         }
         for label, manifest in manifests.items():
-            rejected_packages[label] = package(AP, IPC, manifest=manifest.encode())
+            rejected_packages[label] = package(AP, IPC, manifest=manifest.replace('xfrobot-z1mini', MANIFEST_TARGET).encode())
         rejected_packages['local ZIP64'] = package(AP, IPC, force_zip64=True)
         sentinel = bytearray(good)
         position = sentinel.index(b'PK\x01\x02')
@@ -280,12 +296,12 @@ with tempfile.TemporaryDirectory(prefix='z1mini-upgrade-test-') as directory:
         assert status == 201, (status, message)
         assert b'rebooting' in message
         status, restored = request('/')
-        assert status == 200 and b'Z1-Mini firmware recovery' not in restored
+        assert status == 200 and f'{PRODUCT} firmware recovery'.encode() not in restored
         assert b'id=firmware-upload' in restored
         assert (gcu / 'ap/camera-app').read_bytes() == AP['camera-app']
         assert (gcu / 'ipc/run.sh').read_bytes() == IPC['run.sh']
         assert not (gcu / 'ipc/lib-old').exists(), 'previous installation was not replaced'
-        for executable in ('ap/service.sh', 'ap/camera-app', 'ap/z1mini-web', 'ap/ax-capture', 'ipc/run.sh', 'ipc/camera_gcu.sh'):
+        for executable in ('ap/service.sh', 'ap/camera-app', 'ap/' + WEB_NAME, 'ap/ax-capture', 'ipc/run.sh', 'ipc/camera_gcu.sh'):
             assert (gcu / executable).stat().st_mode & 0o111 == 0o111, executable
         assert not (root / 'gcu.new').exists() and not (root / 'gcu.old').exists()
         assert (gcu.stat().st_mode & 0o777) == 0o755
@@ -305,14 +321,14 @@ with tempfile.TemporaryDirectory(prefix='z1mini-upgrade-test-') as directory:
         (gcu / 'ipc/main').write_bytes(b'#!/bin/sh\n')
         (gcu / 'ipc/main').chmod(0o755)
         second = package(AP | {'camera-app': b'second\n'}, IPC,
-                         manifest=b'{"target": "xfrobot-z1mini", "vendor_isp_required": true}\n')
+                         manifest=json.dumps({'target': MANIFEST_TARGET, 'vendor_isp_required': True}).encode())
         assert request('/upgrade', second, headers)[0] == 400
         assert (gcu / 'ap/camera-app').read_bytes() == AP['camera-app']
         assert (gcu / 'ipc/main').exists()
         log.flush()
         text = (root / 'web.log').read_text()
         assert text.count('SITL reboot request ignored') == 1, text
-        print('PASS Z1-Mini: asset-free recovery login/upload, validation, atomic installation, restored UI and reboot')
+        print(f'PASS {PRODUCT}: asset-free recovery login/upload, validation, atomic installation, restored UI and reboot')
     finally:
         process.terminate()
         try:

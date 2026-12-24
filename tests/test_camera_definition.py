@@ -43,6 +43,19 @@ class Definitions(unittest.TestCase):
         self.assertIn('VIDEO_SUB_CODEC', names)
         self.assertNotIn('VIDEO_SUB_RES', names)
 
+    def test_z2mini_thermal_on_its_own_stream(self):
+        """The Z2-Mini streams thermal video on its second stream and refuses
+        a thermal main stream, so ground stations are not offered one, nor a
+        resolution for that stream."""
+        root = ET.parse(ROOT / 'build/camera-definitions/z2mini.xml').getroot()
+        params = {p.get('name'): p for p in root.findall('parameters/parameter')}
+        self.assertNotIn('CAM_SOURCE', params)
+        self.assertNotIn('VIDEO_SUB_RES', params)  # always the thermal camera's 640x480
+        self.assertIn('VIDEO_SUB_CODEC', params)
+        for p in params.values():
+            for update in p.findall('updates/update'):
+                self.assertIn(update.text, params)
+
     def test_target_capabilities(self):
         for target in ('mt11', 'a8', 'zr10', 'zt30', 'z1mini'):
             with self.subTest(target=target):

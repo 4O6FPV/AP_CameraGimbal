@@ -28,6 +28,7 @@ __pycache__/
 /camera_app/tests/camera-app-zr10-host
 
 /web/z1mini-web
+/web/z2mini-web
 /web/rpi_libcam_caddx-web
 
 /camera_app/tests/test_system_stats

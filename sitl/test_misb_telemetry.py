@@ -300,13 +300,17 @@ def run(backend, directory, codec, mavproxy=None):
     config = directory/'camera.ini'
     target = SITL_TARGETS[backend]
     sizes = ('1280x720', '1920x1080', '3840x2160', '2560x1440', '960x540', '854x480', '640x360', '426x240', '320x180')
-    def smallest(role):
+    def resolution(role):
+        # A stream without a choice of sizes (the Z2-Mini's thermal video2) keeps its own.
         mask = target[role+'_resolutions']
-        return min((s for i, s in enumerate(sizes) if mask & (1 << i)), key=lambda s: int(s.split('x')[0]))
+        choices = [s for i, s in enumerate(sizes) if mask & (1 << i)]
+        if not choices:
+            return ''
+        return f"resolution={min(choices, key=lambda s: int(s.split('x')[0]))}\n"
     config.write_text('[mavlink]\nsystem_id=42\n[thermal]\nrecord_fps=0\n'
-                      f'[stream.main]\ncodec={codec}\nresolution={smallest("main")}\n'
-                      f'[stream.sub]\ncodec={codec}\nresolution={smallest("sub")}\n'
-                      f'[recording]\nresolution={smallest("recording")}\n')
+                      f'[stream.main]\ncodec={codec}\n{resolution("main")}'
+                      f'[stream.sub]\ncodec={codec}\n{resolution("sub")}'
+                      f'[recording]\n{resolution("recording")}')
     gport, mport, rport = port(socket.SOCK_DGRAM), port(), port()
     cam_ready, gim_ready = directory/'camera.ready', directory/'gimbal.ready'
     env = dict(os.environ, CAMERA_APP_UART=f'udp://127.0.0.1:{gport}', CAMERA_APP_PORT=str(port()),

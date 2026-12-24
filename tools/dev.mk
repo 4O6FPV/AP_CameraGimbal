@@ -75,7 +75,7 @@ sitl-angle-hold-test: _sitl-mt11 _sitl-a8 _sitl-zr10
 	$(SITL_VIDEO_PYTHON) sitl/test_gimbal_angle_hold.py --backend zr10 --build $(ZR10_SITL_BUILD) --orientation inverted
 
 .PHONY: sitl-misb-telemetry-test
-sitl-misb-telemetry-test: _sitl-c11 _sitl-mt11 _sitl-a8 _sitl-zr10 _sitl-z1mini _sitl-zt30
+sitl-misb-telemetry-test: _sitl-c11 _sitl-mt11 _sitl-a8 _sitl-zr10 _sitl-z1mini _sitl-z2mini _sitl-zt30
 	$(SITL_VIDEO_PYTHON) sitl/test_misb_telemetry.py
 	$(SITL_VIDEO_PYTHON) sitl/test_misb_telemetry.py --codec h265
 
@@ -155,14 +155,53 @@ sitl-clean:
 
 .PHONY: z1mini-test z1mini-test-headers
 z1mini-test-headers:
-	$(MAKE) -C web build/version.h build/icons.h build/webroot.h
+	$(MAKE) -C web build/version.h build/icons.h build/webroot.h build/vpn-runtime.h
 z1mini-test: z1mini-test-headers
 	+python3 tests/test_z1mini.py
 	+python3 web/tests/test_z1mini_upgrade.py
 	python3 tests/test_z1mini_4k.py
 	python3 tests/test_z1mini_4k.py --orientation inverted
+	python3 tests/test_z1mini_restart.py
+	python3 tests/test_z1mini_card.py
 	python3 tests/test_z1mini_service.py
 	python3 tests/test_z1mini_service.py --native
+
+# Z2-Mini thermal core probe: a static ARM executable to run on the camera over
+# SSH (see tools/z2mini_thermal_dump.c), and its host self-test.
+.PHONY: z2mini-thermal-dump z2mini-thermal-dump-test
+z2mini-thermal-dump: build/z2mini/thermal-dump
+build/z2mini/thermal-dump: tools/z2mini_thermal_dump.c
+	@test -n "$(Z1MINI_CROSS_COMPILE)" || { echo 'Set Z1MINI_CROSS_COMPILE (tools/install_build_environment.py --targets z2mini)' >&2; exit 1; }
+	mkdir -p $(dir $@)
+	$(Z1MINI_CROSS_COMPILE)gcc -O2 -Wall -Wextra -Werror -std=c11 -static -o $@ $<
+z2mini-thermal-dump-test:
+	mkdir -p build/tests/z2mini-thermal-dump
+	cc -O2 -Wall -Wextra -Werror -std=c11 -o build/tests/z2mini-thermal-dump/host tools/z2mini_thermal_dump.c
+	build/tests/z2mini-thermal-dump/host --self-test build/tests/z2mini-thermal-dump
+
+# The Z2-Mini builds the Z1-Mini backend: run the same checks with its target,
+# names and packages (the simulator test is make sitl-test CAMERA=z2mini).
+.PHONY: z2mini-test
+z2mini-test: z1mini-test-headers z2mini-thermal-dump-test
+	$(MAKE) -C camera_app z2mini-capture-test Z1MINI_AX_SDK_INCLUDE='$(Z1MINI_AX_SDK_INCLUDE)'
+	$(MAKE) -C camera_app z2mini-uart2-test
+	$(MAKE) -C camera_app z2mini-clock-test
+	+python3 tests/test_z1mini.py --model z2mini
+	+python3 web/tests/test_z1mini_upgrade.py --model z2mini
+	python3 tests/test_z1mini_4k.py --model z2mini
+	python3 tests/test_z1mini_4k.py --model z2mini --orientation inverted
+	python3 tests/test_z1mini_restart.py --model z2mini
+	python3 tests/test_z1mini_card.py
+	python3 tests/test_z2mini_uart2.py
+	python3 tests/test_z2mini_fan.py
+	python3 tests/test_z2mini_photo.py
+	python3 tests/test_z2mini_zoom.py
+	python3 tests/test_z2mini_record.py
+	python3 tests/test_z2mini_mavlink_info.py
+	python3 tests/test_z2mini_time.py
+	python3 tests/test_z2mini_manual.py
+	python3 tests/test_z2mini_recovery.py
+	node web/tests/test_record_button.js web/webroot/record.js
 
 .PHONY: z1mini-overlay-test
 z1mini-overlay-test:

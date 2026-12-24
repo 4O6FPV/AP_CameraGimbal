@@ -140,6 +140,16 @@ class Gimbal:
         self.last_update = time.monotonic()
         self.started = self.last_update
 
+    def pitch_limits(self):
+        """The pitch range on this mounting: a target can mirror it inverted
+        (the Z2-Mini goes 110 degrees down and 100 up upright, 100 down and
+        110 up inverted)."""
+        properties = self.properties
+        if self.mounting_direction == 2:
+            return (properties.get('gimbal_pitch_min_inverted', properties['gimbal_pitch_min']),
+                    properties.get('gimbal_pitch_max_inverted', properties['gimbal_pitch_max']))
+        return properties['gimbal_pitch_min'], properties['gimbal_pitch_max']
+
     def update(self):
         now = time.monotonic()
         elapsed = min(now - self.last_update, 0.25)
@@ -155,7 +165,7 @@ class Gimbal:
             yaw_step = clamp(yaw_error, -maximum_step, maximum_step)
             pitch_step = clamp(pitch_error, -maximum_step, maximum_step)
             self.yaw = self.constrain_yaw(self.yaw + yaw_step)
-            self.pitch = clamp(self.pitch + pitch_step, self.properties["gimbal_pitch_min"], self.properties["gimbal_pitch_max"])
+            self.pitch = clamp(self.pitch + pitch_step, *self.pitch_limits())
             self.yaw_rate = yaw_step / elapsed if elapsed > 0 else 0.0
             self.pitch_rate = pitch_step / elapsed if elapsed > 0 else 0.0
             if abs(yaw_error) < 0.1 and abs(pitch_error) < 0.1:
@@ -176,7 +186,7 @@ class Gimbal:
                     rates.append(demand)
             self.pitch_rate, self.yaw_rate = rates
             self.yaw = self.constrain_yaw(self.yaw + steps[1])
-            self.pitch = clamp(self.pitch + steps[0], self.properties["gimbal_pitch_min"], self.properties["gimbal_pitch_max"])
+            self.pitch = clamp(self.pitch + steps[0], *self.pitch_limits())
 
     def vendor_rate_response(self, axis, command):
         """Map a quantised SDK command to physical motion, not desired rate.
@@ -261,9 +271,9 @@ class Gimbal:
             if payload[0] == 1:
                 self.target = (0.0, 0.0)
             elif payload[0] == 2:
-                self.target = (self.yaw, self.properties["gimbal_pitch_min"])
+                self.target = (self.yaw, self.pitch_limits()[0])
             elif payload[0] == 3:
-                self.target = (self.yaw, self.properties["gimbal_pitch_max"])
+                self.target = (self.yaw, self.pitch_limits()[1])
             reply = b"\x01"
         elif opcode == 0x0C and len(payload) == 1 and 3 <= payload[0] <= 5:
             self.mode = payload[0] - 3
@@ -277,7 +287,7 @@ class Gimbal:
             _, pitch, yaw = transform(self.properties, "angle_command",
                                        self.mounting_direction == 2, (0, pitch / 10, yaw / 10), inverse=True)
             self.target = (clamp(yaw, self.properties["gimbal_yaw_min"], self.properties["gimbal_yaw_max"]),
-                           clamp(pitch, self.properties["gimbal_pitch_min"], self.properties["gimbal_pitch_max"]))
+                           clamp(pitch, *self.pitch_limits()))
             reply = self.attitude()[:6]
         elif opcode == 0x15 and not payload:
             if self.laser is False:
@@ -307,8 +317,7 @@ class Gimbal:
         yaw = self.yaw if preset == 4 else 0.0
         pitch = self.pitch if preset == 3 else (
             -90.0 if preset in (2, 4) else 0.0)
-        self.target = (yaw, clamp(pitch, self.properties['gimbal_pitch_min'],
-                                  self.properties['gimbal_pitch_max']))
+        self.target = (yaw, clamp(pitch, *self.pitch_limits()))
         self.commanded_rates = (0.0, 0.0)
 
     def handle_private(self, data):
