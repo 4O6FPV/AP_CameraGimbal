@@ -116,9 +116,14 @@ with tempfile.TemporaryDirectory(prefix='z1mini-upgrade-test-') as directory:
                  RUNTIME_DIR=run, CAMERA_READY_PATH=run / 'ready', REPLACEMENT_CAMERA_PATH=gcu / 'ap/camera-app',
                  SOC_TEMPERATURE_PATH=run / 'soc_temp')
     exchange_failure = root / 'disable-atomic-exchange'
+    # The extraction limit: every package below fits it but one, whose two
+    # entries declare 100 bytes and hold 1200 each. Each web asset adds a
+    # checksum line, so the limit follows the asset list.
+    oversized = package(AP | {'camera-app': b'a' * 1200, 'z1mini-web': b'b' * 1200}, IPC)
+    extract_limit = sum(entry.file_size for entry in zipfile.ZipFile(io.BytesIO(oversized)).infolist()) - 1200
     subprocess.run(['c++', '-std=gnu++17', '-Wno-missing-field-initializers', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                     '-Wno-address-of-packed-member', '-DAPCAM_TARGET=APCAM_TARGET_Z1_MINI',
-                    '-DGCU_PACKAGE_MAX_EXTRACTED=4096',
+                    f'-DGCU_PACKAGE_MAX_EXTRACTED={extract_limit}',
                     '-DMT11_WEB_TEST', '-DMT11_WEB_SITL', f'-I{MAVLINK}',
                     *[f'-D{name}="{path}"' for name, path in paths.items()],
                     str(WEB / 'mt11-web.cpp'), '-o', str(binary), '-lm'], check=True)
@@ -233,8 +238,7 @@ with tempfile.TemporaryDirectory(prefix='z1mini-upgrade-test-') as directory:
             'hidden web asset': package(AP | {'webroot/.config': b'payload'}, IPC),
             'dot path': raw_zip({'gcu/ap/..': b'x'}),
             'underdeclared extracted size exceeds remaining budget': lie_about_uncompressed_size(
-                package(AP | {'camera-app': b'a' * 1200, 'z1mini-web': b'b' * 1200}, IPC),
-                ('gcu/ap/camera-app', 'gcu/ap/z1mini-web'), 100),
+                oversized, ('gcu/ap/camera-app', 'gcu/ap/z1mini-web'), 100),
         }
         manifests = {
             'compact retained ISP': '{"target": "xfrobot-z1mini", "vendor_isp_required":true}',
