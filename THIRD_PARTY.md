@@ -59,10 +59,10 @@ checksum-pinned by `tools/bootstrap_zr10_toolchain.sh`; its toolchain binaries
 are build inputs and are not shipped in the camera package.
 
 `tools/install_build_environment.py` additionally installs the Bootlin ARMv7
-hard-float glibc 2020.02-2 toolchain for A8 and Arm GNU 10.2-2020.11 for Z1-Mini,
+hard-float glibc 2020.02-2 toolchain for A8 and Arm GNU 10.2-2020.11 for Z1-Mini and Z2-Mini,
 using fixed SHA-256 checksums. It fetches AX620A headers from
 [`sipeed/axpi_bsp_sdk`](https://github.com/sipeed/axpi_bsp_sdk/tree/d61e665f44ee145e5bb7cda67d64ac6be0b9097e)
-at revision `d61e665f44ee145e5bb7cda67d64ac6be0b9097e` for native Z1-Mini capture.
+at revision `d61e665f44ee145e5bb7cda67d64ac6be0b9097e` for native Z1-Mini and Z2-Mini capture.
 These remain build dependencies, outside the installed camera payload.
 
 The A8 and ZR10 flash builders use the small checked-in platform sets under

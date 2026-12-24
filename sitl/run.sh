@@ -79,6 +79,21 @@ case "$backend" in
         video2="$build/sub.h264"
         build_hint="make sitl CAMERA=z1mini"
         ;;
+    z2mini)
+        build=${CAMERA_GIMBAL_SITL_BUILD:-$repo/build/z2mini-sitl}
+        web_binary=z2mini-web
+        label=Z2MINI
+        camera_backend_args="--backend z2mini"
+        config_template="$repo/packaging/z2mini/camera.ini"
+        gimbal_port=${Z2MINI_SITL_GIMBAL_PORT:-0}
+        camera_port=${Z2MINI_SITL_CAMERA_PORT:-2337}
+        rtsp_port=${Z2MINI_SITL_RTSP_PORT:-8554}
+        web_port=${Z2MINI_SITL_WEB_PORT:-8081}
+        orientation=${Z2MINI_SITL_ORIENTATION:-upright}
+        video1="$build/main.h264"
+        video2="$build/sub.h264"
+        build_hint="make sitl CAMERA=z2mini"
+        ;;
     c11)
         build=${CAMERA_GIMBAL_SITL_BUILD:-$repo/build/c11-sitl}
         web_binary=c11-web

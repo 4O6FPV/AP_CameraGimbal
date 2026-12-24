@@ -16,6 +16,8 @@
 #include "target_zr10.h"
 #elif APCAM_TARGET == APCAM_TARGET_Z1_MINI
 #include "target_z1mini.h"
+#elif APCAM_TARGET == APCAM_TARGET_Z2_MINI
+#include "target_z2mini.h"
 #elif APCAM_TARGET == APCAM_TARGET_RPI_LIBCAM_CADDX
 #include "target_rpi_libcam_caddx.h"
 #elif APCAM_TARGET == APCAM_TARGET_C11

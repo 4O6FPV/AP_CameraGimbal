@@ -211,6 +211,19 @@ selected flight controller and uses it to correct any camera date earlier than
 ignored, allowing it to acquire valid GPS time after startup. A camera clock
 already at or after that date is left unchanged.
 
+The Z2-Mini (`APCAM_HAVE_CLOCK_SOURCES`), whose clock chip has no battery,
+also takes `SYSTEM_TIME` from a ground station whose heartbeat it heard in
+the last 5 seconds, relayed by the flight controller or connected directly
+(QGroundControl sends it on connecting, Mission Planner on its
+`System_Time` action), unless the flight controller's time set the clock;
+and the flight controller's time replaces a valid clock more than 2 s away.
+The local command `APCAM_GET_CLOCK_STATUS` reports what set the clock for the
+web Status page. Host and SITL builds set no clock unless
+`CAMERA_APP_SET_CLOCK=1`. With `APCAM_HAVE_DATED_FILES`, recordings are named
+by local date and time like photos, and the photos and recordings of this
+power-on saved while the clock was unset are re-dated once it is set, while
+camera-app keeps running: the list of them is kept only in memory.
+
 MT11, A8 and ZR10 also request time from a connected UniGCS client using
 private command `0x91` once per second while the camera clock is invalid.
 UniGCS sends local calendar time, so the camera's configured timezone must
@@ -240,13 +253,22 @@ timer covers automatic and web-triggered recording as well as MAVLink commands.
 Stream and recording resolutions are target-specific: MT11 and A8 offer
 `1280x720`, `1920x1080` and `3840x2160`; ZR10 offers `1280x720`, `1920x1080`
 and `2560x1440`; Z1-Mini streams at `1920x1080` and records at `1920x1080` or
-`3840x2160`. Each RTSP codec accepts `h264` or `h265`. Recording uses separate
-encoders. On MT11 the main stream and recordings default to H.265, and the
+`3840x2160` (the Z2-Mini records `3840x2160` at 15 fps, to run cooler, and
+takes photos: a JPEG of a 4K frame and one of the thermal picture).
+On the SIYI cameras (A8, MT11, ZR10 and ZT30) each RTSP codec accepts `h264` or
+`h265`, and recording uses separate encoders, except a ZT30 thermal recording
+with `OSD_RECORD` on, which writes the live H.264 thermal frames that carry the
+overlays. The Z1-Mini, Z2-Mini and RPi/CADDX accept only `h264` and record the
+live stream's own frames, so a Z2-Mini recording at 1080p is zoomed as the live
+picture is; only a Z1-Mini or Z2-Mini recording at 4K has an encoder of its
+own, and keeps the whole picture. A Z2-Mini thermal recording writes the frames
+of `/video2`. On MT11 the main stream and recordings default to H.265, and the
 secondary stream defaults to H.264. Select the recording codec independently
 using `REC_CODEC`. Fresh installations and SITL use the vendor recording
 resolution defaults: MT11 and A8 use `3840x2160`, ZR10 uses `2560x1440`, and
-Z1-Mini uses `1920x1080`. Existing saved settings are preserved on upgrade. The
-recording bitrate target still depends on the resolution.
+Z1-Mini uses `1920x1080`, the Z2-Mini's default too. Existing saved settings
+are preserved on upgrade. The recording bitrate target still depends on the
+resolution.
 These resolution settings apply to RGB imagery. The MT11 module's 640x512
 thermal image has a proven one-stage VPSS ceiling of 1280x720, so thermal RTSP
 and thermal MP4 output remain 1280x720 whichever stream slot thermal occupies.
@@ -436,6 +458,15 @@ path has host coverage only. ZR10 uses the A8 arrangement by
 assumption. `make mcu-uart-test` exercises all three backends with fragmented
 MAVLink, FTP reply splitting, SIYI coexistence and independent network routes.
 
+The Z2-Mini's UART2 connector also belongs to its gimbal controller, which
+relays the bytes to Linux on `/dev/ttyS4` (921600 baud) in frames of its own;
+see `camera_app/src/backends/z1mini/z2_uart2.h`. The Z1-Mini backend turns
+them into a plain byte stream for the MAVLink server's UART route, so on the
+Z2-Mini UART2 is an ordinary MAVLink 2 UART at 115200 8N1, with camera and
+gimbal components, whatever `uart.protocol` says.
+`make -C camera_app z2mini-uart2-test` checks the framing and
+`tests/test_z2mini_uart2.py` the route.
+
 When the ArduPilot camera app is running, the web Parameters and Raw config tabs edit
 `/app/camera.ini`; when the vendor is running they continue to edit
 `/app/config.ini`. `make install` installs the repository default only when
@@ -552,7 +583,8 @@ FOV follows the selected visible lens and its current zoom, using a pinhole
 model: `2 * atan(tan(native_hfov / 2) / magnification)`. The nominal wide FOV
 is 88 degrees. MT11 tele magnification includes the 3.44x lens crossover,
 the motor's quantized optical zoom and the selected lens's digital crop.
-A8 uses its digital zoom. The MT11 thermal FOV remains 24.2 degrees when
+A8 uses its digital zoom, as does the Z2-Mini's live RGB stream; its 4K and
+thermal streams keep their whole FOV. The MT11 thermal FOV remains 24.2 degrees when
 the visible camera zooms. These are nominal lens estimates, not a measured
 calibration for distortion or stabilization. MAVLink stream information and
 status report the same effective FOV, rounded to whole degrees.
@@ -587,9 +619,11 @@ plays after that scan.
 The Files endpoint snapshots the file length between fragment writes and
 downloads that immutable prefix while recording continues.
 
-All four hardware backends (MT11, A8, ZR10 and Z1-Mini) share filesystem-aware
-recording rollover. FAT/vfat files roll at the next video random-access frame after **4 GiB minus
-64 MiB**. The spare space accommodates the next GOP; a hard limit of **4 GiB
+Every hardware backend (MT11, A8, ZR10, ZT30, C11, C13, RPi/CADDX and Z1-Mini,
+which the Z2-Mini also builds) records through the same writer,
+`src/recording/mp4_minimp4.cpp`, and so shares its filesystem-aware recording
+rollover. FAT/vfat files roll at the next video random-access frame after
+**4 GiB minus 64 MiB**. The spare space accommodates the next GOP; a hard limit of **4 GiB
 minus one byte** prevents overflow if an encoder stops delivering IDRs.
 exFAT and other filesystems use 64-bit file offsets without size-based rollover.
 On every filesystem, an MP4 parameter-set change starts a new part at the next
@@ -752,7 +786,7 @@ through the web UI/INI. The additional proxy parameters are listed in
 | `TRACK_METHOD` | `mavlink.tracking_method` | 0 angle, 1 rate (default), 2 private_rate (SIYI) |
 | `LOG_DISARMED` | `logging.disarmed` | 0 log while armed, 1 also log while disarmed |
 | `LIDAR_ENABLE` | `lidar.enable` | MT11 laser rangefinder: 0 disabled, 1 enabled, 2 when armed (default). The laser is commanded at startup and when the setting or the wanted state changes. A later laser command from a SIYI client cancels any remaining retries. When Armed uses the same arming state as recording while armed. The camera must share the vehicle's system ID and receive heartbeats from component 1. The laser starts off and turns off again after five seconds without a matching heartbeat, so a system that gives the camera no MAVLink arming state needs 1. |
-| `CAM_PHOTOSCOPE` | `capture.photo_scope` | 0 thermal, 1 all lenses |
+| `CAM_PHOTOSCOPE` | `capture.photo_scope` | 0 thermal, 1 all lenses, 2 RGB only (Z2-Mini) |
 | `CAM_PHOTOSIZE` | `capture.resolution` | RPi/CADDX: 0 video resolution (default), 1 2028x1520, 2 4056x3040; larger sizes briefly pause video |
 | `MOUNT_ORIENT` | `mount.orientation` | 0 auto, 1 upright, 2 inverted |
 | `UART_PROTOCOL` | `uart.protocol` | 0 none, 1 SIYI, 2 MAVLink |
@@ -760,6 +794,7 @@ through the web UI/INI. The additional proxy parameters are listed in
 | `THERMAL_GAIN` | `thermal.gain` | 0 low gain (hotter scenes, less sensitive), 1 high gain (default); MT11 |
 | `REC_AUTOSTART` | `recording.autorecord` | 0 disabled, 1 enabled at startup, 2 while armed |
 | `REC_RESOLUTION` | `recording.resolution` | 0 720p, 1 1080p, 2 2160p, 3 1440p; target availability below |
+| `REC_CAMERA` | `recording.camera` | Z2-Mini: 0 the RGB camera (default), 1 the thermal camera (640x480), 2 both, in two files (the thermal one ends `_I`); applies from the next recording |
 | `VIDEO_MAIN_RES` | `stream.main.resolution` | 0 720p, 1 1080p, 2 2160p, 3 1440p; target availability below |
 | `REC_CODEC` | `recording.codec` | MT11 visible and thermal-preview recordings, 0 H.264, 1 H.265 (default) |
 | `VIDEO_MAIN_CODEC` | `stream.main.codec` | 0 H.264, 1 H.265 |
@@ -778,7 +813,8 @@ through the web UI/INI. The additional proxy parameters are listed in
 | `CAL_x_FOCAL` | `calibration.<lens>_focal` | 9000…11000, default 10000 (unit focal scale) |
 | `CAL_x_ID` | `calibration.<lens>_id` | 0…2147483647, default 0 (none or hand edited); MAVLink changes to trim or focal clear the ID, including parameter-file restores. The web form clears it with JavaScript. Submitting without JavaScript preserves the submitted ID |
 
-MT11 and ZT30 have W (wide), Z (zoom) and T (thermal). A8, Z1-Mini and RPi/CADDX have W.
+MT11 and ZT30 have W (wide), Z (zoom) and T (thermal). A8, Z1-Mini, Z2-Mini and RPi/CADDX have W;
+the Z2-Mini's thermal camera has no calibration settings.
 ZR10 has Z. The Calibration tab loads settings per physical lens and saves through the ordinary
 parameter form. Camera exports identify the quantized settings. The estimation report carries
 the original fit evidence. RPi/CADDX uses commanded angles, so its trim describes mounting alignment.
@@ -800,8 +836,10 @@ Detection (cameras with raw thermal only; all apply immediately). See
 | `DET_LOG` | `detect.log` | 0 disabled (default), 1 log every scan score to the BIN log |
 
 For the resolution parameters, MT11 and A8 support values 0, 1 and 2;
-ZR10 supports 0, 1 and 3. Z1-Mini supports only 1 for streaming and 1 or 2
-for recording. MT11 thermal output remains 720p regardless of these RGB settings.
+ZR10 supports 0, 1 and 3. Z1-Mini and Z2-Mini support only 1 for streaming
+and 1 or 2 for recording; the Z2-Mini has no `VIDEO_SUB_RES`, as its `/video2`
+is the 640x480 thermal camera. MT11 thermal output remains 720p regardless of
+these RGB settings.
 
 Writes validate ranges and enum choices and persist atomically to the same INI
 file as the web UI. Camera-definition settings described below also apply
@@ -1232,7 +1270,7 @@ handling is tested in an isolated Linux network namespace; see the
 
 ## Network packet capture
 
-All camera targets (SIYI A8, MT11, ZR10 and XFRobot Z1-Mini) support
+All camera targets (SIYI A8, MT11 and ZR10, XFRobot Z1-Mini and Z2-Mini) support
 **Parameters → Network → Network capture**, disabled by default. Select Enabled
 and **Save parameters** to begin, reproduce the protocol issue, then select
 Disabled and save to finish. Capture starts and stops live without restarting
@@ -1399,8 +1437,9 @@ the exported files; `camera select` alone does not change the FTP module's targe
 When connecting through an autopilot, forwarding must be enabled on its camera
 link (`MAVn_OPTIONS` must not have the `NO_FORWARD` bit set).
 
-`make -f tools/dev.mk camera-definitions` generates `build/camera-definitions/{mt11,a8,zr10,z1mini}.xml`
-for inspection or loading into a GCS. `make release` also generates these files.
+`make -f tools/dev.mk camera-definitions` generates `build/camera-definitions/<camera>.xml`,
+one for each camera (`mt11.xml`, `z2mini.xml` and so on), for inspection or
+loading into a GCS. `make release` also generates these files.
 The exporter and firmware use the same C metadata in
 `src/protocol/camera_definition.cpp`, with resolution/codec options from the
 configuration validator and capability flags from `include/apcam/target_*.h`.
@@ -1419,19 +1458,21 @@ Names, types and permitted values match the XML. Lists are paced, reads accept
 names or indices, and writes reject unsupported types, out-of-range values and
 non-finite floats. The original `PARAM_*` service remains available separately.
 
-Live controls include zoom multipliers on MT11/A8, MT11 RGB lens and
+Live controls include zoom multipliers on MT11/A8/Z2-Mini, MT11 RGB lens and
 video-source selection, thermal palette/gain and autofocus. Live controls report
 running state and are not persisted. Autofocus is an action that returns to Idle
 when read. ZR10 has native rate zoom without reliable absolute readback, so its
 XML does not advertise absolute zoom. A8 has a fixed-focus lens; focus commands
 are compatibility no-ops and are not advertised. Z1-Mini advertises its
 available recording/stream profiles and automatic recording. Camera mode is
-omitted from the XML because selecting Photo or Video does not change capture
-behaviour.
+omitted from its XML because selecting Photo or Video does not change its capture
+behaviour. The Z2-Mini, which takes photos, advertises camera mode as well, with
+`CAM_PHOTOSCOPE` and `REC_CAMERA`, but no sub-stream resolution.
 
 XML zoom controls use lens-relative multipliers in 0.1x steps. A8 exposes
-1–6x digital zoom. MT11 exposes `CAM_ZOOM` (wide digital, 1–10x) and
-`CAM_OPT_ZOOM` (optical, 1–3.2x); the lens selector shows the applicable slider.
+1–6x digital zoom, and the Z2-Mini 1–8x on its live stream. MT11 exposes
+`CAM_ZOOM` (wide digital, 1–10x) and `CAM_OPT_ZOOM` (optical, 1–3.2x); the lens
+selector shows the applicable slider.
 Each lens retains its zoom, including across pipeline reconfiguration. Here 1x
 means that lens at its widest setting, not the wide camera's FOV. The zoom
 lens's nominal baseline FOV remains an estimate pending optical calibration.
@@ -1459,7 +1500,8 @@ stops, as with web UI saves. Parameter reads report the saved format selection;
 a status message explains when application is deferred. Failed immediate
 application or persistence returns a failed ACK and attempts to restore the
 previous configuration. Image controls are available
-on MT11/A8; thermal controls and photo scope are available only on MT11. SITL
+on MT11, A8, ZT30 and RPi/CADDX, thermal controls on MT11 and ZT30, and photo
+scope on MT11, ZT30 and Z2-Mini. SITL
 simple streams support codec changes; the 3D terrain renderer supports H.264
 only and rejects H.265 rather than reporting an unapplied setting.
 
@@ -1502,11 +1544,12 @@ camera.xml extended parameters, or INI reload, including during recording.
 They appear in live streams. On MT11, A8 and ZR10, `[overlay] recording`
 (`OSD_RECORD`, "Overlays in recordings") independently enables burning them
 into SD recordings. It defaults to false, keeping recordings clean; changes
-apply even during recording. The cross also appears on thermal video; the
-FOV box appears only on RGB. Z1-Mini currently shares its 1080p live encoder
-with recording and does not expose this toggle. The optional native helper
-supports a cross in both live video and recordings; the retained vendor-ISP
-pipeline cannot draw overlays and logs when `OSD_CROSS` is enabled.
+apply even during recording. The cross also appears on thermal video, except
+the Z2-Mini's; the FOV box appears only on RGB. Z1-Mini and Z2-Mini currently
+share their 1080p live encoder with recording and do not expose this toggle.
+Their native helper, optional on the Z1-Mini, supports a cross in both live
+video and recordings; the Z1-Mini's retained vendor-ISP pipeline cannot draw
+overlays and logs when `OSD_CROSS` is enabled.
 
 The box uses tangent-space lens projection, current RGB lens/zoom, and the
 thermal sensor's native aspect ratio. A stretched thermal stream does not
@@ -1518,7 +1561,7 @@ MT11 uses encoder regions (one small cross bitmap and up to four narrow box
 strips); A8 uses scaler output port regions, as the vendor application does,
 and ZR10 uses VPE output regions. No video is decoded or re-encoded for
 overlays. ZR10 photos using a shared VPE output, and A8 photos taken from the
-main stream's scaler port, can also include the cross. The Z1-Mini native helper patches only the cross's
+main stream's scaler port, can also include the cross. The Z1-Mini's and Z2-Mini's native helper patches only the cross's
 small NV12 region before encoding, using uncached mappings, without copying
 whole frames or inserting a processing queue. These hardware integrations
 need camera testing; SITL pixel, parameter and recording regressions run in CI.
@@ -1588,7 +1631,8 @@ accepted/rejected/ignored controls, recording and vehicle telemetry.
 While BIN logging is active, `SIIN`/`SIOU` record incoming/outgoing SIYI packets
 and `XFIN`/`XFOU` record incoming/outgoing XFRobot packets, relative to the
 camera. This covers the public SDK service and the private camera-to-gimbal
-link on MT11, A8, ZR10, ZT30 and Z1Mini. With `LOG_DISARMED=1`, logging starts
+link on MT11, A8, ZR10, ZT30, Z1-Mini and Z2-Mini, and the RPi/CADDX's gimbal link,
+which `XFIN`/`XFOU` record with `Proto` 7. With `LOG_DISARMED=1`, logging starts
 before the backend opens so its startup commands are included. SIYI cameras
 log the app's vehicle state about once per second (`0x22` and, when available,
 `0x3E`), plus every failed send. They also log at most one ACK per second
@@ -1606,8 +1650,8 @@ incomplete input is not included; use network capture for those wire bytes.
 | Field | Meaning |
 | --- | --- |
 | `TimeUS`, `Id` | Local monotonic time in microseconds and packet ID shared by all chunks of one packet. |
-| `Lnk` | 1 public UDP, 2 public TCP, 3 public UART, 4 private MCU UART, 5 private MCU UDP (SITL). |
-| `Proto` | 1 public SIYI, 2 MT11 private, 3 A8/ZR10/ZT30 private SIYI, 4 public XFRobot, 5 Z1Mini private XFRobot, 6 legacy SIYI network (CRC32). |
+| `Lnk` | 1 public UDP, 2 public TCP, 3 public UART, 4 private MCU UART, 5 private MCU UDP (SITL, and a CADDX gimbal through a flight controller's serial passthrough), 6 private MCU TCP (CADDX). |
+| `Proto` | 1 public SIYI, 2 MT11 private, 3 A8/ZR10/ZT30 private SIYI, 4 public XFRobot, 5 Z1-Mini and Z2-Mini private XFRobot, 6 legacy SIYI network (CRC32), 7 RPi/CADDX private CADDX. |
 | `IP`, `Port` | Public network peer, in host byte order (`127.0.0.1` is `0x7f000001`); zero for UART and private links. |
 | `Src`, `Dst` | Private SIYI source/destination IDs; zero where the protocol has no such fields. These are not MAVLink system IDs. |
 | `Cmd`, `Seq` | Wire command and sequence, or 65535 when absent. |
@@ -1643,7 +1687,7 @@ holding the log (microSD on hardware, the runtime filesystem in SITL).
 `Valid` bits 0–4 mark temperature, CPU load, free RAM, available RAM and storage
 space respectively. Unavailable temperature/load values are NaN; unavailable
 memory/storage values are zero with their validity bit clear. MT11 uses its
-three on-die sensors and Z1-Mini uses its kernel thermal sensor. A8, ZR10 and
+three on-die sensors, and Z1-Mini and Z2-Mini use their kernel thermal sensor. A8, ZR10 and
 SITL currently report temperature unavailable. Older kernels without
 `MemAvailable` still report `MemFree`. No sensor or filesystem polling runs on
 the gimbal control thread.

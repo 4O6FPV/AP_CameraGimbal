@@ -43,11 +43,13 @@ are NaN. A failed read never reuses old values as a fresh successful sample.
   brightness, histogram error and maximum-exposure status. This SDK does not
   provide a current target or convergence flag. Its boundary flag identifies
   maximum exposure only. Thermal AGC is not RGB AE and is marked unsupported.
-- **Z1-Mini:** the native AX capture helper reads `AX_ISP_IQ_GetAeStatus` and
+- **Z1-Mini and Z2-Mini:** the native AX capture helper reads `AX_ISP_IQ_GetAeStatus` and
   `AX_ISP_IQ_GetAeParam`. Samples travel over the existing private socket and
   are cached by the camera app. The helper polls continuously at 5 Hz; BIN
   writes still follow the logging policy. Includes shutter, separate gains, weighted
-  brightness and target. Convergence/boundary flags are unavailable. Legacy
+  brightness and target; the Z2-Mini's ISP library has the fields from the
+  shutter on 4 bytes later than the SDK headers say, and the helper reads them
+  there. Convergence/boundary flags are unavailable. Legacy
   vendor RTSP-only capture has no exposure feedback and reports unavailable.
 
 Diagnostics are optional: a missing query symbol must not stop video. SDK errors

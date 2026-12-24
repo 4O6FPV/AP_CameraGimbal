@@ -20,7 +20,7 @@ WEBROOT_FILES := $(wildcard webroot/*)
 CFLAGS ?= -O2 -pipe
 # Required warnings and C++ runtime policy cannot disappear with user overrides.
 override WEB_CXXFLAGS = $(filter-out -std=%,$(CFLAGS)) $(CXXFLAGS) -Wall -Wextra -Wformat-security -Werror -std=gnu++17 -fno-exceptions -fno-rtti -Wno-missing-field-initializers
-ifneq ($(filter c11 z1mini,$(CAMERA_BACKEND)),)
+ifneq ($(filter c11 z1mini z2mini,$(CAMERA_BACKEND)),)
 override WEB_CXXFLAGS += -isystem ../camera_app/build/mavlink/all/include -Wno-address-of-packed-member
 endif
 ifeq ($(shell uname -s),Darwin)
@@ -80,7 +80,7 @@ WEB_TLS_DEPS := $(WEB_TLS_SOURCES) ../camera_app/include/camera_app/https.h ../c
 web_tls_flags = -D_FILE_OFFSET_BITS=64 -I../camera_app/include -isystem $(1)/include
 web_tls_libs = $(1)/lib/libmbedtls.a $(1)/lib/libmbedx509.a $(1)/lib/libtfpsacrypto.a
 HOST_MBEDTLS := ../camera_app/build/host/mbedtls
-UPLOAD_WEB_BACKENDS := a8 z1mini zr10 mt11 zt30 rpi_libcam_caddx
+UPLOAD_WEB_BACKENDS := a8 z1mini z2mini zr10 mt11 zt30 rpi_libcam_caddx
 ifneq ($(GOOGLE_CLIENT_ID),)
 override WEB_CXXFLAGS += -DAPCAM_GOOGLE_CLIENT_ID='"$(GOOGLE_CLIENT_ID)"' -DAPCAM_GOOGLE_CLIENT_SECRET='"$(GOOGLE_CLIENT_SECRET)"'
 endif
@@ -110,6 +110,8 @@ build/zr10/mbedtls/stamp: FORCE
 	../tools/build_mbedtls.sh build/zr10/mbedtls '$(ZR10_CROSS_COMPILE)'
 build/z1mini/mbedtls/stamp: FORCE
 	../tools/build_mbedtls.sh build/z1mini/mbedtls '$(Z1MINI_CROSS_COMPILE)'
+build/z2mini/mbedtls/stamp: FORCE
+	../tools/build_mbedtls.sh build/z2mini/mbedtls '$(Z1MINI_CROSS_COMPILE)'
 build/zt30/mbedtls/stamp: FORCE
 	../tools/build_mbedtls.sh build/zt30/mbedtls '$(ZT30_CROSS_COMPILE)'
 build/rpi_libcam_caddx/mbedtls/stamp: FORCE
@@ -223,7 +225,7 @@ test: zt30-parameters-test tests/test_zt30_process $(HOST_TEST) $(A8_HOST_CHECK)
 	node tests/test_recording.js webroot/recording.js
 
 clean:
-	rm -f tests/test_zt30_process tests/test_string_buffer tests/test_webroot mt11-web a8-web zr10-web z1mini-web c11-web c13-web rpi_libcam_caddx-web zt30-web zt30-dev-web $(HOST_TEST) $(A8_HOST_CHECK) $(RPI_HOST_CHECK)
+	rm -f tests/test_zt30_process tests/test_string_buffer tests/test_webroot mt11-web a8-web zr10-web z1mini-web z2mini-web c11-web c13-web rpi_libcam_caddx-web zt30-web zt30-dev-web $(HOST_TEST) $(A8_HOST_CHECK) $(RPI_HOST_CHECK)
 	rm -rf tests/runtime tests/rpi-runtime build
 
 ZR10_CROSS_COMPILE ?= $(abspath ../build/zr10-deps/armv7-eabihf--uclibc--stable-2018.11-1/bin/arm-linux-)
@@ -280,6 +282,12 @@ z1mini-web: mt11-web.cpp gcu_manifest.h z1mini_mavlink.h $(VERSION_HEADER) $(ICO
 	$(Z1MINI_CROSS_COMPILE)g++ $(CXX_RUNTIME_FLAGS) $(WEB_CXXFLAGS) -Wno-unused-function -Wno-address-of-packed-member -DAPCAM_TARGET=APCAM_TARGET_Z1_MINI -DAPCAM_ENABLE_UPLOAD -D_FILE_OFFSET_BITS=64 -I$(Z1MINI_MAVLINK) \
 		$(call web_tls_flags,build/z1mini/mbedtls) -o $@ $< $(WEB_TLS_SOURCES) $(call web_tls_libs,build/z1mini/mbedtls) -lm
 
+# The Z2-Mini uses the same AX620A toolchain (Z1MINI_CROSS_COMPILE).
+z2mini-web: mt11-web.cpp gcu_manifest.h z1mini_mavlink.h $(VERSION_HEADER) $(ICON_HEADER) $(WEBROOT_HEADER) $(VPN_HEADER) $(APCAM_HEADERS) $(wildcard APC_*.h) $(Z1MINI_MAVLINK)/all/mavlink.h $(WEB_TLS_DEPS) build/z2mini/mbedtls/stamp Makefile
+	$(call progress,Linking $@)
+	$(Z1MINI_CROSS_COMPILE)g++ $(CXX_RUNTIME_FLAGS) $(WEB_CXXFLAGS) -Wno-unused-function -Wno-address-of-packed-member -DAPCAM_TARGET=APCAM_TARGET_Z2_MINI -DAPCAM_ENABLE_UPLOAD -D_FILE_OFFSET_BITS=64 -I$(Z1MINI_MAVLINK) \
+		$(call web_tls_flags,build/z2mini/mbedtls) -o $@ $< $(WEB_TLS_SOURCES) $(call web_tls_libs,build/z2mini/mbedtls) -lm
+
 ifeq ($(CAMERA_BACKEND),c11)
 override WEB_CXXFLAGS += -Wno-unused-function
 endif
@@ -310,7 +318,7 @@ build/c11-web-host: mt11-web.cpp ../include/apcam/c11_bundle.h $(C11_MAVLINK)/al
 ifeq ($(CAMERA_BACKEND),zr10)
 $(SITL_TARGET) $(SITL_BIN_ROOT)/mt11-web-portable $(HOST_TEST): build/zr10_upgrade.h zr10_firmware.h
 endif
-ifeq ($(CAMERA_BACKEND),z1mini)
+ifneq ($(filter z1mini z2mini,$(CAMERA_BACKEND)),)
 $(SITL_TARGET) $(SITL_BIN_ROOT)/mt11-web-portable $(HOST_TEST): $(Z1MINI_MAVLINK)/all/mavlink.h z1mini_mavlink.h
 endif
 

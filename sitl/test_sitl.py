@@ -157,14 +157,16 @@ def verify_rtsp_sdp(port, path, codec='h264', host='127.0.0.1'):
     return sdp
 
 
-def verify_rtsp_video(port, path, expected_size, codec='h264'):
+def verify_rtsp_video(port, path, expected_size, codec='h264', timeout=10):
+    """timeout: the seconds ffprobe may take; it reads about 5 s of the
+    stream, longer on a busy machine."""
     verify_rtsp_sdp(port, path, codec)
     uri = f"rtsp://127.0.0.1:{port}/{path}"
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-rtsp_transport", "tcp",
          "-select_streams", "v:0", "-show_entries", "stream=width,height",
          "-of", "json", uri],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
         check=False, text=True)
     assert result.returncode == 0, f"{uri}: {result.stderr.strip()}"
     streams = json.loads(result.stdout).get("streams", [])

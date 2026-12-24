@@ -18,13 +18,14 @@ Then finish with [Set it up on the camera](#set-it-up-on-the-camera).
 ## Which cameras
 
 Cloud upload is built into the Raspberry Pi, SIYI A8 mini, SIYI ZR10, SIYI ZT30, SIYI MT11
-and XFRobot Z1-Mini firmware. The set-up below is the same on all of them.
+and XFRobot Z1-Mini and Z2-Mini firmware. The set-up below is the same on all of them.
 
 | Camera | Tested on the camera | Credentials and remembered files | CA certificates |
 |---|---|---|---|
 | Raspberry Pi | yes | `/etc/ap_cameragimbal` | `/usr/local/share/ap_cameragimbal/ca-certificates.pem` |
 | A8 mini | not yet | `/config/camera-app` | in the package (`/customer/camera-app`) |
 | Z1-Mini | not yet | `/opt/ap_cameragimbal` | built into the program |
+| Z2-Mini | not yet | `/opt/ap_cameragimbal` | built into the program |
 | ZR10 | not yet | the settings folder on the SD card | in the package (on the SD card) |
 | MT11 | not yet | `/app` | in the package (`/app`) |
 | ZT30 | not yet | `/customer/camera-app` | built into the program |

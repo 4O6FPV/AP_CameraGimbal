@@ -102,7 +102,7 @@ for the MT11's isolated management network.
 
 The ArduPilot camera app feeds its existing encoded H.264 or H.265 access
 units to a small in-process fragmented-MP4 writer. Its private TCP service is
-bound only to `127.0.0.1:8555` by default. For Z1-Mini, setting
+bound only to `127.0.0.1:8555` by default. For Z1-Mini and Z2-Mini, setting
 `CAMERA_APP_RTSP_PORT` in both the camera app and web server environments moves
 the private service to that port plus one. It is neither an additional public camera port
 nor an RTSP proxy. `mt11-web` authenticates `/live/video1.mp4` and
@@ -140,7 +140,9 @@ Manual pan/tilt is disabled until explicitly enabled on the page. Each held
 direction request uses the selected 5--60 degrees/second command rate (30 by
 default) for 180 ms and the HTTP worker then sends three stop packets. This
 bounds motion even if the browser disconnects. Centre and 1.0x--10.0x zoom are
-one-shot operations. Optical moves may take several seconds; the control API
+one-shot operations. On the XFRobot Z2-Mini, whose zoom is digital, zoom needs
+no lease and its slider stays enabled with manual control off. Optical moves may
+take several seconds; the control API
 allows five seconds for their completion and queued lease renewals. Command
 rejection is reported without releasing a valid lease; failed renewal still
 disables manual control. Rapid zoom requests are coalesced to the newest value.
@@ -274,8 +276,9 @@ diagnostic rather than claiming success.
 The stock updater scans `/mnt` approximately every five seconds. Uploading
 firmware can erase the kernel and rootfs, so stable power is mandatory.
 
-On the XFRobot Z1-Mini the same button accepts `Z1Mini_AP_*.gcu` overlays and
-the web server installs them itself. The upload is streamed to `/tmp`, the ZIP
+On the XFRobot Z1-Mini and Z2-Mini the same button accepts `Z1Mini_AP_*.gcu` or
+`Z2Mini_AP_*.gcu` overlays, each camera its own, and the web server installs
+them itself. The upload is streamed to `/tmp`, the ZIP
 listing is checked against the generated package's file allowlist (required
 files present, bounded central directory and total extracted size), the archive
 is extracted one file at a time with the camera's `unzip` into
@@ -388,16 +391,17 @@ Every firmware package installs `webroot` alongside the application data
 installation. `make -C camera_app install-web` transfers the complete webroot
 before replacing and restarting the web binary. Its destination defaults to
 `/app/webroot` and can be changed with `REMOTE_WEBROOT`; a failed transfer
-stops the installation before restart. ZR10 and Z1-Mini packages include assets
-in their checksums. Native
+stops the installation before restart. ZR10, Z1-Mini and Z2-Mini packages include
+assets in their checksums. Native
 SITL uses the source webroot, and the standalone Windows payload includes its
 own copy selected with `CAMERA_GIMBAL_SITL_WEBROOT`. There is no dependency on a
 system web server, JavaScript package manager or an internet-hosted UI bundle.
 
-Z1-Mini has an asset-independent recovery page when any webroot file is missing
-or unavailable. Open the camera's main URL, log in with the existing credentials
-and upload a complete `Z1Mini_AP_*.gcu` package. Its small built-in login/upload
-page uses the usual authentication, CSRF checks and atomic firmware installer.
+Z1-Mini and Z2-Mini have an asset-independent recovery page when any webroot file
+is missing or unavailable. Open the camera's main URL, log in with the existing
+credentials and upload a complete `Z1Mini_AP_*.gcu` (Z2-Mini: `Z2Mini_AP_*.gcu`)
+package. Its small built-in login/upload page uses the usual authentication,
+CSRF checks and atomic firmware installer.
 Only the upload JavaScript is also compiled into the Z1 server, generated from
 the normal source; no CSS, templates or external JavaScript files are needed.
 The normal UI returns automatically when all assets are installed.

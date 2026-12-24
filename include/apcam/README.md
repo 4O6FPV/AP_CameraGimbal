@@ -13,6 +13,15 @@ Adding a property means defining it in each applicable target header; the export
 step discovers property names and asks the C compiler to evaluate their values.
 There is no second Python table of lens calibrations or gimbal signs.
 
+The Z2-Mini target (`target_z2mini.h`) builds the Z1-Mini backend: both are
+XFRobot AX620A camera control units with the same sensor, MCU link and overlay
+installer. The Z2-Mini adds a USB thermal core (video on `/video2`, thermal
+recordings and photos), MAVLink on its UART2 connector, photos, digital zoom
+and dated file names; `tests/test_targets.py` lists the properties its header
+adds and those it sets otherwise, such as its 145-degree yaw limit. Platform
+code that applies to both tests `APCAM_XFROBOT_GCU` rather than one of their
+target IDs.
+
 ## Lenses, streams and recording
 
 Lens numbers are physical optical paths, starting at 1. Lens type, sensor size,
@@ -25,8 +34,8 @@ Main, sub and recording resolution masks are independent. The enum identifiers
 are stable: 720p=0, 1080p=1, 2160p=2, 1440p=3. Defaults must belong to their own
 mask. Web menus and config/MAVLink validation use those masks. SITL encodes at the
 configured dimensions, with a separate RGB recording encoder when required;
-thermal recording is a second recording channel on MT11. Z1-Mini supports 1080p
-live video and 1080p/4K recording through native capture. The older retained-ISP
+thermal recording is a second recording channel on MT11. Z1-Mini and Z2-Mini support
+1080p live video and 1080p/4K recording through native capture. The older retained-ISP
 backend remains limited by the encoded source it receives.
 
 `FRAME_RATE` is the normal simple-source rate. Terrain SITL defaults to 20 Hz
@@ -48,7 +57,9 @@ in the porting repository's `analysis/MT11/flight-fov-20260828`. Firmware and SI
 consume the same target constant; digital zoom scales focal length. Its tele
 calibration still needs measurement. A8 wide remains 88 degrees and MT11 thermal
 remains 24.2 degrees. Z1-Mini's 54.7-degree
-horizontal FOV and sensor dimensions come from the surveyed vendor gcu_config.
+horizontal FOV and sensor dimensions come from the surveyed vendor gcu_config; the
+Z2-Mini keeps them for its RGB camera, and its thermal camera's 17.5 degrees come
+from its own vendor gcu_config.
 A8 uses its hardware backend's 6x digital zoom limit in SITL and the UI as well.
 Thermal calibration remains a separate TODO.
 MAVLink stream rates come from the media backend, including the configured
@@ -82,6 +93,8 @@ commands retain their existing signs. These command mappings are separate from
 the 180-degree pitch offset in attitude feedback. ZR10 and Z1-Mini command mappings
 still need release bench verification. Z1-Mini upright MCU angles retain the surveyed
 identity mapping; its inverted mapping and gyro signs have not been measured.
+On one Z2-Mini, mounted inverted, pitch and yaw from RC and from Mission Planner
+were checked on hardware; it has not been tested upright.
 Do not treat matching simulator behaviour as independent hardware validation.
 
 On 2026-09-13, Tridge confirmed A8 web PTZ and MAVProxy camera mount angle/rate
@@ -93,8 +106,8 @@ On 2026-09-13, Tridge also confirmed that MT11 hardware control tests pass in
 both normal (upright) and inverted orientations. No MT11 mapping changes were
 needed.
 
-Only SIYI targets open the SIYI server. Z1-Mini uses its separate internal MCU
-transport and the public XFRobot A8 E5 server (TCP 2332, UDP 2337, UDP replies to
+Only SIYI targets open the SIYI server. Z1-Mini and Z2-Mini use their separate internal
+MCU transport and the public XFRobot A8 E5 server (TCP 2332, UDP 2337, UDP replies to
 the sender on 2338). The public implementation supports attitude queries, angle
 control, neutral/down commands and recording; unsupported orders return failure.
 It does not claim support for the vendor's separate encrypted protocol.

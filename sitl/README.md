@@ -82,7 +82,7 @@ Alternatively, use the PyQt desktop launcher from the repository root:
 ./sitl_launch.py
 ```
 
-Choose **1–4 simulators** (default 1), then select **MT11 / A8 / ZR10 / Z1-Mini**,
+Choose **1–4 simulators** (default 1), then select **MT11 / A8 / ZR10 / ZT30 / C11 / Z1-Mini / Z2-Mini**,
 **Normal / Inverted**, and **Simple test patterns / 3D terrain and imagery** in
 each simulator's tab. **3D terrain and imagery** is selected by default.
 Repeated camera types are supported. **Start all** builds
@@ -100,10 +100,10 @@ Fresh simulator slots use these defaults:
 | 3 | 8083 | 16021 | 8574 | 8575 | 102 / 172 |
 | 4 | 8084 | 16031 | 8584 | 8585 | 103 / 173 |
 
-SIYI vendor ports are 37260–37263. Z1-Mini UDP command ports are
+SIYI vendor ports are 37260–37263. Z1-Mini and Z2-Mini UDP command ports are
 2337/2347/2357/2367; TCP uses 2332 for slot 1 and the command port for later
 slots. UDP 2338 is reserved for the XFRobot client's fixed reply endpoint.
-Multiple local Z1-Mini instances share that reply destination, so use TCP to
+Multiple local Z1-Mini and Z2-Mini instances share that reply destination, so use TCP to
 keep their vendor telemetry separate. Internal gimbal sockets use automatically
 allocated ports. Existing MAVLink port and component settings are preserved;
 conflicting saved settings are reported before starting the group. Fresh camera
@@ -177,7 +177,7 @@ Test the GUI without a display using
 Add `--real` to build and launch both real backends in isolated temporary
 directories, checking mounting orientation, web restarts and process cleanup.
 `QT_QPA_PLATFORM=offscreen python3 sitl/test_launch_multi.py` builds and runs
-four MT11s, then all four camera types, checking concurrent web servers, video,
+four MT11s, then MT11, A8, ZR10 and Z1-Mini together, then four Z1-Minis, checking concurrent web servers, video,
 MAVLink identities and cleanup on isolated test ports.
 
 Keep that command running and press Ctrl-C in the same terminal to stop all
@@ -229,7 +229,7 @@ state and are observable through SIYI attitude queries.
 Set `CAMERA_GIMBAL_SITL_VIDEO=terrain` for satellite imagery draped over the
 same ArduPilot quantized meshes used by MAVProxy's map3d module. The GUI defaults
 to terrain; command-line launches default to `simple`, with generated test streams.
-All four targets support terrain.
+Every simulator supports terrain.
 Both sources apply camera image controls before encoding live video and recordings.
 
 Simple video needs NumPy, OpenCV and PyAV, without VTK or map3d. The Windows
@@ -462,7 +462,8 @@ Each run retains media and logs in a printed temporary
 directory; `sitl/test_video_telemetry.py --output PATH` chooses its location.
 
 SITL recording now writes real MP4 files from its video fixtures (both MT11
-streams; the main A8 stream). The first recorded frame is a keyframe.
+streams; the main A8 stream; on the Z2-Mini the RGB stream, its 640x480 thermal
+stream or both, as `REC_CAMERA` selects). The first recorded frame is a keyframe.
 Recordings use the configured recording resolution and, on MT11, 1280x720 thermal.
 A separate encoder in the recording codec (`REC_CODEC`, H.265 by default on
 MT11) is enabled when the RGB stream resolution or codec differs from
@@ -529,7 +530,7 @@ stalls and verifies that stopping a full render queue cleans up promptly.
 
 ## Shared camera properties
 
-The launcher and MCU simulators read the compiler export of the [target headers](../include/apcam/README.md). MT11, A8, ZR10 and Z1-Mini have their own lens and protocol properties. Build Z1-Mini with `make sitl CAMERA=z1mini` and start it with `make sitl-run CAMERA=z1mini`, or select it in the PyQt launcher. Live and recording resolutions are independent, including 1080p live plus 4K recording on Z1-Mini.
+The launcher and MCU simulators read the compiler export of the [target headers](../include/apcam/README.md). MT11, A8, ZR10 and Z1-Mini have their own lens and protocol properties. Build Z1-Mini with `make sitl CAMERA=z1mini` and start it with `make sitl-run CAMERA=z1mini`, or select it in the PyQt launcher. `CAMERA=z2mini` builds the same simulator with the Z2-Mini target, names and yaw limit. Live and recording resolutions are independent, including 1080p live plus 4K recording on Z1-Mini.
 
 ## Camera definition controls in SITL
 
@@ -543,7 +544,9 @@ render queue contributes up to three frames of delay; the viewer adds its own.
 - MT11: all eleven thermal palettes and both gain modes affect thermal pixels;
   RGB/thermal source selection and wide/zoom lens selection also affect the view.
 - Zoom changes terrain FOV and crops simple fixture video using the same target
-  lens calibration. MT11 manual focus defocuses RGB; autofocus restores sharpness.
+  lens calibration; on the Z2-Mini, as on the camera, 4K recordings, photos and
+  the thermal stream keep the whole picture. MT11 manual focus defocuses RGB;
+  autofocus restores sharpness.
 - Recording policy, recording resolution and stream resolutions/codecs use the
   existing live configuration path. Resolution/codec changes rebuild the media
   pipeline; clients reconnect, and changes remain rejected while recording.
@@ -553,7 +556,8 @@ render queue contributes up to three frames of delay; the viewer adds its own.
   `/video1` uses the main codec.
 - Still captures use the current processed scene at stream resolution, including
   each requested MT11 lens and thermal palette. Photo scope selects thermal only
-  or all lenses. Single-lens cameras produce one JPEG; Z1-Mini has no photo control.
+  or all lenses, and on the Z2-Mini RGB only as well. Single-lens cameras
+  produce one JPEG; Z1-Mini has no photo control.
 
 Image controls approximate an ISP: brightness adds an offset, contrast scales
 around mid-gray, saturation scales chroma, exposure uses one-third-stop steps,
@@ -566,7 +570,7 @@ These models do not reproduce vendor sensor calibration, thermal measurements,
 noise, exposure motion blur, focus motors or automatic exposure dynamics. Controls
 absent from a target's XML remain absent in its simulator.
 
-Run pixel-level tests of all four cameras (including MAVLink updates, thermal
+Run pixel-level tests of four cameras, MT11, A8, ZR10 and Z1-Mini (including MAVLink updates, thermal
 palette/source changes, autofocus, still captures and recording) with:
 
 ```sh
@@ -575,10 +579,10 @@ make -f tools/dev.mk sitl-image-controls-test
 
 ## Optical flow
 
-The MT11, A8, ZR10 and Z1-Mini simulators measure optical flow on their image
+The MT11, A8, ZR10, Z1-Mini and Z2-Mini simulators measure optical flow on their image
 tracking luma and send it to the flight controller as `OPTICAL_FLOW`.
 
-On hardware only the RPi CADDX camera has it; these four can turn it on with
+On hardware only the RPi CADDX camera has it; these five can turn it on with
 `#define APCAM_HAVE_OPTICAL_FLOW 1` in their `include/apcam/target_*.h`.
 The ZT30, C11 and C13 have no frames for it.
 

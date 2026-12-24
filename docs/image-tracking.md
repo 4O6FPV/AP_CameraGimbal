@@ -13,6 +13,7 @@ The motor controller and network handlers never wait for correlation.
 | A8 | Dedicated 320×180 SCL output, following digital crop | SIYI, MAVLink | Both live streams |
 | ZR10 | Dedicated 320×180 VPE output | SIYI, MAVLink | Both live streams |
 | Z1 Mini | Native AX capture helper luma IPC | MAVLink | Draw from MAVLink status in the client |
+| Z2-Mini | Native AX capture helper luma IPC, following digital zoom | MAVLink | Draw from MAVLink status in the client |
 
 Capability is advertised only when the tracking worker and raw-frame path
 can be opened. Z1 Mini's retained vendor-RTSP mode does not expose raw frames

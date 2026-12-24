@@ -6,8 +6,9 @@
   `build/camera-definitions/sitl/` holds what each simulator serves.
 
 - `install_build_environment.py` installs x86_64 Debian/Ubuntu hardware-build
-  prerequisites and fetches pinned A8/ZR10/Z1-Mini compilers and SDKs. It creates
-  an isolated Python environment and `build/environment.mk` for top-level Make.
+  prerequisites and fetches pinned A8/ZR10/Z1-Mini compilers and SDKs (the
+  Z2-Mini uses the Z1-Mini's). It creates an isolated Python environment and
+  `build/environment.mk` for top-level Make.
   Use `--skip-system` to leave system packages alone, or `--targets` to select
   cameras. It never downloads camera firmware bundles.
 - `bootstrap_dependencies.sh` downloads and verifies the pinned public SS928
