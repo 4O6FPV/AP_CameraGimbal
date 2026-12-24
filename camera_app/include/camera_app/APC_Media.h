@@ -24,6 +24,9 @@ public:
     void periodic(uint64_t now_ms);
     int set_recording(bool active);
     bool recording() const;
+    /* Recordings started since camera-app did, by any client: a stop and a
+     * start between two looks count one more. */
+    uint32_t recordings_started() const { return _recordings_started; }
     bool recording_files_open() const;
     const char * recording_path() const;
     const char * recording_path_at(unsigned index) const;
@@ -35,6 +38,7 @@ public:
     void cancel_zoom() { if (_backend) _backend->cancel_zoom(); }
     float hfov(bool thermal) const;
     unsigned frame_rate(bool thermal) const;
+    bool video_arriving(bool thermal) const { return _backend && _backend->video_arriving(thermal); }
     int set_lens(enum ca_media_lens lens);
     enum ca_media_lens lens() const;
     int set_thermal_main(bool thermal_main);
@@ -59,12 +63,14 @@ public:
     int get_thermal_palette(uint8_t *palette);
     int set_thermal_palette(uint8_t palette);
     int set_inverted(bool inverted);
+    bool inverted() const { return _inverted; }
     APC_Tracking &tracking() { return _tracking; }
 #if APCAM_HAVE_OPTICAL_FLOW
     APC_OpticalFlow &optical_flow() { return _flow; }
 #endif
 private:
     bool _autorecord_pending=false;
+    uint32_t _recordings_started=0;
     uint64_t _autorecord_next=0, _autorecord_deadline=0;
     int (*_photo_prepare)(void*)=nullptr;void *_photo_opaque=nullptr;
     struct LiveControls;
@@ -85,6 +91,9 @@ private:
     const APC_Camera &_camera = APC_Camera::get_singleton();
     std::unique_ptr<APC_Media_Backend> _backend;
     APC_Tracking _tracking;
+    /* The tracker waits for the backend's first tracking frame: video had not
+     * begun as the controls started, as when the SoC starts too hot. */
+    bool _tracking_waiting = false;
 #if APCAM_HAVE_OPTICAL_FLOW
     APC_OpticalFlow _flow;
 #endif

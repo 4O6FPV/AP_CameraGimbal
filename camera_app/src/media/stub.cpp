@@ -62,6 +62,9 @@ struct APC_Media_SITL_State {
     float requested_zoom{1};
 #endif
     bool has_thermal;
+    /* Thermal video on stream 2 and in thermal recordings and photos: the
+     * cameras above, and a thermal core that gives video only (Z2-Mini). */
+    bool thermal_video;
     float digital_ratio[2];
     float optical_ratio;
     bool optical_available;
@@ -118,6 +121,14 @@ struct APC_Media_SITL_State {
     char raw_recording_path[4096]; /* the raw thermal file, while one is open */
     unsigned record_channels;
     unsigned rgb_record_source;
+    /* The RGB recording keeps the whole picture while the live stream zooms
+     * (APCAM_ZOOM_LIVE_ONLY, 4K recordings). */
+    bool recording_whole;
+    /* The files of the recording in progress, and the stream each records. */
+    unsigned record_files;
+    unsigned record_source[2];
+    /* REC_CAMERA, as the next recording starts. */
+    enum ca_recording_camera recording_camera;
     unsigned video_width[CA_SITL_STREAMS], video_height[CA_SITL_STREAMS];
 #endif
 
@@ -169,6 +180,7 @@ public:
 #endif
     }
     int set_recording(bool active) override;
+    int start_recording(const struct ca_config *settings, bool *started) override;
     int configure_raw_thermal(const ca_config *settings) override {
 #ifdef CAMERA_APP_SITL
         return ca_thermal_stream_configure(_state->thermal_stream, settings);
@@ -233,6 +245,7 @@ public:
     int apply_image(const struct ca_config *settings) override;
 private:
     APC_Media_SITL() = default;
+    int change_recording(bool active, const struct ca_config *settings, bool *started);
     int init(const ca_media_config *config);
     void shutdown();
     APC_Media_SITL_State *_state = nullptr;
@@ -278,7 +291,7 @@ struct terrain_frame {
     uint8_t *data[CA_SITL_STREAMS];
     size_t length[CA_SITL_STREAMS];
     bool key[CA_SITL_STREAMS];
-    float fov[2];
+    float fov[3]; /* RGB live, thermal, RGB recording */
     ca_optics optics[CA_SITL_STREAMS];
     bool thermal_main;
     uint64_t pts;
@@ -382,7 +395,7 @@ static void *render_terrain_frames(void *opaque)
         frame->thermal_main = media->thermal_main;
         const auto view = media->visible_view.load();
         frame->fov[0] = view.hfov;
-        frame->fov[1] = media->has_thermal ? media->owner->hfov(true) : view.hfov;
+        frame->fov[1] = media->thermal_video ? media->owner->hfov(true) : view.hfov;
         struct ca_sitl_image image = {};
         pthread_mutex_lock(&media->image_lock);
 #if APCAM_TARGET == APCAM_TARGET_C11
@@ -392,6 +405,7 @@ static void *render_terrain_frames(void *opaque)
         image.vertical_fraction = crop.height() / 1440.0f * crop.ratio();
         image.rotate_180 = media->inverted;
 #endif
+        frame->fov[2] = media->recording_whole ? APCAM_LENS1_FOV_H : frame->fov[0];
         image.settings = media->image_settings;
         image.tracking = media->tracking_status;
         image.side_by_side = media->combined;
@@ -418,15 +432,25 @@ static void *render_terrain_frames(void *opaque)
         timespec captured_at;
         int result = ca_sitl_terrain_frame(media->terrain, frame->pts,
                 (uint64_t)due.tv_sec * 1000U + (uint64_t)due.tv_nsec / 1000000U,
-                frame->fov, frame->thermal_main, media->has_thermal,
+                frame->fov, frame->thermal_main, media->thermal_video,
                 atomic_load(&media->sitl_recording),
                 &image, pose, captured_at, frame->data, frame->length, frame->key, photos, photo_length, &exposure, frame->raw, &tracking_frame);
         if (result==0) {
             const auto rgb = ca_optics_from_pose(rgb_cal_lens(view.lens), frame->fov[0], pose);
             frame->optics[0] = image.side_by_side ? ca_optics_from_pose(CA_CAL_NONE, 0, pose) : rgb;
             frame->optics[2] = frame->optics[3] = rgb;
-            frame->optics[1] = frame->optics[4] = media->has_thermal ?
-                ca_optics_from_pose(CA_CAL_THERMAL, frame->fov[1], pose) : rgb;
+            if (media->recording_whole) {
+                ca_metadata whole = pose;
+                whole.zoom = 1.0f;  /* as the camera's 4K stream: never zoomed */
+                frame->optics[3] = ca_optics_from_pose(rgb_cal_lens(view.lens), frame->fov[2], whole);
+            }
+            if (media->thermal_video) {
+                ca_metadata thermal = pose;
+                thermal.zoom = 1.0f;  /* as the camera's thermal video: never zoomed */
+                frame->optics[1] = frame->optics[4] = ca_optics_from_pose(CA_CAL_THERMAL, frame->fov[1], thermal);
+            } else {
+                frame->optics[1] = frame->optics[4] = rgb;
+            }
             exposure.time_us=ca_binlog_time_us();
             exposure.lens=view.lens;
             pthread_mutex_lock(&media->image_lock);
@@ -613,9 +637,10 @@ static void *video_thread(void *opaque)
             if (have_frame) {
                 const ca_optics &optics = rendered_optics[stream];
                 pthread_mutex_lock(&media->record_lock);
-                unsigned record = stream == media->rgb_record_source ? 0U :
-                                  (media->has_thermal && stream == 4U ? 1U : 2U);
-                if (record < media->record_channels && media->mp4[record] != NULL) {
+                unsigned record = 2U;
+                for (unsigned file = 0U; file < media->record_files; file++)
+                    if (media->record_source[file] == stream) record = file;
+                if (record < 2U && media->mp4[record] != NULL) {
                     if (key_frame) media->wait_keyframe[record] = false;
                     if (!media->wait_keyframe[record] &&
                         ca_mp4_write_video(media->mp4[record], data, length,
@@ -659,7 +684,11 @@ static int open_sitl_video(struct APC_Media_SITL_State *media,
     width3 = width2; height3 = height2;
     ca_video_resolution_size(config->settings.recording_resolution, &width4, &height4);
     media->rgb_record_source = 3U; /* separate recording encoder and overlays */
-    if (media->has_thermal) {
+    /* As on the camera: a 4K recording keeps the whole picture, a 1080p one
+     * records the live stream, zoomed. */
+    media->recording_whole = APCAM_ZOOM_LIVE_ONLY &&
+                             config->settings.recording_resolution == CA_VIDEO_2160P;
+    if (media->thermal_video) {
         width2 = APCAM_THERMAL_STREAM_WIDTH;
         height2 = APCAM_THERMAL_STREAM_HEIGHT;
     }
@@ -740,6 +769,7 @@ int APC_Media_SITL::init(const struct ca_media_config *config)
     ca_recorder_init(&media->recorder, state_path);
     media->zoom = 1.0f;
     media->has_thermal = APCAM_HAVE_THERMAL;
+    media->thermal_video = APCAM_HAVE_THERMAL_VIDEO;
     media->digital_ratio[0] = media->digital_ratio[1] = 1.0f;
     media->optical_ratio = 1.0f;
     /* Fault injection for the advertised-but-unavailable optical controls. */
@@ -760,6 +790,7 @@ int APC_Media_SITL::init(const struct ca_media_config *config)
 #ifdef CAMERA_APP_SITL
     pthread_mutex_init(&media->record_lock, NULL);
     pthread_mutex_init(&media->image_lock, NULL);
+    media->recording_camera = config->settings.recording_camera;
     pthread_cond_init(&media->capture_changed, NULL);
     media->image_settings = config->settings;
     if (media->has_thermal) {
@@ -788,24 +819,53 @@ int APC_Media_SITL::init(const struct ca_media_config *config)
 
 int APC_Media_SITL::set_recording(bool active)
 {
+    bool started;
+    return change_recording(active, NULL, &started);
+}
+
+int APC_Media_SITL::start_recording(const struct ca_config *settings, bool *started)
+{
+    return change_recording(true, settings, started);
+}
+
+/* settings: REC_CAMERA for a recording this starts, taken under record_lock,
+ * where a write failure ends one by itself. started: whether this call
+ * started one. */
+int APC_Media_SITL::change_recording(bool active, const struct ca_config *settings, bool *started)
+{
     auto *media = _state;
+    *started = false;
 #ifdef CAMERA_APP_SITL
     if (media->video_thread_started) {
         int result = 0;
         pthread_mutex_lock(&media->record_lock);
         if (active == atomic_load(&media->sitl_recording)) goto done;
         if (!active) { result = close_sitl_recording(media); goto done; }
+        if (settings) media->recording_camera = settings->recording_camera;
         if (ca_mkdir_p_mounted(media->record_root, 0755) < 0) { result = -1; goto done; }
-        /* Reserve unique names even after a simulator restart. */
-        for (unsigned i = 0U; i < media->record_channels; i++) {
+        /* Each recording channel records its own stream (MT11: RGB and
+         * thermal). With REC_CAMERA (Z2-Mini), as on the camera: the RGB
+         * camera, the thermal camera or both, each in its own file. */
+        media->record_files = media->record_channels;
+        media->record_source[0] = media->rgb_record_source;
+        media->record_source[1] = 4U;
+#if APCAM_HAVE_RECORDING_CAMERA
+        media->record_files = media->thermal_video && media->recording_camera == CA_RECORD_BOTH ? 2U : 1U;
+        if (media->thermal_video && media->recording_camera == CA_RECORD_THERMAL) media->record_source[0] = 4U;
+#endif
+        for (unsigned i = 0U; i < 2U; i++) media->recording_path[i][0] = 0;
+        /* Reserve unique names even after a simulator restart: SITL_0_ for the
+         * RGB camera, SITL_1_ for the thermal one. */
+        for (unsigned i = 0U; i < media->record_files; i++) {
+            const unsigned source = media->record_source[i];
             int n = snprintf(media->recording_path[i], sizeof(media->recording_path[i]),
-                             "%s/SITL_%u_XXXXXX.%s", media->record_root, i, ca_video_recording_extension());
+                             "%s/SITL_%u_XXXXXX.%s", media->record_root, source == 4U ? 1U : 0U,
+                             ca_video_recording_extension());
             if (n < 0 || (size_t)n >= sizeof(media->recording_path[i])) { result = -1; break; }
             int fd = mkstemps(media->recording_path[i], 1+strlen(ca_video_recording_extension()));
             if (fd < 0) { result = -1; break; }
             close(fd);
             unlink(media->recording_path[i]);
-            const unsigned source = i == 0 ? media->rgb_record_source : 4U;
             if (ca_mp4_open(&media->mp4[i], media->recording_path[i],
                             media->video_width[source], media->video_height[source],
                             media->sitl_frame_rate, media->videos[source].codec) < 0) { result = -1; break; }
@@ -815,12 +875,19 @@ int APC_Media_SITL::set_recording(bool active)
         if (result == 0) result = ca_thermal_stream_recording(media->thermal_stream, true, media->recording_path[0]);
         if (result < 0) (void)close_sitl_recording(media);
         else atomic_store(&media->sitl_recording, true);
+        *started = result == 0;
     done:
         pthread_mutex_unlock(&media->record_lock);
         return result;
     }
+#else
+    (void)settings;
 #endif
-    return ca_recorder_set(&media->recorder, active);
+    /* Without video nothing ends a recording by itself. */
+    const bool was = ca_recorder_active(&media->recorder);
+    const int result = ca_recorder_set(&media->recorder, active);
+    *started = active && result == 0 && !was;
+    return result;
 }
 
 bool APC_Media_SITL::recording() const
@@ -871,7 +938,14 @@ float APC_Media_SITL::hfov(bool thermal) const
 {
     const auto *media = _state;
     if (media == NULL) return 0.0f;
-    if (thermal) return media->has_thermal ? CA_THERMAL_HFOV_DEG : 0.0f;
+    if (thermal) {
+        if (media->has_thermal) return CA_THERMAL_HFOV_DEG;
+#if APCAM_HAVE_THERMAL_VIDEO && !APCAM_HAVE_THERMAL
+        return APCAM_LENS2_FOV_H; /* its thermal lens, as on the camera */
+#else
+        return 0.0f;
+#endif
+    }
     return media->visible_view.load().hfov;
 }
 
@@ -1070,8 +1144,11 @@ static bool valid_survey_footprint(const ca_survey_result &result)
 static int capture_sitl_photo(struct APC_Media_SITL_State *media, enum ca_photo_scope scope,
                               ca_survey_result *survey=nullptr, const std::atomic<uint64_t> *generation=nullptr)
 {
-    unsigned mask = media->has_thermal && scope == CA_PHOTO_SCOPE_THERMAL ? 4U :
-                    (1U | (APCAM_HAVE_ZOOM_LENS ? 2U : 0U) | (media->has_thermal ? 4U : 0U));
+    /* The thermal picture comes from the thermal video (Z2-Mini: video only). */
+    const bool thermal = media->thermal_video;
+    unsigned mask = thermal && scope == CA_PHOTO_SCOPE_THERMAL ? 4U :
+                    (1U | (APCAM_HAVE_ZOOM_LENS ? 2U : 0U) |
+                     (thermal && scope != CA_PHOTO_SCOPE_RGB ? 4U : 0U));
     if(survey) mask=1U;
     // The renderer has one request slot, including while image_lock is released.
     std::lock_guard<std::mutex> guard(media->capture_lock);
@@ -1089,7 +1166,10 @@ static int capture_sitl_photo(struct APC_Media_SITL_State *media, enum ca_photo_
     media->capture_generation++;
     media->capture_mask = mask;
     const float wide_zoom = media->wide_zoom.load();
-    media->capture_fov[0] = APCAM_TARGET == APCAM_TARGET_C11 ? APCAM_LENS1_FOV_H : ca_lens1_hfov(wide_zoom);
+    /* The C11's photos, and those of a camera whose zoom crops the live
+     * stream only, are the whole picture. */
+    media->capture_fov[0] = APCAM_TARGET == APCAM_TARGET_C11 || APCAM_ZOOM_LIVE_ONLY ? APCAM_LENS1_FOV_H :
+        ca_lens1_hfov(wide_zoom);
 #if APCAM_HAVE_ZOOM_LENS
     media->capture_fov[1] = media->zoom_hfov.load();
 #endif
@@ -1110,6 +1190,7 @@ static int capture_sitl_photo(struct APC_Media_SITL_State *media, enum ca_photo_
         const ca_cal_lens lens = i==2 ? CA_CAL_THERMAL : rgb_cal_lens(i==1 ? CA_MEDIA_LENS_ZOOM : CA_MEDIA_LENS_WIDE);
         auto pose = media->capture_pose;
         if (survey) pose.zoom = wide_zoom;
+        if (APCAM_ZOOM_LIVE_ONLY) pose.zoom = 1.0f;  /* as on the camera: zoomed or not */
         const auto optics = ca_optics_from_pose(lens, media->capture_fov[i], pose);
         if(survey) {
             survey->pose=pose; survey->captured_at=media->capture_utc; survey->frame_ms=media->capture_ms;
@@ -1140,7 +1221,8 @@ int APC_Media_SITL::capture_photo(enum ca_photo_scope scope)
     unsigned first;
 
     if (media == NULL || (scope != CA_PHOTO_SCOPE_THERMAL &&
-                          scope != CA_PHOTO_SCOPE_ALL)) {
+                          scope != CA_PHOTO_SCOPE_ALL &&
+                          !(APCAM_HAVE_PHOTO_SCOPE_RGB && scope == CA_PHOTO_SCOPE_RGB))) {
         errno = EINVAL;
         return -1;
     }
@@ -1148,8 +1230,9 @@ int APC_Media_SITL::capture_photo(enum ca_photo_scope scope)
     source = getenv("CAMERA_APP_SITL_PHOTO");
     if (source == NULL || media->capture_root == NULL) return 0;
     if (ca_mkdir_p_mounted(media->capture_root, 0755) < 0) return -1;
-    first = scope == CA_PHOTO_SCOPE_ALL ? 0U : 2U;
-    for (unsigned index = first; index < 3U; index++) {
+    first = scope == CA_PHOTO_SCOPE_THERMAL ? 2U : 0U;
+    const unsigned end = scope == CA_PHOTO_SCOPE_RGB ? 2U : 3U;  /* RGB: no thermal file */
+    for (unsigned index = first; index < end; index++) {
         char path[4096];
         int input;
         int output;

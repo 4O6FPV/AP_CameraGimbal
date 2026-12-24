@@ -3,6 +3,7 @@
 #endif
 #include "camera_app/manual_control.h"
 #include "camera_app/backend.h"
+#include "camera_app/clock_source.h"
 #include "camera_app/media.h"
 #include "camera_app/mavlink_server.h"
 #include "camera_app/log.h"
@@ -199,8 +200,69 @@ static int command(struct ca_manual_control *c, struct apcam_manual_packet *p)
     }
     if (p->action == APCAM_CAPTURE_PHOTO)
         return ca_media_capture_photo(c->media, ca_media_settings(c->media)->photo_scope) == 0 ? 0 : -(errno ? errno : EIO);
+    /* Its time starts again with each recording started (the MAVLink server
+     * follows ca_media_recordings_started()), also after a stop and a start
+     * from two pages in one pass. */
     if (p->action == APCAM_RECORD_START || p->action == APCAM_RECORD_STOP)
         return ca_media_set_recording(c->media, p->action == APCAM_RECORD_START) == 0 ? 0 : -(errno ? errno : EIO);
+    if (p->action == APCAM_GET_RECORDING_STATUS) {
+        p->recording = {};
+        if (ca_media_recording(c->media)) {
+            p->recording.flags = APCAM_RECORDING_ACTIVE;
+            p->recording.elapsed_ms = ca_mavlink_server_recording_ms(c->mavlink);
+        } else if (ca_media_recording_files_open(c->media)) {
+            p->recording.flags = APCAM_RECORDING_SAVING;
+        }
+        p->value = 0;
+        return 0;
+    }
+#if APCAM_HAVE_CLOCK_SOURCES
+    if (p->action == APCAM_GET_CLOCK_STATUS) {
+        p->clock = {};
+        p->clock.source = (uint32_t)ca_clock_source_get();
+        p->value = 0;
+        return 0;
+    }
+    if (p->action == APCAM_CLOCK_FROM_BROWSER) {
+        const int64_t offset = (int64_t)(((uint64_t)p->clock.offset_high << 32) | p->clock.offset_low);
+        if (ca_clock_source_note_browser(offset))
+            ca_log("camera clock set from a browser by the web server");
+        else
+            ca_log("camera clock set from a browser by the web server, then %s: Status names that",
+                   ca_clock_source_name(ca_clock_source_get()));
+        return 0;
+    }
+    /* Set here, in the loop that takes SYSTEM_TIME, so that a login cannot
+     * overwrite a flight controller's time that came just before it. */
+    if (p->action == APCAM_CLOCK_FROM_LOGIN) {
+        const int64_t unix_ms = (int64_t)(((uint64_t)p->login_time.ms_high << 32) | p->login_time.ms_low);
+        const int64_t boot_ms =
+            (int64_t)(((uint64_t)p->login_time.boot_ms_high << 32) | p->login_time.boot_ms_low);
+        int64_t waited_ms = 0;
+        const int result = ca_clock_source_set_from_login(unix_ms, boot_ms, &waited_ms);
+        if (result == 0)
+            ca_log("camera clock set from a browser at login: epoch_ms=%lld, plus %lld ms it waited",
+                   (long long)unix_ms, (long long)waited_ms);
+        else if (result == -EEXIST)
+            ca_log("browser time at login not used: the camera clock is %s",
+                   ca_clock_source_name(ca_clock_source_get()));
+        return result;
+    }
+#endif
+#if APCAM_ZOOM_WITHOUT_MANUAL
+    /* Digital zoom moves no gimbal: any live view zooms, with the lease or
+     * without, while the flight controller or the browser aims. */
+    if (p->action == APCAM_MANUAL_ZOOM) {
+        if (!isfinite(p->value) || p->value < 1 || p->value > APCAM_ZOOM_CONTROL_MAX)
+            return -EINVAL;
+        /* The slider's zoom ends a continuous MAVLink zoom. */
+        ca_mavlink_server_stop_zoom(c->mavlink);
+        c->executing = true;
+        const int result = ca_backend_set_zoom(c->backend, p->value);
+        c->executing = false;
+        return result ? -EIO : 0;
+    }
+#endif
 #if HAVE_SIYI_GYRO
     if (p->action == APCAM_GYRO_TEMPERATURE) {
         const auto &gyro = ca_backend_gyro(c->backend);
@@ -249,13 +311,15 @@ static int command(struct ca_manual_control *c, struct apcam_manual_packet *p)
         ca_mavlink_server_suspend_gimbal(c->mavlink);
         c->motion_sequence = 0;
         c->active = true;
+        c->ended = false;
         c->expires_ms = now + APCAM_MANUAL_LEASE_MS;
         memcpy(p->token, c->token, sizeof(p->token));
         ca_log("web manual gimbal control acquired");
         return 0;
     }
     if (!c->active || memcmp(c->token, p->token, sizeof(c->token)))
-        return -EACCES;
+        /* A browser whose control another controller ended is told so. */
+        return c->ended && !memcmp(c->ended_token, p->token, sizeof(c->ended_token)) ? -EOWNERDEAD : -EACCES;
     if (p->action == APCAM_MANUAL_RELEASE) {
         if (stop_motion(c) < 0)
             return -EIO;
@@ -285,6 +349,8 @@ static int command(struct ca_manual_control *c, struct apcam_manual_packet *p)
     // bounded pan/tilt pulse before entering that operation.
     if (p->action == APCAM_MANUAL_ZOOM && c->stop_ms && stop_motion(c) < 0)
         return -EIO;
+    /* The slider's zoom ends a continuous MAVLink zoom. */
+    if (p->action == APCAM_MANUAL_ZOOM) ca_mavlink_server_stop_zoom(c->mavlink);
     int result;
     c->executing = true;
     if (pulse) {
@@ -338,6 +404,17 @@ int ca_manual_control_open(struct ca_manual_control *c, struct ca_backend *backe
     }
     c->port = ntohs(address.sin_port);
     return 0;
+}
+void ca_manual_control_end(struct ca_manual_control *c, const char *reason)
+{
+    if (!c->active)
+        return;
+    (void)stop_motion(c);
+    c->active = false;
+    c->ended = true;
+    memcpy(c->ended_token, c->token, sizeof(c->ended_token));
+    memset(c->token, 0, sizeof(c->token));
+    ca_log("web manual gimbal control ended: %s", reason);
 }
 void ca_manual_control_update(struct ca_manual_control *c)
 {

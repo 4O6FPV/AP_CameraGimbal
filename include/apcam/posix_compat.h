@@ -8,11 +8,23 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <time.h>
+#include <termios.h>
 #include <sys/stat.h>
 #define st_mtim st_mtimespec
 #define st_ctim st_ctimespec
 
 static inline int fdatasync(int fd) { return fsync(fd); }
+
+#ifndef CLOCK_BOOTTIME
+/* macOS's CLOCK_MONOTONIC goes on counting while the computer sleeps. */
+#define CLOCK_BOOTTIME CLOCK_MONOTONIC
+#endif
+
+#ifndef B921600
+/* macOS names no rate above 230400; its speed_t is the rate itself, so
+ * cfsetispeed takes this one too (the Z2-Mini's UART2). */
+#define B921600 921600
+#endif
 
 #define TIMER_ABSTIME 1
 static inline int clock_nanosleep(clockid_t clock, int flags, const struct timespec *deadline, struct timespec *remaining)

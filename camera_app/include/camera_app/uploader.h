@@ -84,6 +84,12 @@ void ca_uploader_set_has_armed(struct ca_uploader *uploader, bool has_armed);
 /* Whether the camera is recording, and to which files (some cameras write two; none if it does not say; a file
  * changed in the last few seconds is left alone in any case). Call before ca_uploader_periodic(). */
 void ca_uploader_set_recording(struct ca_uploader *uploader, bool recording, const char *const *files, unsigned count);
+/* Files the camera is not done with, such as photos saved before the clock was set that are still to be re-dated:
+ * held(user, path) is asked on the worker thread, as the folders are listed and again before each file is sent, and
+ * a file it holds is neither sent nor deleted, and is looked at again soon, as one changed a moment ago is. Call
+ * before the first ca_uploader_periodic(). */
+typedef bool (*ca_uploader_held)(void *user, const char *path);
+void ca_uploader_set_hold(struct ca_uploader *uploader, ca_uploader_held held, void *user);
 /* Starts the next scan at once, without waiting for the scan interval or a retry delay, and even
  * while armed: the scan it starts runs to its end. Does nothing while a scan is running, stopping
  * or the uploader is disabled. */

@@ -4,10 +4,34 @@
 #include "apcam/target.h"
 #endif
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+
+/* rename(from, to), never in place of a file already named to (EEXIST), not
+ * even one put there as it renames, as by hand. Where the kernel or file
+ * system cannot rename so (EINVAL, ENOSYS), a name looked up as free just
+ * before is taken. */
+static inline int ca_rename_noreplace(const char *from, const char *to)
+{
+#if defined(__linux__) && defined(SYS_renameat2)
+    const unsigned noreplace = 1U << 0;  // RENAME_NOREPLACE, which older C libraries do not name
+    if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, noreplace) == 0) return 0;
+    if (errno != EINVAL && errno != ENOSYS) return -1;
+#endif
+    if (access(to, F_OK) == 0) {
+        errno = EEXIST;
+        return -1;
+    }
+    if (errno != ENOENT) return -1;
+    return rename(from, to);
+}
 
 /* mkdir -p: creates path and any missing parents. An existing component
  * that is not a directory is ENOTDIR. */

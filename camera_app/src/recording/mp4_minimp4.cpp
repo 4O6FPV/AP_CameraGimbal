@@ -5,12 +5,15 @@
 #ifndef _FILE_OFFSET_BITS
 #define _FILE_OFFSET_BITS 64
 #endif
+#include <mutex>
 #include <new>
+#include <vector>
 #define MINIMP4_IMPLEMENTATION
 #include "minimp4.h"
 
 #include "camera_app/mp4.h"
 #include "camera_app/card_writer.h"
+#include "camera_app/directories.h"
 #include "camera_app/video_metadata.h"
 #include "camera_app/calibration.h"
 #include "camera_app/misb.h"
@@ -23,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #ifdef __APPLE__
 #include <sys/mount.h>
 #else
@@ -71,6 +75,10 @@ struct ca_mp4_file {
     bool config_changed;   /* wait for random access before opening the next part */
     bool pending_key;
     bool index_failed;
+    /* The recording it is a part of, and which (0 for the first): its
+     * identity there becomes its size and digest as it closes. */
+    struct ca_mp4 *owner;
+    unsigned index;
 };
 #define CA_MP4_INDEX_RESERVE (64U * 1024U)
 #define CA_MP4_SIDX_HEADER 40U
@@ -80,6 +88,11 @@ struct ca_mp4 {
     struct ca_mp4_file *file;
     char *path;
     unsigned width, height, frame_rate, part;
+    /* Each part's file, first to last, as it was made and then as it closed:
+     * re-dating leaves alone another put under one's name, as by hand. The
+     * thread that closes a part updates its entry, so ids_lock guards it. */
+    std::vector<ca_file_id> ids;
+    mutable std::mutex ids_lock;
     bool pts_timing;
     uint64_t roll_bytes;
     std::vector<uint8_t> headers;
@@ -302,8 +315,11 @@ static int file_open(struct ca_mp4_file **result, const char *path,
     }
     writer->fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (writer->fd < 0) {
+        /* Kept for the caller: EEXIST makes a recording take another name. */
+        int saved_errno = errno;
         close(directory_fd);
         delete writer;
+        errno = saved_errno;
         return -1;
     }
     struct statfs fs;
@@ -616,6 +632,40 @@ static int file_write_video(struct ca_mp4_file *writer, const uint8_t *annex_b,
     return result < 0 ? -1 : 0;
 }
 
+/* The size and the FNV-1a digest of the first 64 KiB of the file open as fd,
+ * into id, which then says it closed: known, if they could be read. */
+static void mark_closed(int fd, ca_file_id *id)
+{
+    id->closed = true;
+    id->known = false;
+    struct stat st;
+    if (fstat(fd, &st) < 0) return;
+    unsigned char buffer[16384];
+    uint64_t digest = UINT64_C(14695981039346656037);
+    for (off_t at = 0; at < 65536;) {
+        const size_t want = (size_t)(65536 - at) < sizeof(buffer) ? (size_t)(65536 - at) : sizeof(buffer);
+        const ssize_t n = pread(fd, buffer, want, at);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return;
+        if (n == 0) break;
+        for (ssize_t i = 0; i < n; i++) {
+            digest ^= buffer[i];
+            digest *= UINT64_C(1099511628211);
+        }
+        at += n;
+    }
+    id->size = (unsigned long long)st.st_size;
+    id->digest = digest;
+    id->known = true;
+}
+
+/* A part of writer, open as fd, as it closes: its identity from now on. */
+static void note_closed(struct ca_mp4 *writer, unsigned index, int fd)
+{
+    std::lock_guard<std::mutex> guard(writer->ids_lock);
+    if (index < writer->ids.size()) mark_closed(fd, &writer->ids[index]);
+}
+
 static int file_close(struct ca_mp4_file *writer)
 {
     int result = 0;
@@ -631,6 +681,8 @@ static int file_close(struct ca_mp4_file *writer)
     int sync_error = writer->out->close() < 0 ? errno : 0;
     if (sync_error != 0) result = -1;
     else errno = saved_errno;
+    /* As written, and while it is open: closed, a FAT card can renumber it. */
+    if (writer->owner) note_closed(writer->owner, writer->index, writer->fd);
     if (close(writer->fd) < 0) result = -1;
     delete writer;
     if (sync_error != 0) errno = sync_error;
@@ -674,6 +726,35 @@ static int reap_file(struct ca_mp4 *writer, bool wait)
     return 0;
 }
 
+/* The identity of the file open as fd; inode 0 if it cannot be read. */
+static ca_file_id file_id_of(int fd)
+{
+    struct stat st;
+    ca_file_id id{};
+    if (fstat(fd, &st) == 0) {
+        id.device = (unsigned long long)st.st_dev;
+        id.inode = (unsigned long long)st.st_ino;
+    }
+    return id;
+}
+
+bool ca_file_id_replaced(const char *path, const struct ca_file_id *id)
+{
+    if (!path || !id) return false;
+    if (id->closed) {
+        if (!id->known) return false;
+        const int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false; /* gone, or not to be read: not told apart */
+        ca_file_id now{};
+        mark_closed(fd, &now);
+        (void)close(fd);
+        return now.known && (now.size != id->size || now.digest != id->digest);
+    }
+    struct stat named;
+    return id->inode != 0U && stat(path, &named) == 0 &&
+           ((unsigned long long)named.st_dev != id->device || (unsigned long long)named.st_ino != id->inode);
+}
+
 static int roll_file(struct ca_mp4 *writer)
 {
     char *path = NULL;
@@ -706,6 +787,12 @@ static int roll_file(struct ca_mp4 *writer)
         goto fail;
     }
     writer->file = next;
+    {
+        std::lock_guard<std::mutex> guard(writer->ids_lock);
+        writer->ids.push_back(file_id_of(next->fd));
+    }
+    next->owner = writer;
+    next->index = writer->part;
     writer->part++;
     if (config_changed)
         fprintf(stderr, "recording continued in %s after parameter-set change (%u frames dropped)\n", path, dropped);
@@ -721,6 +808,133 @@ fail:;
     free(path);
     errno = saved_errno;
     return -1;
+}
+
+/* A recording's part: path itself for the first, then <stem>_partNNNN<extension>
+ * as roll_file names it. */
+static char *part_path(const char *path, unsigned part)
+{
+    if (part <= 1U) return strdup(path);
+    const char *slash = strrchr(path, '/');
+    const char *extension = strrchr(path, '.');
+    if (!extension || (slash && extension < slash)) extension = path + strlen(path);
+    const size_t stem = (size_t)(extension - path);
+    char *result = NULL;
+    if (stem > INT_MAX || asprintf(&result, "%.*s_part%04u%s", (int)stem, path, part, extension) < 0) return NULL;
+    return result;
+}
+
+int ca_mp4_rename_files(const char *from, const char *to, unsigned parts, const struct timespec *modified,
+                        const struct ca_file_id *ids, unsigned known)
+{
+    if (!from || !to || !*from || !*to) { errno = EINVAL; return -1; }
+    if (!ids) known = 0;
+    /* To the same name: only the times. */
+    const bool same = strcmp(from, to) == 0;
+    if (same && !modified) return 0;
+    /* The parts this call has renamed: a failure undoes those alone, not a
+     * file of the new name that a part missing here left in place. */
+    std::vector<unsigned> renamed;
+    for (unsigned part = 1; parts == 0U || part <= parts; part++) {
+        char *old_name = part_path(from, part), *new_name = part_path(to, part);
+        int result = old_name && new_name ? 0 : -1;
+        /* Another file under its name is not the recording's: the first
+         * leaves the recording as it is, a later one is passed over. */
+        if (result == 0 && part <= known && ca_file_id_replaced(old_name, &ids[part - 1U])) {
+            if (part > 1U)
+                fprintf(stderr, "recording file %s is no longer the file recorded: neither renamed nor dated\n",
+                        old_name);
+            free(old_name);
+            free(new_name);
+            if (part > 1U) continue;
+            errno = ENOENT;
+            return -1;
+        }
+        /* The time first, under the name it has: a file that cannot be dated
+         * is not renamed, and the call fails with the reason. */
+        if (result == 0 && modified) {
+            const struct timespec times[2] = {*modified, *modified};
+            result = utimensat(AT_FDCWD, old_name, times, 0);
+        }
+        if (result == 0 && same) {
+            /* dated: nothing to rename */
+        } else if (result == 0 && access(new_name, F_OK) == 0) {
+            /* A file of that name stays. */
+            errno = EEXIST;
+            result = -1;
+        } else if (result == 0) {
+            /* So does one put there since that look, as by hand (EEXIST). */
+            result = ca_rename_noreplace(old_name, new_name);
+            if (result == 0) renamed.push_back(part);
+        }
+        const int saved_errno = errno;
+        free(old_name);
+        free(new_name);
+        if (result == 0) continue;
+        /* The first file must be there; after it, the parts that exist. */
+        if (saved_errno == ENOENT && part > 1U) {
+            if (parts == 0U) break;
+            continue;
+        }
+        for (unsigned back : renamed) {
+            char *a = part_path(to, back), *b = part_path(from, back);
+            /* Never in place of a file put under its old name since, as by
+             * hand: that file stays, and the part keeps its new name. */
+            if (a && b && ca_rename_noreplace(a, b) < 0)
+                fprintf(stderr, "recording file %s not renamed back to %s: %s\n", a, b, strerror(errno));
+            free(a);
+            free(b);
+        }
+        errno = saved_errno;
+        return -1;
+    }
+    return 0;
+}
+
+unsigned ca_mp4_parts(const struct ca_mp4 *writer)
+{
+    return writer ? writer->part : 0U;
+}
+
+unsigned ca_mp4_file_ids(const struct ca_mp4 *writer, struct ca_file_id *ids, unsigned max)
+{
+    if (!writer) return 0U;
+    std::lock_guard<std::mutex> guard(writer->ids_lock);
+    const unsigned count = (unsigned)writer->ids.size();
+    for (unsigned i = 0; ids && i < count && i < max; i++) ids[i] = writer->ids[i];
+    return count;
+}
+
+bool ca_mp4_first_part_replaced(const struct ca_mp4 *writer)
+{
+    if (!writer) return false;
+    /* Held while it looks: the part's descriptor stays open until its entry
+     * says it closed. */
+    std::lock_guard<std::mutex> guard(writer->ids_lock);
+    return !writer->ids.empty() && ca_file_id_replaced(writer->path, &writer->ids[0]);
+}
+
+int ca_mp4_rename(struct ca_mp4 *writer, const char *path)
+{
+    if (!writer || !path) { errno = EINVAL; return -1; }
+    char *copy = strdup(path);
+    if (!copy) return -1;
+    int renamed;
+    {
+        /* Held while it renames: see ca_mp4_first_part_replaced. */
+        std::lock_guard<std::mutex> guard(writer->ids_lock);
+        renamed = ca_mp4_rename_files(writer->path, path, writer->part, NULL, writer->ids.data(),
+                                      (unsigned)writer->ids.size());
+    }
+    if (renamed < 0) {
+        const int saved_errno = errno;
+        free(copy);
+        errno = saved_errno;
+        return -1;
+    }
+    free(writer->path);
+    writer->path = copy;
+    return 0;
 }
 
 int ca_mp4_open(struct ca_mp4 **result, const char *path,
@@ -746,6 +960,9 @@ int ca_mp4_open(struct ca_mp4 **result, const char *path,
     writer->height = height;
     writer->frame_rate = frame_rate;
     writer->part = 1;
+    writer->ids.push_back(file_id_of(writer->file->fd));
+    writer->file->owner = writer;
+    writer->file->index = 0;
     atomic_init(&writer->retire_done, false);
     if (writer->file->hard_limit == CA_FAT_MAX_BYTES) {
         writer->roll_bytes = CA_FAT_ROLL_BYTES;
@@ -816,16 +1033,24 @@ fail:
     return -1;
 }
 
-int ca_mp4_close(struct ca_mp4 *writer)
+int ca_mp4_close_ids(struct ca_mp4 *writer, struct ca_file_id *ids, unsigned max, unsigned *parts)
 {
+    if (parts) *parts = 0;
     if (!writer) return 0;
     int error = writer->error;
     if (file_close(writer->file) < 0 && !error) error = errno ? errno : EIO;
     if (reap_file(writer, true) < 0 && !error) error = errno ? errno : EIO;
+    const unsigned count = ca_mp4_file_ids(writer, ids, max);
+    if (parts) *parts = count;
     free(writer->path);
     delete writer;
     if (error) { errno = error; return -1; }
     return 0;
+}
+
+int ca_mp4_close(struct ca_mp4 *writer)
+{
+    return ca_mp4_close_ids(writer, NULL, 0, NULL);
 }
 
 static int stream_write_at(int64_t offset, const void *buffer, size_t size,

@@ -115,6 +115,14 @@ static void upload_armed_save(struct ca_mavlink_server *server, uint64_t now)
     else (void)unlink(path);
 }
 
+/* Asked by the uploader's worker: a file the camera is not done with, such as a photo saved before the clock was
+ * set that is still to be re-dated, is left for a later scan. Not through server->media, whose state a new
+ * recording resolution replaces as the worker asks (ca_media_upload_held). */
+static bool upload_held(void *, const char *path)
+{
+    return ca_media_upload_held(path);
+}
+
 static bool upload_open(struct ca_mavlink_server *server, const struct ca_mavlink_server_config *config)
 {
     const char *ready = getenv("CAMERA_APP_READY_PATH");
@@ -136,7 +144,10 @@ static bool upload_open(struct ca_mavlink_server *server, const struct ca_mavlin
     (void)unlink(server->upload_trigger_path);
     upload_armed_load(server);
     server->uploader = ca_uploader_create();
-    if (server->uploader != NULL) ca_uploader_set_notify(server->uploader, upload_notify, server);
+    if (server->uploader != NULL) {
+        ca_uploader_set_notify(server->uploader, upload_notify, server);
+        ca_uploader_set_hold(server->uploader, upload_held, nullptr);
+    }
     return server->uploader != NULL;
 }
 

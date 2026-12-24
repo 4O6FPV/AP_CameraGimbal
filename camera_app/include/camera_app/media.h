@@ -59,8 +59,16 @@ void ca_media_periodic(struct ca_media *media);
 int ca_media_open(struct ca_media **media, const struct ca_media_config *config);
 int ca_media_set_recording(struct ca_media *media, bool active);
 bool ca_media_recording(const struct ca_media *media);
+/* Recordings started since camera-app did, by any client (MAVLink, the web
+ * pages, XFRobot, SIYI or UniGCS, automatic recording): a stop and a start
+ * between two looks count one more. */
+uint32_t ca_media_recordings_started(const struct ca_media *media);
 /* True until the recording files are closed: it can outlast ca_media_recording() while a card flushes. */
 bool ca_media_recording_files_open(const struct ca_media *media);
+/* Any thread (the cloud uploader's): whether the file at path is not to be uploaded yet, sent neither as it is nor
+ * deleted, as the camera is not done with it, such as a photo saved before the clock was set, still to be re-dated.
+ * It does not ask the media state open, which a new recording resolution replaces (APC_Media_Backend::upload_held). */
+bool ca_media_upload_held(const char *path);
 const char *ca_media_recording_path(const struct ca_media *media);
 /* The files being recorded to: index 0 is the same as above, and NULL follows the last. */
 const char *ca_media_recording_path_at(const struct ca_media *media, unsigned index);
@@ -77,6 +85,9 @@ float ca_media_hfov(const struct ca_media *media, bool thermal);
 enum ca_cal_lens ca_media_cal_lens(const struct ca_media *media, bool thermal);
 struct ca_optics ca_media_optics(const struct ca_media *media, bool thermal);
 unsigned ca_media_frame_rate(const struct ca_media *media, bool thermal);
+/* Whether that camera's video frames arrive: false while they have stopped,
+ * or never came, as from a thermal camera whose encoder did not start. */
+bool ca_media_video_arriving(const struct ca_media *media, bool thermal);
 int ca_media_set_lens(struct ca_media *media, enum ca_media_lens lens);
 enum ca_media_lens ca_media_lens(const struct ca_media *media);
 int ca_media_set_thermal_main(struct ca_media *media, bool thermal_main);

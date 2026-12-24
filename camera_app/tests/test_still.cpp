@@ -13,8 +13,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#if defined(__linux__) && defined(__GLIBC__)
+#include <sys/syscall.h>
+/* As the photo being saved gets its time, once while put_under_name is set: a
+ * file put under the name it is to take, as by hand, made beside it and
+ * renamed there. */
+static bool put_under_name;
+extern "C" int futimens(int fd, const struct timespec times[2])
+{
+    if (put_under_name) {
+        put_under_name = false;
+        char link[64], target[PATH_MAX], put[PATH_MAX + 8];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        const ssize_t n = readlink(link, target, sizeof(target) - 1);
+        assert(n > 5);
+        target[n] = '\0';
+        assert(strcmp(target + n - 5, ".part") == 0);
+        target[n - 5] = '\0';
+        snprintf(put, sizeof(put), "%s.put", target);
+        FILE *file = fopen(put, "w");
+        assert(file && fputs("a file put in its place", file) >= 0 && fclose(file) == 0);
+        assert(rename(put, target) == 0);
+    }
+    return (int)syscall(SYS_utimensat, fd, NULL, times, 0);
+}
+#endif
 
 static uint16_t read_u16(const unsigned char *data)
 {
@@ -197,6 +224,27 @@ int main(void)
     strcpy(directory, path);
     *strrchr(directory, '/') = '\0';
     assert(unlink(path) == 0);
+#if defined(__linux__) && defined(__GLIBC__)
+    /* A file put under a photo's name as it is saved, as by hand, stays as it
+     * is: the photo takes the next free name. (It took that file's place.) */
+    {
+        char taken[512];
+        put_under_name = true;
+        assert(ca_still_write_jpeg(root, 'C', jpeg, sizeof(jpeg), &captured_at, path, sizeof(path)) == 0);
+        assert(!put_under_name);
+        const size_t length = strlen(path);
+        assert(length > 12 && strcmp(path + length - 12, "_123_1_C.jpg") == 0);
+        snprintf(taken, sizeof(taken), "%.*s_123_C.jpg", (int)(length - 12), path);
+        char text[64] = {0};
+        fd = open(taken, O_RDONLY);
+        assert(fd >= 0 && read(fd, text, sizeof(text) - 1) == 23 && close(fd) == 0);
+        assert(strcmp(text, "a file put in its place") == 0);
+        fd = open(path, O_RDONLY);
+        assert(fd >= 0 && read(fd, actual, sizeof(actual)) == actual_length && close(fd) == 0);
+        assert(actual[0] == 0xff && actual[1] == 0xd8);
+        assert(unlink(taken) == 0 && unlink(path) == 0);
+    }
+#endif
     assert(rmdir(directory) == 0);
 
     // a card with no DCIM: every missing level of a capture root is made

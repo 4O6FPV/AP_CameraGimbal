@@ -30,6 +30,7 @@ enum ca_media_lens ca_media_lens(const ca_media*) { return selected; }
 bool ca_media_thermal_main(const ca_media*) { return false; }
 bool ca_media_side_by_side(const ca_media*) { return false; }
 unsigned ca_media_frame_rate(const ca_media*,bool thermal) { return thermal?15:30; }
+bool ca_media_video_arriving(const ca_media*,bool) { return true; }
 float ca_media_hfov(const ca_media*,bool) { return 60; }
 static ca_cal_lens sampled_lens;
 enum ca_cal_lens ca_media_cal_lens(const ca_media*,bool thermal) {

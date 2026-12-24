@@ -55,6 +55,8 @@ struct ca_uploader {
     bool blocked;
     bool has_armed;             /* the vehicle has been armed since power-up */
     bool forced;                /* "Upload now": the scan it asks for runs even while armed */
+    ca_uploader_held held;      /* files the camera is not done with (ca_uploader_set_hold) */
+    void *held_user;
     bool recording;             /* the camera is recording... */
     bool was_recording;
     std::vector<std::string> recording_files; /* ...to these files, if it said which (a file changed just now is left alone anyway) */
@@ -99,6 +101,8 @@ struct ca_uploader {
     unsigned scan_recent;
     unsigned job_active;      /* files left because the camera is recording to them */
     unsigned scan_active;
+    unsigned job_held;        /* files left because the camera is not done with them (ca_uploader_set_hold) */
+    unsigned scan_held;
     unsigned job_unfinished;  /* unfinished files left behind in this job's folder: see UNFINISHED_STALE_S */
     unsigned scan_unfinished;
     unsigned job_rejected;    /* files that cannot be sent (unreadable, or a name the service cannot take): skipped */
@@ -517,7 +521,7 @@ static void run_job(struct ca_uploader *u)
                credentials_fingerprint(s.config_path, target.credentials_section).c_str());
     /* Deleting after the upload has to look at every file, remembered or not: one uploaded while the
      * setting was "keep" is still on this device, and is deleted once it is checked again. */
-    unsigned unreadable = 0, recent = 0, active = 0, unfinished = 0, known_rejected = 0;
+    unsigned unreadable = 0, recent = 0, active = 0, unfinished = 0, known_rejected = 0, held = 0;
     std::string known_reason;
     /* The files being recorded to (some cameras write two), which may be named in a way that looks different from
      * the listing's, so they are matched by device and inode. */
@@ -544,6 +548,11 @@ static void run_job(struct ca_uploader *u)
                 active++;
                 continue;
             }
+            /* Nor a file the camera is not done with, such as one still to be re-dated. */
+            if (u->held && u->held(u->held_user, f.path.c_str())) {
+                held++;
+                continue;
+            }
             /* Nor a file that may still be being written: it would be sent part way, or deleted part way. */
             const int64_t age_ns = now_ns - f.mtime_ns;
             if (age_ns < (int64_t)RECENT_MS * 1000000LL && age_ns > -(int64_t)RECENT_MS * 1000000LL) {
@@ -564,6 +573,7 @@ static void run_job(struct ca_uploader *u)
     u->job_unreadable = passed_over;
     u->job_recent = recent;
     u->job_active = active;
+    u->job_held = held;
     u->job_unfinished = unfinished;
     if (known_rejected) { /* still there, still not sent: it stays on the page, but is not tried or announced again */
         u->job_rejected += known_rejected;
@@ -601,6 +611,13 @@ static void run_job(struct ca_uploader *u)
         /* A recording may have started to this file since the folders were listed: it is sent when it is over. */
         if (being_recorded_now(u, f)) {
             u->job_active++;
+            u->job_total -= f.size;
+            u->job_files_total--;
+            continue;
+        }
+        /* Nor one the camera has taken up again since, as re-dating does when the clock is set. */
+        if (u->held && u->held(u->held_user, f.path.c_str())) {
+            u->job_held++;
             u->job_total -= f.size;
             u->job_files_total--;
             continue;
@@ -715,6 +732,7 @@ static bool start_job(struct ca_uploader *u, uint64_t now)
     u->job_unreadable = 0;
     u->job_recent = 0;
     u->job_active = 0;
+    u->job_held = 0;
     u->job_rejected = 0;
     u->job_unfinished = 0;
     u->job.recording = u->recording;
@@ -770,15 +788,21 @@ static void complete_scan(struct ca_uploader *u, uint64_t now)
         snprintf(u->status.last_error + used, sizeof(u->status.last_error) - used,
                  "%s%u file(s) skipped (still being written)", used ? "; " : "", u->scan_recent + u->scan_active);
     }
+    if (u->scan_held && !retries_by_itself(u)) {
+        const size_t used = strlen(u->status.last_error);
+        snprintf(u->status.last_error + used, sizeof(u->status.last_error) - used,
+                 "%s%u file(s) skipped (the camera is not done with them yet)", used ? "; " : "", u->scan_held);
+    }
     u->forced = false;
     u->next_scan = now + (uint64_t)minutes * 60000U;
-    /* Files left because they had just changed, or because they were being recorded to, are looked at again
-     * shortly, not after a whole interval. While recording, that is when the recording ends (see
-     * ca_uploader_periodic), not every few seconds until then. */
-    if ((u->scan_recent || u->scan_active) && !u->recording && now + RECENT_RETRY_MS < u->next_scan)
+    /* Files left because they had just changed, because they were being recorded to, or because the camera was not
+     * done with them, are looked at again shortly, not after a whole interval. While recording, that is when the
+     * recording ends (see ca_uploader_periodic), not every few seconds until then. */
+    if ((u->scan_recent || u->scan_active || u->scan_held) && !u->recording && now + RECENT_RETRY_MS < u->next_scan)
         u->next_scan = now + RECENT_RETRY_MS;
     u->scan_recent = 0;
     u->scan_active = 0;
+    u->scan_held = 0;
     u->status.state = CA_UPLOAD_WAITING;
 }
 
@@ -798,6 +822,7 @@ static void start_scan(struct ca_uploader *u, uint64_t now)
     u->scan_unreadable = 0;
     u->scan_recent = 0;
     u->scan_active = 0;
+    u->scan_held = 0;
     u->scan_rejected = 0;
     u->scan_unfinished = 0;
     /* Whether free space is low is measured now, when the scan starts: uploading the
@@ -848,6 +873,7 @@ static void finish_job(struct ca_uploader *u, uint64_t now, bool may_continue)
         u->scan_unreadable += u->job_unreadable;
         u->scan_recent += u->job_recent;
         u->scan_active += u->job_active;
+        u->scan_held += u->job_held;
         u->scan_unfinished += u->job_unfinished;
         if (u->job_rejected) {
             u->scan_rejected += u->job_rejected;
@@ -965,6 +991,13 @@ void ca_uploader_set_recording(struct ca_uploader *u, bool recording, const char
     std::lock_guard<std::mutex> guard(u->recording_lock);
     u->recording_now.swap(now);
     u->recording_names_now = u->recording_files;
+}
+
+void ca_uploader_set_hold(struct ca_uploader *u, ca_uploader_held held, void *user)
+{
+    if (!u) return;
+    u->held = held;
+    u->held_user = user;
 }
 
 void ca_uploader_periodic(struct ca_uploader *u, uint64_t now, bool armed)

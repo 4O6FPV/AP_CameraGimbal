@@ -992,6 +992,93 @@ static void keeps_a_file_recorded_to_while_it_is_sent(void)
     ca_uploader_destroy(u);
 }
 
+/* Files the camera is not done with (ca_uploader_set_hold), such as photos and recordings saved before the clock was
+ * set and still to be re-dated: neither sent nor deleted, and looked at again soon, not after the whole interval;
+ * once the camera is done with them, they are sent. In manual mode, where nothing looks again by itself, the page
+ * says so. */
+static std::mutex g_held_lock;
+static std::vector<std::string> g_held;
+static unsigned g_held_asked;
+static bool held(void *, const char *path)
+{
+    std::lock_guard<std::mutex> guard(g_held_lock);
+    g_held_asked++;
+    return std::find(g_held.begin(), g_held.end(), path) != g_held.end();
+}
+static void hold_files(std::vector<std::string> names)
+{
+    std::lock_guard<std::mutex> guard(g_held_lock);
+    g_held.clear();
+    for (const std::string &name : names) g_held.push_back(path_of(name.c_str()));
+}
+static void skips_files_the_camera_is_not_done_with(void)
+{
+    struct ca_upload_settings s = good_settings();
+    s.after_upload = CA_UPLOAD_DELETE;
+    struct ca_uploader *u = start(s, MODE_OK);
+    write_file("record/c_part0002.mp4", 2000);
+    ca_uploader_set_hold(u, held, NULL);
+    hold_files({"capture/a.jpg", "record/c.mp4", "record/c_part0002.mp4"});
+    uint64_t now = 1000;
+    ca_uploader_periodic(u, now, false);
+    wait_for(u, CA_UPLOAD_WAITING, now);
+    assert((puts_sorted() == std::vector<std::string>{"photos/sub|b.jpg"}));
+    assert(exists("capture/a.jpg") && exists("record/c.mp4") && exists("record/c_part0002.mp4"));
+    assert(!exists("capture/sub/b.jpg"));
+    assert(ca_uploader_status(u)->last_error[0] == '\0'); /* it looks again by itself */
+    /* Still held: looked at again 10 s later, and left again. */
+    ca_uploader_periodic(u, now + 9000, false);
+    assert(g_creates == 1 && ca_uploader_status(u)->state == CA_UPLOAD_WAITING);
+    ca_uploader_periodic(u, now + 10000, false);
+    wait_for(u, CA_UPLOAD_WAITING, now + 10000);
+    assert(puts_sorted().size() == 1 && exists("capture/a.jpg"));
+    /* Done with: sent, and deleted, at the next look. */
+    hold_files({});
+    ca_uploader_periodic(u, now + 20000, false);
+    wait_for(u, CA_UPLOAD_WAITING, now + 20000);
+    assert((puts_sorted() ==
+            std::vector<std::string>{"photos/sub|b.jpg", "photos|a.jpg", "recordings|c.mp4", "recordings|c_part0002.mp4"}));
+    assert(!exists("capture/a.jpg") && !exists("record/c.mp4") && !exists("record/c_part0002.mp4"));
+    ca_uploader_destroy(u);
+
+    /* Manual: the page says why they were left. */
+    struct ca_upload_settings manual = good_settings();
+    manual.auto_upload = CA_UPLOAD_SCAN_NEVER;
+    u = start(manual, MODE_OK);
+    ca_uploader_set_hold(u, held, NULL);
+    hold_files({"capture/a.jpg", "record/c.mp4"});
+    ca_uploader_periodic(u, now, false);
+    ca_uploader_scan_now(u, now);
+    wait_for(u, CA_UPLOAD_WAITING, now);
+    assert(!strcmp(ca_uploader_status(u)->last_error, "2 file(s) skipped (the camera is not done with them yet)"));
+    assert((puts_sorted() == std::vector<std::string>{"photos/sub|b.jpg"}));
+    ca_uploader_destroy(u);
+    hold_files({});
+}
+
+/* A file the camera takes up again after the folders were listed, as re-dating does once the clock is set: asked
+ * again before it is sent, it is left, neither sent nor deleted. */
+static void skips_a_file_held_after_the_listing(void)
+{
+    struct ca_upload_settings s = good_settings();
+    s.after_upload = CA_UPLOAD_DELETE;
+    struct ca_uploader *u = start(s, MODE_SLOW);
+    ca_uploader_set_hold(u, held, NULL);
+    uint64_t now = 1000;
+    ca_uploader_periodic(u, now, false);
+    wait_for_put(u, now); /* the first photo is being sent: both were listed, neither was held */
+    const bool a_first = puts_sorted().size() == 1 && puts_sorted()[0] == "photos|a.jpg";
+    const char *other = a_first ? "capture/sub/b.jpg" : "capture/a.jpg";
+    hold_files({other});
+    g_release = true;
+    wait_for(u, CA_UPLOAD_WAITING, now);
+    assert(exists(other) && !exists(a_first ? "capture/a.jpg" : "capture/sub/b.jpg"));
+    const std::vector<std::string> sent = puts_sorted();
+    assert(std::count(sent.begin(), sent.end(), a_first ? "photos/sub|b.jpg" : "photos|a.jpg") == 0);
+    ca_uploader_destroy(u);
+    hold_files({});
+}
+
 /* A file changed a moment ago may still be being written, whatever the camera says: it is left, and looked at
  * again soon. */
 static void skips_a_file_changed_just_now(void)
@@ -1484,6 +1571,8 @@ int main(void)
     a_file_that_cannot_be_sent_is_announced_once();
     a_new_service_starts_a_new_series();
     skips_a_file_changed_just_now();
+    skips_files_the_camera_is_not_done_with();
+    skips_a_file_held_after_the_listing();
     scans_report_skipped_files_without_automatic_retries();
     scan_now_overrides_armed();
     service_named_is_the_running_one();
@@ -1507,6 +1596,6 @@ int main(void)
     char command[PATH_MAX + 32];
     snprintf(command, sizeof(command), "rm -rf '%s'", g_dir);
     if (system(command) != 0) return 1;
-    printf("PASS uploader: gate, stop, backoff, source folders, copy/move and cleanup\n");
+    printf("PASS uploader: gate, stop, backoff, source folders, copy/move and cleanup, files the camera holds\n");
     return 0;
 }

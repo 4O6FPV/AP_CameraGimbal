@@ -7,6 +7,7 @@
 #include <memory>
 #include <cerrno>
 #include <cmath>
+#include <string>
 struct ca_flow_frame;
 
 // Image pipeline only. Gimbal transport/control remains a separate backend.
@@ -18,9 +19,31 @@ public:
     APC_Media_Backend(const APC_Media_Backend &) = delete;
     APC_Media_Backend &operator=(const APC_Media_Backend &) = delete;
     static std::unique_ptr<APC_Media_Backend> create(const ca_media_config &config);
+    // Any thread (the cloud uploader's): whether a file is not to be uploaded yet, sent neither as it is nor deleted,
+    // as the camera is not done with it (such as a photo saved before the clock was set, still to be re-dated). Not a
+    // question for an instance, as a new recording resolution replaces it while the uploader asks: a backend whose
+    // answer outlives its instances sets it (any thread). None set: no file is held.
+    typedef bool (*upload_hold)(const char *path);
+    static void set_upload_hold(upload_hold held);
+    static bool upload_held(const char *path);
     virtual bool ready() const = 0;
     virtual void periodic(uint64_t) {} // main-thread maintenance only
     virtual int set_recording(bool active) = 0;
+    // set_recording(true) with the settings a recording started now uses: settings that change no stream (such as
+    // which camera to record) reach a running backend this way, taken under its own lock as it starts one, so one
+    // that starts just after another ended by itself (a card write failing) has them too. *started says whether this
+    // call started a recording, as against finding one running. This one, for a backend without such settings, tells
+    // a new recording from the one running by its file's name.
+    virtual int start_recording(const struct ca_config *settings, bool *started) {
+        (void)settings;
+        const bool was = recording();
+        const char *name = was ? recording_path() : nullptr;
+        const std::string before = name ? name : "";
+        const int result = set_recording(true);
+        const char *after = result == 0 && was ? recording_path() : nullptr;
+        *started = result == 0 && (!was || (after && before != after));
+        return result;
+    }
     virtual bool recording() const = 0;
     // Whether recording files are open: true from the start until they are closed, so it can outlast recording() while a
     // slow card flushes (the uploader leaves a recording's files alone for as long as this is true).
@@ -38,6 +61,9 @@ public:
     virtual void cancel_zoom() {}
     virtual float hfov(bool thermal) const = 0;
     virtual unsigned frame_rate(bool thermal) const = 0;
+    // Whether a camera's video frames arrive: false while they have stopped, or never came, as from a thermal camera
+    // whose encoder did not start. A backend that cannot tell says true.
+    virtual bool video_arriving(bool thermal) const { (void)thermal; return true; }
     virtual int set_lens(enum ca_media_lens lens) = 0;
     virtual enum ca_media_lens lens() const = 0;
     virtual int set_thermal_main(bool thermal_main) = 0;

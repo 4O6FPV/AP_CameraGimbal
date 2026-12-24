@@ -119,6 +119,17 @@ def check_mount_commands(master, mavlink, client, inverted):
                     return frame[19:-4]  # Strip private and public headers/CRCs.
         raise AssertionError(f'No SIYI command {opcode:#x} received')
 
+    # A quaternion that names no attitude (all zero) with no rates asks for
+    # nothing: no angle command goes to the MCU (one would go to the limits),
+    # and the setpoints after it are still carried out.
+    mavlink.mav.gimbal_device_set_attitude_send(
+        1, mavutil.mavlink.MAV_COMP_ID_GIMBAL, 0, [0, 0, 0, 0],
+        math.nan, math.nan, math.nan)
+    deadline = time.monotonic() + 0.6
+    while time.monotonic() < deadline:
+        for frame in read_a8_frames(master, 1, deadline - time.monotonic()):
+            assert not (frame[10] == 0x16 and frame[18] == 0x0e), frame.hex()
+
     # MAVProxy's device command (also the output of the FC gimbal manager).
     for pitch, yaw in ((10, 20), (-20, -30)):
         q = Quaternion([0, math.radians(pitch), math.radians(yaw)]).q

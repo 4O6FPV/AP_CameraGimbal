@@ -17,7 +17,9 @@ public:
     int start(ca_tracking_rect rect, ca_tracking_owner owner);
     void stop(ca_tracking_owner owner=CA_TRACK_OWNER_NONE);
     ca_tracking_status status();
-    void update(ca_backend *gimbal, bool manual, float hfov);
+    /* inverted: the camera is mounted upside down, with the pitch range it
+     * has so mounted. */
+    void update(ca_backend *gimbal, bool manual, float hfov, bool inverted=false);
 private:
     void run();
     APC_Media_Backend *_media=nullptr;

@@ -109,6 +109,11 @@ int ca_backend_handle_siyi(struct ca_backend *backend,
 int ca_backend_handle_private(ca_backend *backend, const ca_private_frame *frame);
 /* Return bytes to the MCU-owned external UART, independently of uart.protocol. */
 int ca_backend_write_external_uart(struct ca_backend *backend, const uint8_t *data, size_t length);
+#if APCAM_HAVE_XFROBOT_UART2
+/* A socket carrying UART2's bytes unframed, for the MAVLink server's UART
+ * route, or -1 without UART2. The backend keeps it open until closed. */
+int ca_backend_uart2_fd(const struct ca_backend *backend);
+#endif
 void ca_backend_periodic(struct ca_backend *backend);
 /* Lidar, on targets with APCAM_HAVE_LIDAR. A range of 0 is no return. */
 struct ca_lidar_range {

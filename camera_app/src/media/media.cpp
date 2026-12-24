@@ -3,6 +3,7 @@
 #endif
 #include "camera_app/calibration.h"
 #include "camera_app/APC_Media.h"
+#include <atomic>
 #include <new>
 #include <mutex>
 #include <condition_variable>
@@ -233,6 +234,7 @@ void APC_Media::_monitor_exposure()
 }
 void APC_Media::_stop_controls_monitor()
 {
+    _tracking_waiting = false;
     _tracking.stop();
     _tracking.close();
 #if APCAM_HAVE_OPTICAL_FLOW
@@ -253,7 +255,10 @@ void APC_Media::_stop_controls_monitor()
 void APC_Media::_start_controls_monitor()
 {
     if (!_backend || _controls_running || _exposure_running) return;
-    (void)_tracking.open(_backend.get());
+    /* Without tracking frames yet, the tracker opens with the first
+     * (periodic): a backend can start video later, once its SoC has cooled. */
+    _tracking_waiting = !_backend->tracking_available();
+    if (!_tracking_waiting) (void)_tracking.open(_backend.get());
 #if APCAM_HAVE_OPTICAL_FLOW
     _flow.configure(_config.settings.optical_flow);
     (void)_flow.open(_backend.get());
@@ -308,6 +313,20 @@ int APC_Media::initialize()
     }
     _start_controls_monitor();
     return 0;
+}
+
+/* Set by a backend, asked by the uploader's worker: see APC_Media_Backend::set_upload_hold. */
+static std::atomic<APC_Media_Backend::upload_hold> backend_upload_hold{nullptr};
+
+void APC_Media_Backend::set_upload_hold(upload_hold held)
+{
+    backend_upload_hold.store(held);
+}
+
+bool APC_Media_Backend::upload_held(const char *path)
+{
+    const upload_hold held = backend_upload_hold.load();
+    return held && path && held(path);
 }
 
 int APC_Media::_open_backend(const ca_media_config *config)
@@ -505,6 +524,10 @@ void APC_Media::periodic(uint64_t now_ms)
 {
     if (!_backend) return;
     _backend->periodic(now_ms);
+    if (_tracking_waiting && _backend->tracking_available()) {
+        _tracking_waiting = false;
+        (void)_tracking.open(_backend.get());
+    }
     if (_config.settings.autorecord!=CA_AUTORECORD_ENABLED) _autorecord_pending=false;
     if (!_autorecord_pending || now_ms<_autorecord_next) return;
     if (!_autorecord_deadline) _autorecord_deadline=now_ms+60000;
@@ -537,6 +560,9 @@ int APC_Media::set_recording(bool active)
     struct ca_log_vid r={.time_us=ca_binlog_time_us(),.active=active};
     const char *path=_backend->recording_path();
     if (path) snprintf(r.path,sizeof(r.path),"%s",path);
+    // Whether this call started a recording, as the backend tells under its own lock: one running when previous was
+    // read can end by itself (a card write failing) before the backend starts the next.
+    bool started=false;
     r.result = [&]() {
 #if APCAM_TARGET == APCAM_TARGET_C13
         if (active && !previous) {
@@ -549,14 +575,15 @@ int APC_Media::set_recording(bool active)
         if (previous && !active && _photo_prepare && _photo_prepare(_photo_opaque) < 0)
             ca_log("gimbal stop before recording stop failed: %s", strerror(errno));
 #endif
-        return _backend->set_recording(active);
+        return active ? _backend->start_recording(&_config.settings, &started) : _backend->set_recording(false);
     }();
     int saved_errno=errno;
     if (active) {
         path=_backend->recording_path();
         if (path) snprintf(r.path,sizeof(r.path),"%s",path);
     }
-    if (previous!=active || r.result<0) ca_binlog_emit(CA_LOG_VID,&r,sizeof(r));
+    if (started) _recordings_started++;
+    if (previous!=active || started || r.result<0) ca_binlog_emit(CA_LOG_VID,&r,sizeof(r));
     errno=saved_errno;
     return r.result;
 }
@@ -619,7 +646,8 @@ float APC_Media::hfov(bool thermal) const
 { return _backend ? _backend->hfov(thermal) : NAN; }
 float APC_Media::lens_zoom_command(enum ca_media_lens lens) const
 {
-    if (_backend && (_camera.has_independent_lens_zoom() || APCAM_TARGET == APCAM_TARGET_C11))
+    if (_backend && (_camera.has_independent_lens_zoom() || APCAM_TARGET == APCAM_TARGET_C11 ||
+                     APCAM_TARGET == APCAM_TARGET_Z2_MINI))
         return _backend->lens_zoom_command(lens);
     return lens_zoom(lens);
 }
@@ -792,7 +820,7 @@ void ca_media_tracking_stop(ca_media *media, ca_tracking_owner owner)
 ca_tracking_status ca_media_tracking_status(ca_media *media)
 { return media?media->tracking().status():ca_tracking_status{}; }
 void ca_media_tracking_update(ca_media *media, ca_backend *backend, bool manual)
-{ if(media) media->tracking().update(backend,manual,media->hfov(media->thermal_main())); }
+{ if(media) media->tracking().update(backend,manual,media->hfov(media->thermal_main()),media->inverted()); }
 #if APCAM_HAVE_OPTICAL_FLOW
 void ca_media_flow_update(ca_media *media, ca_backend *backend)
 { if(media) media->optical_flow().update(backend,media->hfov(media->thermal_main()),media->zoom()>1.01f || media->side_by_side()); }
@@ -823,9 +851,17 @@ bool ca_media_recording(const struct ca_media *media)
 {
     return media ? media->recording() : (false);
 }
+uint32_t ca_media_recordings_started(const struct ca_media *media)
+{
+    return media ? media->recordings_started() : 0U;
+}
 bool ca_media_recording_files_open(const struct ca_media *media)
 {
     return media ? media->recording_files_open() : (false);
+}
+bool ca_media_upload_held(const char *path)
+{
+    return APC_Media_Backend::upload_held(path);
 }
 const char * ca_media_recording_path(const struct ca_media *media)
 {
@@ -871,6 +907,10 @@ float ca_media_hfov(const struct ca_media *media, bool thermal)
 unsigned ca_media_frame_rate(const struct ca_media *media, bool thermal)
 {
     return media ? media->frame_rate(thermal) : (0);
+}
+bool ca_media_video_arriving(const struct ca_media *media, bool thermal)
+{
+    return media && media->video_arriving(thermal);
 }
 int ca_media_set_lens(struct ca_media *media, enum ca_media_lens lens)
 {

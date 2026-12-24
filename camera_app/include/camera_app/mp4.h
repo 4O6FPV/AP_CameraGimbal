@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,6 +42,51 @@ struct ca_optics;
 int ca_mp4_write_video(struct ca_mp4 *writer, const uint8_t *annex_b,
                       size_t length, uint64_t pts, bool key_frame, const struct ca_optics *optics);
 int ca_mp4_close(struct ca_mp4 *writer);
+/* A recording file's identity, which a file put under its name since, as by
+ * hand, does not have. While the file is open: its device and inode, as stat
+ * gives them (inode 0: not known). Once it has closed (closed): its size and
+ * the FNV-1a digest of its first 64 KiB as it closed (known: they could be
+ * read), as Linux's FAT and exFAT drivers give a file another inode number
+ * once it has dropped out of the inode cache, as a closed file can. */
+struct ca_file_id {
+    unsigned long long device, inode;
+    bool closed, known;
+    unsigned long long size, digest;
+};
+/* Whether path now names a file other than id's: by its device and inode
+ * while id's file is open, by its size and digest once it has closed. Not if
+ * it is gone, nor if either cannot be told. */
+bool ca_file_id_replaced(const char *path, const struct ca_file_id *id);
+/* As ca_mp4_close, also giving the identities of the recording's files as
+ * they closed, first to last (at most max of them into ids), and how many it
+ * has (parts, when given). */
+int ca_mp4_close_ids(struct ca_mp4 *writer, struct ca_file_id *ids, unsigned max, unsigned *parts);
+/* A recording's files under new names: path and its _partNNNN continuations,
+ * to the same name made from to. parts: how many there are (0: as many as
+ * exist). ids, when given, are its files' identities as they were recorded
+ * (ca_mp4_file_ids), for the first known of them: a later part whose name
+ * another file has taken since, as one put there by hand, stays as it is,
+ * neither renamed nor dated, and the others go on; with the first's taken,
+ * none are (ENOENT). modified, when given, becomes each file's access and
+ * modification time, set before it is renamed: a file whose time cannot be
+ * set fails the call with that error, under its old name. With to the same
+ * as from, only the times. No file under a new name is replaced, not even
+ * one put there as this renames (EEXIST). On a failure the files renamed go
+ * back, each only to an old name still free. */
+int ca_mp4_rename_files(const char *from, const char *to, unsigned parts, const struct timespec *modified,
+                        const struct ca_file_id *ids, unsigned known);
+/* How many files a recording has so far: its first and its _partNNNN ones. */
+unsigned ca_mp4_parts(const struct ca_mp4 *writer);
+/* The identities of a recording's files so far, first to last (the open one
+ * as it was made, the others as they closed): at most max of them into ids.
+ * Returns how many files it has. */
+unsigned ca_mp4_file_ids(const struct ca_mp4 *writer, struct ca_file_id *ids, unsigned max);
+/* An open recording's files under a new name, as ca_mp4_rename_files with
+ * their identities; later parts follow it. */
+int ca_mp4_rename(struct ca_mp4 *writer, const char *path);
+/* Whether another file has taken the place of the recording's first under
+ * its name, as one put there by hand. Not if it is gone. */
+bool ca_mp4_first_part_replaced(const struct ca_mp4 *writer);
 
 /* Sequential fragmented MP4 for non-seekable transports.  The callback is
  * invoked synchronously and must consume the complete buffer before returning.
