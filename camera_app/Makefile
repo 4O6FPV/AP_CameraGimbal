@@ -775,6 +775,31 @@ $(SITL_OBJDIR)/xop/%.o: $(RTSP_ROOT)/%.cpp
 		-Wno-error=unused-parameter \
 		-Wno-error=missing-field-initializers -std=c++11 -c $< -o $@
 
+ifeq ($(CAMERA_BACKEND),z1mini)
+# xop's TaskScheduler::Start() sets SIGTERM to SIG_IGN as each RTSP loop starts,
+# and camera-app takes it back only every 50 main-loop passes, so a stop sent
+# meanwhile, as just after a media reopen, was lost. The XFRobot cameras build
+# the scheduler without those lines, as the ZT30 does: in the simulator and the
+# host test builds, and on the camera.
+$(SITL_OBJDIR)/xop/TaskScheduler.cpp build/$(CAMERA_BACKEND)/xop/TaskScheduler.cpp: $(RTSP_ROOT)/net/TaskScheduler.cpp ../tools/zt30_xop_signal.patch ../tools/patch_source.py
+	$(PYTHON) ../tools/patch_source.py $< ../tools/zt30_xop_signal.patch $@
+$(SITL_OBJDIR)/xop/net/TaskScheduler.o: $(SITL_OBJDIR)/xop/TaskScheduler.cpp
+	mkdir -p $(dir $@)
+	$(call progress,Compiling $(notdir $<))
+	$(HOST_CXX) $(DEPFLAGS) -I$(RTSP_ROOT) -I$(RTSP_ROOT)/net -I$(RTSP_ROOT)/xop \
+		-I$(RTSP_ROOT)/3rdpart -include cstdint \
+		-O2 -pipe -Wall -Wextra -Werror -Wno-error \
+		-Wno-error=unused-parameter \
+		-Wno-error=missing-field-initializers -std=c++11 -c $< -o $@
+build/$(CAMERA_BACKEND)/xop/net/TaskScheduler.o: build/$(CAMERA_BACKEND)/xop/TaskScheduler.cpp
+	mkdir -p $(dir $@)
+	$(call progress,Compiling $(notdir $<))
+	$(CXX) $(DEPFLAGS) -I$(RTSP_ROOT) -I$(RTSP_ROOT)/net -I$(RTSP_ROOT)/xop \
+		-I$(RTSP_ROOT)/3rdpart -include cstdint -O2 -pipe -Wall -Wextra \
+		-Wno-error -Wno-error=unused-parameter \
+		-Wno-error=missing-field-initializers -std=c++11 -c $< -o $@
+endif
+
 $(SITL_OBJDIR)/xop/xop/RtspConnection.o: build/xop_rtsp_connection.cpp
 	mkdir -p $(dir $@)
 	$(call progress,Compiling $(notdir $<))

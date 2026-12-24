@@ -501,6 +501,18 @@ APC_Media::~APC_Media()
 #define REQUIRE_IMPL do { if (!_backend) { errno = ENODEV; return -1; } } while (0)
 bool APC_Media::ready() const
 { return _backend && _backend->ready(); }
+/* How long automatic recording at start-up waits for the media: 60 s.
+ * CAMERA_APP_AUTORECORD_WAIT_MS shortens it for tests. */
+static uint64_t autorecord_wait_ms(void)
+{
+    static uint64_t wait;
+    if (!wait) {
+        const char *value = getenv("CAMERA_APP_AUTORECORD_WAIT_MS");
+        const long ms = value ? strtol(value, NULL, 10) : 0;
+        wait = ms > 0 ? (uint64_t)ms : 60000U;
+    }
+    return wait;
+}
 void APC_Media::periodic(uint64_t now_ms)
 {
     if (!_backend) return;
@@ -511,7 +523,7 @@ void APC_Media::periodic(uint64_t now_ms)
     }
     if (_config.settings.autorecord!=CA_AUTORECORD_ENABLED) _autorecord_pending=false;
     if (!_autorecord_pending || now_ms<_autorecord_next) return;
-    if (!_autorecord_deadline) _autorecord_deadline=now_ms+60000;
+    if (!_autorecord_deadline) _autorecord_deadline=now_ms+autorecord_wait_ms();
     if (now_ms>=_autorecord_deadline) {
         _autorecord_pending=false;
         ca_log("automatic recording timed out waiting for media readiness");
@@ -526,6 +538,16 @@ void APC_Media::periodic(uint64_t now_ms)
     if (errno == ENODEV) {
         _autorecord_pending = true;
         _autorecord_next = now_ms + 5000;
+        _autorecord_deadline = 0;
+        return;
+    }
+#endif
+#if APCAM_XFROBOT_GCU
+    // Up, with video waiting for the SoC to cool (ready() and EAGAIN), which can
+    // take minutes: the wait for the media starts again once video does.
+    if (errno == EAGAIN && ready()) {
+        _autorecord_pending = true;
+        _autorecord_next = now_ms + 1000;
         _autorecord_deadline = 0;
         return;
     }
